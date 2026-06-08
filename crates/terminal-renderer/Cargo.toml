@@ -7,8 +7,13 @@ rust-version.workspace = true
 
 [dependencies]
 bytemuck = { version = "1.25.0", features = ["derive"] }
+pollster = "0.4.0"
 terminal-core = { version = "0.1.0", path = "../terminal-core" }
 terminal-font = { version = "0.1.0", path = "../terminal-font" }
+thiserror = "2.0.18"
+tracing = "0.1.44"
+wgpu = "29.0.3"
+winit = "0.30.13"
 
 [dev-dependencies]
 criterion = "0.8.2"

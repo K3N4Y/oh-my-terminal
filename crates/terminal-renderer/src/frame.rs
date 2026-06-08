@@ -19,6 +19,7 @@ pub struct GlyphInstance {
     pub color: [f32; 4],
 }
 
+#[derive(Default)]
 pub struct PreparedFrame {
     pub backgrounds: Vec<BackgroundInstance>,
     pub glyphs: Vec<GlyphInstance>,
