@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use terminal_runtime::{Runtime, RuntimeConfig, RuntimeEvent, RuntimeError};
+use terminal_runtime::{Runtime, RuntimeConfig, RuntimeError, RuntimeEvent};
 
 struct ScriptedTransport {
     chunks: Mutex<VecDeque<Vec<u8>>>,

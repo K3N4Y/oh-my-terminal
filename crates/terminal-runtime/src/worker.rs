@@ -48,7 +48,13 @@ pub(crate) fn spawn_reader<T: PtyTransport + 'static>(
     let read_buffer_size = config.read_buffer_size;
     let output_capacity = config.output_capacity;
     std::thread::spawn(move || {
-        reader_loop(transport, event_tx, shutdown_rx, read_buffer_size, output_capacity);
+        reader_loop(
+            transport,
+            event_tx,
+            shutdown_rx,
+            read_buffer_size,
+            output_capacity,
+        );
     })
 }
 

@@ -20,10 +20,18 @@ struct Vertex {
 }
 
 const VERTICES: [Vertex; 4] = [
-    Vertex { position: [0.0, 0.0] },
-    Vertex { position: [1.0, 0.0] },
-    Vertex { position: [0.0, 1.0] },
-    Vertex { position: [1.0, 1.0] },
+    Vertex {
+        position: [0.0, 0.0],
+    },
+    Vertex {
+        position: [1.0, 0.0],
+    },
+    Vertex {
+        position: [0.0, 1.0],
+    },
+    Vertex {
+        position: [1.0, 1.0],
+    },
 ];
 
 const INDICES: [u16; 6] = [0, 2, 1, 1, 2, 3];
@@ -489,7 +497,8 @@ impl Renderer {
                 render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
                 render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
                 render_pass.set_vertex_buffer(1, self.bg_instance_buffer.slice(..));
-                render_pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                render_pass
+                    .set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
                 render_pass.draw_indexed(0..6, 0, 0..total_bg as u32);
             }
 
@@ -499,7 +508,8 @@ impl Renderer {
                 render_pass.set_bind_group(1, &self.atlas_bind_group, &[]);
                 render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
                 render_pass.set_vertex_buffer(1, self.glyph_instance_buffer.slice(..));
-                render_pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                render_pass
+                    .set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
                 render_pass.draw_indexed(0..6, 0, 0..frame.glyphs.len() as u32);
             }
         }

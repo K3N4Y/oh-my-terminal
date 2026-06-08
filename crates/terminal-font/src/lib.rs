@@ -3,8 +3,8 @@ mod atlas;
 pub use atlas::{AtlasAllocator, AtlasEntry};
 
 use std::collections::HashMap;
-use swash::scale::{Render, ScaleContext, Source};
 use swash::FontRef;
+use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::Format;
 
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +61,7 @@ pub struct FontSystem {
     glyph_cache: HashMap<char, CachedGlyph>,
     atlas: AtlasAllocator,
     next_cache_key: u64,
+    atlas_dirty: bool,
 }
 
 impl FontSystem {
@@ -108,6 +109,7 @@ impl FontSystem {
             glyph_cache: HashMap::new(),
             atlas: AtlasAllocator::new(1024, 1024),
             next_cache_key: 0,
+            atlas_dirty: false,
         })
     }
 
@@ -117,6 +119,30 @@ impl FontSystem {
 
     pub fn atlas_size(&self) -> (u32, u32) {
         (1024, 1024)
+    }
+
+    pub fn take_atlas_dirty(&mut self) -> bool {
+        let dirty = self.atlas_dirty;
+        self.atlas_dirty = false;
+        dirty
+    }
+
+    pub fn atlas_pixels(&self) -> Vec<u8> {
+        let (w, h) = self.atlas_size();
+        let mut pixels = vec![0u8; (w * h) as usize];
+        for glyph in self.glyph_cache.values() {
+            let atlas = glyph.atlas;
+            for row in 0..atlas.height {
+                let src_offset = (row * atlas.width) as usize;
+                let dst_offset = ((atlas.y + row) * w + atlas.x) as usize;
+                let src_end = src_offset + atlas.width as usize;
+                if src_end <= glyph.alpha.len() {
+                    pixels[dst_offset..dst_offset + atlas.width as usize]
+                        .copy_from_slice(&glyph.alpha[src_offset..src_end]);
+                }
+            }
+        }
+        pixels
     }
 
     pub fn rasterize(&mut self, ch: char) -> Result<RasterizedGlyph, FontError> {
@@ -179,6 +205,7 @@ impl FontSystem {
         };
 
         self.glyph_cache.insert(ch, cached);
+        self.atlas_dirty = true;
 
         Ok(RasterizedGlyph {
             key,

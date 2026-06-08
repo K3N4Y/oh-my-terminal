@@ -56,7 +56,12 @@ fn resize_updates_child_stty() {
         String::from_utf8_lossy(&output)
     );
 
-    session.resize(PtySize { rows: 40, cols: 120 }).unwrap();
+    session
+        .resize(PtySize {
+            rows: 40,
+            cols: 120,
+        })
+        .unwrap();
 
     let mut reader = session.try_clone_reader().unwrap();
     let output = read_until(&mut reader, b"40 120", Duration::from_secs(2));

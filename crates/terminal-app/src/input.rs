@@ -1,4 +1,4 @@
-use winit::keyboard::{NamedKey, ModifiersState};
+use winit::keyboard::{ModifiersState, NamedKey};
 
 pub fn encode_text(text: &str) -> Vec<u8> {
     text.as_bytes().to_vec()

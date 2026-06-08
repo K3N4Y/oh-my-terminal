@@ -179,7 +179,13 @@ impl vte::Perform for Performer<'_> {
         }
     }
 
-    fn csi_dispatch(&mut self, params: &vte::Params, _intermediates: &[u8], _ignore: bool, action: char) {
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        _intermediates: &[u8],
+        _ignore: bool,
+        action: char,
+    ) {
         *self.pending_wrap = false;
         let params: Vec<u16> = params.iter().flat_map(|sub| sub.iter().copied()).collect();
         match action {
@@ -279,8 +285,7 @@ impl vte::Perform for Performer<'_> {
                         }
                         38 if i + 1 < params.len() => match params[i + 1] {
                             5 if i + 2 < params.len() => {
-                                self.current_cell.foreground =
-                                    Color::Indexed(params[i + 2] as u8);
+                                self.current_cell.foreground = Color::Indexed(params[i + 2] as u8);
                                 i += 2;
                             }
                             2 if i + 4 < params.len() => {
@@ -299,8 +304,7 @@ impl vte::Perform for Performer<'_> {
                         }
                         48 if i + 1 < params.len() => match params[i + 1] {
                             5 if i + 2 < params.len() => {
-                                self.current_cell.background =
-                                    Color::Indexed(params[i + 2] as u8);
+                                self.current_cell.background = Color::Indexed(params[i + 2] as u8);
                                 i += 2;
                             }
                             2 if i + 4 < params.len() => {

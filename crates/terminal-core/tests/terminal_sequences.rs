@@ -11,8 +11,14 @@ fn prints_wraps_and_moves_to_next_row() {
 fn applies_sgr_foreground_and_reset() {
     let mut terminal = Terminal::new(1, 2);
     terminal.process(b"\x1b[31mR\x1b[0mN");
-    assert_eq!(terminal.grid().cell(0, 0).unwrap().foreground, Color::Indexed(1));
-    assert_eq!(terminal.grid().cell(0, 1).unwrap().foreground, Color::Default);
+    assert_eq!(
+        terminal.grid().cell(0, 0).unwrap().foreground,
+        Color::Indexed(1)
+    );
+    assert_eq!(
+        terminal.grid().cell(0, 1).unwrap().foreground,
+        Color::Default
+    );
 }
 
 #[test]
@@ -124,7 +130,10 @@ fn erase_line_all() {
 fn sgr_256_color_foreground() {
     let mut terminal = Terminal::new(1, 1);
     terminal.process(b"\x1b[38;5;42mX");
-    assert_eq!(terminal.grid().cell(0, 0).unwrap().foreground, Color::Indexed(42));
+    assert_eq!(
+        terminal.grid().cell(0, 0).unwrap().foreground,
+        Color::Indexed(42)
+    );
 }
 
 #[test]
@@ -141,8 +150,14 @@ fn sgr_rgb_foreground() {
 fn sgr_background_and_reset() {
     let mut terminal = Terminal::new(1, 2);
     terminal.process(b"\x1b[44mA\x1b[0mB");
-    assert_eq!(terminal.grid().cell(0, 0).unwrap().background, Color::Indexed(4));
-    assert_eq!(terminal.grid().cell(0, 1).unwrap().background, Color::Default);
+    assert_eq!(
+        terminal.grid().cell(0, 0).unwrap().background,
+        Color::Indexed(4)
+    );
+    assert_eq!(
+        terminal.grid().cell(0, 1).unwrap().background,
+        Color::Default
+    );
 }
 
 #[test]

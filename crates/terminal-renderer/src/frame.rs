@@ -58,6 +58,14 @@ impl FrameBuilder {
         self.build_frame(terminal, &dirty_rows, rows, cols)
     }
 
+    pub fn take_atlas_dirty(&mut self) -> bool {
+        self.fonts.take_atlas_dirty()
+    }
+
+    pub fn atlas_pixels(&self) -> Vec<u8> {
+        self.fonts.atlas_pixels()
+    }
+
     fn build_frame(
         &mut self,
         terminal: &Terminal,
@@ -104,10 +112,7 @@ impl FrameBuilder {
                         self.glyphs.push(GlyphInstance {
                             position: [x, y],
                             size: [w, h],
-                            uv_min: [
-                                atlas.x as f32 / atlas_w,
-                                atlas.y as f32 / atlas_h,
-                            ],
+                            uv_min: [atlas.x as f32 / atlas_w, atlas.y as f32 / atlas_h],
                             uv_max: [
                                 (atlas.x + atlas.width) as f32 / atlas_w,
                                 (atlas.y + atlas.height) as f32 / atlas_h,

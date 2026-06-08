@@ -3,7 +3,7 @@ use terminal_app::input::*;
 use terminal_font::FontMetrics;
 use terminal_pty::PtySize;
 use winit::dpi::PhysicalSize;
-use winit::keyboard::{NamedKey, ModifiersState};
+use winit::keyboard::{ModifiersState, NamedKey};
 
 #[test]
 fn encodes_printable_text() {
@@ -169,10 +169,7 @@ fn encodes_alt_printable() {
 
 #[test]
 fn encodes_nothing_for_unsupported_key() {
-    assert_eq!(
-        encode_named(NamedKey::F13, ModifiersState::empty()),
-        None
-    );
+    assert_eq!(encode_named(NamedKey::F13, ModifiersState::empty()), None);
 }
 
 #[test]
@@ -204,9 +201,6 @@ fn clamps_minimum_dimensions() {
                 baseline: 12.0,
             }
         ),
-        PtySize {
-            rows: 1,
-            cols: 1,
-        }
+        PtySize { rows: 1, cols: 1 }
     );
 }

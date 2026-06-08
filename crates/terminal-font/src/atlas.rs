@@ -55,11 +55,7 @@ impl AtlasAllocator {
             return Some(entry);
         }
 
-        let new_shelf_y = self
-            .shelves
-            .last()
-            .map(|s| s.y + s.height)
-            .unwrap_or(0);
+        let new_shelf_y = self.shelves.last().map(|s| s.y + s.height).unwrap_or(0);
 
         if new_shelf_y + height > self.height {
             return None;
