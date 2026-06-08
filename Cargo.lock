@@ -2214,6 +2214,7 @@ version = "0.1.0"
 dependencies = [
  "bitflags 2.13.0",
  "criterion",
+ "memchr",
  "proptest",
  "thiserror 2.0.18",
  "vte",

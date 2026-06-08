@@ -1,5 +1,6 @@
 use crate::cell::{Attributes, Cell, Color};
 use crate::grid::Grid;
+use memchr::memchr_iter;
 
 #[derive(Clone, Debug)]
 pub struct Cursor {
@@ -48,18 +49,18 @@ impl Terminal {
     }
 
     pub fn process(&mut self, bytes: &[u8]) {
-        let mut performer = Performer {
-            grid: &mut self.grid,
-            cursor: &mut self.cursor,
-            saved_cursor: &mut self.saved_cursor,
-            current_cell: &mut self.current_cell,
-            pending_wrap: &mut self.pending_wrap,
-            alt_grid: &mut self.alt_grid,
-            alt_saved_cursor: &mut self.alt_saved_cursor,
-            bracketed_paste: &mut self.bracketed_paste,
-            pending_responses: &mut self.pending_responses,
-        };
-        self.parser.advance(&mut performer, bytes);
+        let mut prev = 0;
+        for esc_pos in memchr_iter(0x1B, bytes) {
+            if esc_pos > prev {
+                self.process_plain_text(&bytes[prev..esc_pos]);
+            }
+            let seq_end = esc_pos + escape_seq_len(&bytes[esc_pos..]);
+            self.advance_vte(&bytes[esc_pos..seq_end.min(bytes.len())]);
+            prev = seq_end.min(bytes.len());
+        }
+        if prev < bytes.len() {
+            self.process_plain_text(&bytes[prev..]);
+        }
     }
 
     pub fn resize(&mut self, rows: usize, cols: usize) {
@@ -102,6 +103,160 @@ impl Terminal {
             result.push(row);
         }
         result
+    }
+
+    fn wrap_if_needed(&mut self) {
+        if self.pending_wrap {
+            self.pending_wrap = false;
+            self.cursor.col = 0;
+            self.cursor.row += 1;
+            if self.cursor.row >= self.grid.rows() {
+                self.cursor.row = self.grid.rows() - 1;
+                self.scroll_up_fast();
+            }
+        }
+    }
+
+    fn put_char_fast(&mut self, c: char) {
+        self.wrap_if_needed();
+        let row = self.cursor.row;
+        let col = self.cursor.col;
+        if let Some(cell) = self.grid.cell_mut(row, col) {
+            cell.character = c;
+            cell.foreground = self.current_cell.foreground.clone();
+            cell.background = self.current_cell.background.clone();
+            cell.attributes = self.current_cell.attributes;
+        }
+        if self.cursor.col + 1 < self.grid.cols() {
+            self.cursor.col += 1;
+        } else {
+            self.pending_wrap = true;
+        }
+    }
+
+    fn line_feed_fast(&mut self) {
+        self.pending_wrap = false;
+        if self.cursor.row + 1 >= self.grid.rows() {
+            self.scroll_up_fast();
+        } else {
+            self.cursor.row += 1;
+        }
+    }
+
+    fn scroll_up_fast(&mut self) {
+        let rows = self.grid.rows();
+        let cols = self.grid.cols();
+        for r in 0..rows - 1 {
+            for c in 0..cols {
+                let cell = self.grid.cell(r + 1, c).unwrap().clone();
+                *self.grid.cell_mut(r, c).unwrap() = cell;
+            }
+        }
+        for c in 0..cols {
+            *self.grid.cell_mut(rows - 1, c).unwrap() = Cell::default();
+        }
+    }
+
+    fn process_plain_text(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match b {
+                0x20..=0x7E => {
+                    self.put_char_fast(b as char);
+                    i += 1;
+                }
+                0x0A | 0x0B | 0x0C => {
+                    self.line_feed_fast();
+                    i += 1;
+                }
+                0x0D => {
+                    self.pending_wrap = false;
+                    self.cursor.col = 0;
+                    i += 1;
+                }
+                0x08 => {
+                    self.pending_wrap = false;
+                    self.cursor.col = self.cursor.col.saturating_sub(1);
+                    i += 1;
+                }
+                0x09 => {
+                    self.pending_wrap = false;
+                    let next_tab = ((self.cursor.col / 8) + 1) * 8;
+                    self.cursor.col = next_tab.min(self.grid.cols() - 1);
+                    i += 1;
+                }
+                0x00..=0x07 | 0x0E..=0x1F => {
+                    i += 1;
+                }
+                0x7F => {
+                    i += 1;
+                }
+                _ => {
+                    let start = i;
+                    while i < bytes.len() && bytes[i] >= 0x80 {
+                        i += 1;
+                    }
+                    self.advance_vte(&bytes[start..i]);
+                }
+            }
+        }
+    }
+
+    fn advance_vte(&mut self, bytes: &[u8]) {
+        let mut performer = Performer {
+            grid: &mut self.grid,
+            cursor: &mut self.cursor,
+            saved_cursor: &mut self.saved_cursor,
+            current_cell: &mut self.current_cell,
+            pending_wrap: &mut self.pending_wrap,
+            alt_grid: &mut self.alt_grid,
+            alt_saved_cursor: &mut self.alt_saved_cursor,
+            bracketed_paste: &mut self.bracketed_paste,
+            pending_responses: &mut self.pending_responses,
+        };
+        self.parser.advance(&mut performer, bytes);
+    }
+}
+
+fn escape_seq_len(bytes: &[u8]) -> usize {
+    if bytes.len() < 2 {
+        return bytes.len();
+    }
+    match bytes[1] {
+        b'[' => {
+            for i in 2..bytes.len() {
+                if (0x40..=0x7E).contains(&bytes[i]) {
+                    return i + 1;
+                }
+            }
+            bytes.len()
+        }
+        b']' => {
+            let mut i = 2;
+            while i < bytes.len() {
+                if bytes[i] == 0x07 {
+                    return i + 1;
+                }
+                if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                    return i + 2;
+                }
+                i += 1;
+            }
+            bytes.len()
+        }
+        _ => {
+            if bytes[1].wrapping_sub(0x20) < 0x10 {
+                for i in 2..bytes.len() {
+                    if (0x30..=0x7E).contains(&bytes[i]) {
+                        return i + 1;
+                    }
+                }
+                bytes.len()
+            } else {
+                2
+            }
+        }
     }
 }
 
@@ -243,7 +398,7 @@ impl Performer<'_> {
                     2
                 }
             }
-            _ => 2,
+        _ => 2,
         };
         push_response(
             self.pending_responses,
