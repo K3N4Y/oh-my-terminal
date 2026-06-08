@@ -6,3 +6,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+pollster = "0.4.0"
+terminal-core = { version = "0.1.0", path = "../terminal-core" }
+terminal-font = { version = "0.1.0", path = "../terminal-font" }
+terminal-pty = { version = "0.1.0", path = "../terminal-pty" }
+terminal-renderer = { version = "0.1.0", path = "../terminal-renderer" }
+terminal-runtime = { version = "0.1.0", path = "../terminal-runtime" }
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+winit = "0.30.13"
