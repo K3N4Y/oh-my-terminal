@@ -40,6 +40,14 @@ fn encodes_tab() {
 }
 
 #[test]
+fn encodes_space() {
+    assert_eq!(
+        encode_named(NamedKey::Space, ModifiersState::empty()),
+        Some(b" ".to_vec())
+    );
+}
+
+#[test]
 fn encodes_escape() {
     assert_eq!(
         encode_named(NamedKey::Escape, ModifiersState::empty()),
@@ -170,6 +178,46 @@ fn encodes_alt_printable() {
 #[test]
 fn encodes_nothing_for_unsupported_key() {
     assert_eq!(encode_named(NamedKey::F13, ModifiersState::empty()), None);
+}
+
+#[test]
+fn encodes_shift_enter() {
+    assert_eq!(
+        encode_named(NamedKey::Enter, ModifiersState::SHIFT),
+        Some(b"\x1b[13;2u".to_vec())
+    );
+}
+
+#[test]
+fn encodes_ctrl_backspace() {
+    assert_eq!(
+        encode_named(NamedKey::Backspace, ModifiersState::CONTROL),
+        Some(b"\x1b[127;5u".to_vec())
+    );
+}
+
+#[test]
+fn encodes_ctrl_left_arrow() {
+    assert_eq!(
+        encode_named(NamedKey::ArrowLeft, ModifiersState::CONTROL),
+        Some(b"\x1b[1;5D".to_vec())
+    );
+}
+
+#[test]
+fn encodes_alt_delete() {
+    assert_eq!(
+        encode_named(NamedKey::Delete, ModifiersState::ALT),
+        Some(b"\x1b[3;3~".to_vec())
+    );
+}
+
+#[test]
+fn encodes_ctrl_space() {
+    assert_eq!(
+        encode_named(NamedKey::Space, ModifiersState::CONTROL),
+        Some(b"\x00".to_vec())
+    );
 }
 
 #[test]

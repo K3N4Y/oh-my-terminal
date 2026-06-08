@@ -1,7 +1,7 @@
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
@@ -48,6 +48,16 @@ pub enum PtyError {
     Spawn(String),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PtyChild(Pid);
+
+impl PtyChild {
+    pub fn terminate(&self) -> Result<(), PtyError> {
+        kill(self.0, Signal::SIGTERM)?;
+        Ok(())
+    }
+}
+
 pub struct PtySession {
     master: OwnedFd,
     child: Pid,
@@ -89,6 +99,10 @@ impl PtySession {
 
                 let _ = setsid();
 
+                if unsafe { libc::ioctl(slave.as_fd().as_raw_fd(), libc::TIOCSCTTY, 0) } < 0 {
+                    unsafe { libc::_exit(126) };
+                }
+
                 let _ = dup2_stdin(&slave);
                 let _ = dup2_stdout(&slave);
                 let _ = dup2_stderr(&slave);
@@ -100,6 +114,10 @@ impl PtySession {
                 unsafe { libc::_exit(127) };
             }
         }
+    }
+
+    pub fn child(&self) -> PtyChild {
+        PtyChild(self.child)
     }
 
     pub fn try_clone_reader(&self) -> Result<File, PtyError> {

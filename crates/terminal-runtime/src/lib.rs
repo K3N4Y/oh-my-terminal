@@ -10,7 +10,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender, bounded};
 
 #[cfg(target_os = "linux")]
-use terminal_pty::PtySession;
+use terminal_pty::{PtyChild, PtySession};
 
 pub trait PtyTransport: Read + Write + Send {
     fn try_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
@@ -155,6 +155,8 @@ pub struct Runtime {
     shutdown_tx: Sender<()>,
     joins: Vec<JoinHandle<()>>,
     transport_shutdown: Option<Box<dyn Fn() + Send>>,
+    #[cfg(target_os = "linux")]
+    pty_child: Option<PtyChild>,
 }
 
 impl Runtime {
@@ -167,6 +169,8 @@ impl Runtime {
         let (event_tx, event_rx) = bounded(config.output_capacity);
         let (input_tx, input_rx) = bounded(config.input_capacity);
         let (shutdown_tx, shutdown_rx) = bounded(1);
+
+        let pty_child = pty.child();
 
         let reader_handle =
             worker::spawn_reader(reader_file, event_tx.clone(), shutdown_rx.clone(), &config);
@@ -190,6 +194,7 @@ impl Runtime {
             shutdown_tx,
             joins: vec![reader_handle, writer_handle, monitor_handle],
             transport_shutdown: None,
+            pty_child: Some(pty_child),
         })
     }
 
@@ -226,6 +231,8 @@ impl Runtime {
             shutdown_tx,
             joins: vec![reader_handle, writer_handle],
             transport_shutdown: Some(transport_shutdown),
+            #[cfg(target_os = "linux")]
+            pty_child: None,
         }
     }
 
@@ -251,6 +258,11 @@ impl Runtime {
 
         if let Some(f) = self.transport_shutdown.take() {
             f();
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(child) = self.pty_child.take() {
+            let _ = child.terminate();
         }
 
         let _ = self.shutdown_tx.send(());

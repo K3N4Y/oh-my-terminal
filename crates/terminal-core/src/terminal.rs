@@ -28,6 +28,7 @@ pub struct Terminal {
     pending_wrap: bool,
     alt_grid: Option<Grid>,
     alt_saved_cursor: Option<Cursor>,
+    bracketed_paste: bool,
 }
 
 impl Terminal {
@@ -42,6 +43,7 @@ impl Terminal {
             pending_wrap: false,
             alt_grid: None,
             alt_saved_cursor: None,
+            bracketed_paste: false,
         }
     }
 
@@ -54,6 +56,8 @@ impl Terminal {
             pending_wrap: &mut self.pending_wrap,
             alt_grid: &mut self.alt_grid,
             alt_saved_cursor: &mut self.alt_saved_cursor,
+            bracketed_paste: &mut self.bracketed_paste,
+            pending_responses: &mut self.pending_responses,
         };
         self.parser.advance(&mut performer, bytes);
     }
@@ -109,6 +113,12 @@ struct Performer<'a> {
     pending_wrap: &'a mut bool,
     alt_grid: &'a mut Option<Grid>,
     alt_saved_cursor: &'a mut Option<Cursor>,
+    bracketed_paste: &'a mut bool,
+    pending_responses: &'a mut Vec<u8>,
+}
+
+fn push_response(buf: &mut Vec<u8>, response: &[u8]) {
+    buf.extend_from_slice(response);
 }
 
 impl Performer<'_> {
@@ -163,6 +173,124 @@ impl Performer<'_> {
             *self.grid.cell_mut(rows - 1, c).unwrap() = Cell::default();
         }
     }
+
+    fn reset_state(&mut self) {
+        let rows = self.grid.rows();
+        let cols = self.grid.cols();
+        *self.grid = Grid::new(rows, cols);
+        *self.cursor = Cursor::default();
+        *self.saved_cursor = Cursor::default();
+        *self.current_cell = Cell::default();
+        *self.pending_wrap = false;
+        *self.alt_grid = None;
+        *self.alt_saved_cursor = None;
+        *self.bracketed_paste = false;
+    }
+
+    fn enter_alternate_screen(&mut self) {
+        if self.alt_grid.is_some() {
+            return;
+        }
+        *self.alt_saved_cursor = Some(self.cursor.clone());
+        let rows = self.grid.rows();
+        let cols = self.grid.cols();
+        let fresh = Grid::new(rows, cols);
+        let old_grid = std::mem::replace(self.grid, fresh);
+        *self.alt_grid = Some(old_grid);
+        *self.cursor = Cursor::default();
+        *self.pending_wrap = false;
+    }
+
+    fn leave_alternate_screen(&mut self) {
+        if let Some(alt) = self.alt_grid.take() {
+            let _ = std::mem::replace(self.grid, alt);
+            if let Some(saved) = self.alt_saved_cursor.take() {
+                *self.cursor = saved;
+            }
+        }
+    }
+
+    fn set_private_mode(&mut self, mode: u16, enabled: bool) {
+        match mode {
+            25 => self.cursor.visible = enabled,
+            1049 if enabled => self.enter_alternate_screen(),
+            1049 => self.leave_alternate_screen(),
+            2004 => *self.bracketed_paste = enabled,
+            _ => {}
+        }
+    }
+
+    fn report_private_mode(&mut self, mode: u16) {
+        let value = match mode {
+            25 => {
+                if self.cursor.visible {
+                    1
+                } else {
+                    2
+                }
+            }
+            1049 => {
+                if self.alt_grid.is_some() {
+                    1
+                } else {
+                    2
+                }
+            }
+            2004 => {
+                if *self.bracketed_paste {
+                    1
+                } else {
+                    2
+                }
+            }
+            _ => 2,
+        };
+        push_response(
+            self.pending_responses,
+            format!("\x1b[?{mode};{value}$y").as_bytes(),
+        );
+    }
+
+    fn handle_query(&mut self, params: &[u16], intermediates: &[u8], action: char) {
+        match action {
+            'n' if intermediates.is_empty() => {
+                let ps = params.first().copied().unwrap_or(0);
+                match ps {
+                    5 => push_response(self.pending_responses, b"\x1b[0n"),
+                    6 => {
+                        let row = self.cursor.row + 1;
+                        let col = self.cursor.col + 1;
+                        push_response(
+                            self.pending_responses,
+                            format!("\x1b[{row};{col}R").as_bytes(),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            'c' => match intermediates {
+                [] if params.first().copied().unwrap_or(0) == 0 => {
+                    push_response(self.pending_responses, b"\x1b[?1;2c")
+                }
+                [b'?'] => push_response(self.pending_responses, b"\x1b[?1;2c"),
+                [b'>'] => push_response(self.pending_responses, b"\x1b[>1;2;3c"),
+                _ => {}
+            },
+            't' if intermediates.is_empty() && params.first() == Some(&18) => {
+                let rows = self.grid.rows();
+                let cols = self.grid.cols();
+                push_response(
+                    self.pending_responses,
+                    format!("\x1b[8;{rows};{cols}t").as_bytes(),
+                );
+            }
+            'p' if intermediates == [b'?', b'$'] => {
+                let mode = params.first().copied().unwrap_or(0);
+                self.report_private_mode(mode);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl vte::Perform for Performer<'_> {
@@ -201,28 +329,30 @@ impl vte::Perform for Performer<'_> {
         let params: Vec<u16> = params.iter().flat_map(|sub| sub.iter().copied()).collect();
         if intermediates == b"?" {
             match action {
-                'h' if params.contains(&1049) && self.alt_grid.is_none() => {
-                    *self.alt_saved_cursor = Some(self.cursor.clone());
-                    let rows = self.grid.rows();
-                    let cols = self.grid.cols();
-                    let fresh = Grid::new(rows, cols);
-                    let old_grid = std::mem::replace(self.grid, fresh);
-                    *self.alt_grid = Some(old_grid);
-                    *self.cursor = Cursor::default();
-                    *self.pending_wrap = false;
-                }
-                'l' if params.contains(&1049) => {
-                    if let Some(alt) = self.alt_grid.take() {
-                        let _ = std::mem::replace(self.grid, alt);
-                        if let Some(saved) = self.alt_saved_cursor.take() {
-                            *self.cursor = saved;
-                        }
+                'h' => {
+                    for mode in &params {
+                        self.set_private_mode(*mode, true);
                     }
                 }
-                _ => {}
+                'l' => {
+                    for mode in &params {
+                        self.set_private_mode(*mode, false);
+                    }
+                }
+                _ => self.handle_query(&params, intermediates, action),
             }
             return;
         }
+
+        if matches!(action, 'n' | 'c' | 't') {
+            self.handle_query(&params, intermediates, action);
+            return;
+        }
+        if action == 'p' && intermediates == [b'?', b'$'] {
+            self.handle_query(&params, intermediates, action);
+            return;
+        }
+
         match action {
             'A' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
@@ -367,6 +497,12 @@ impl vte::Perform for Performer<'_> {
                 self.cursor.visible = self.saved_cursor.visible;
             }
             _ => {}
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        if intermediates.is_empty() && byte == b'c' {
+            self.reset_state();
         }
     }
 }

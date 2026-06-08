@@ -206,6 +206,58 @@ fn alternate_screen_save_and_restore() {
 }
 
 #[test]
+fn device_status_report_responds_ok() {
+    let mut terminal = Terminal::new(2, 3);
+    terminal.process(b"\x1b[5n");
+    assert_eq!(terminal.take_responses(), b"\x1b[0n");
+}
+
+#[test]
+fn cursor_position_report_uses_one_based_coordinates() {
+    let mut terminal = Terminal::new(3, 5);
+    terminal.process(b"\x1b[2;3H\x1b[6n");
+    assert_eq!(terminal.take_responses(), b"\x1b[2;3R");
+}
+
+#[test]
+fn primary_device_attributes_responds_like_xterm() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"\x1b[c");
+    assert_eq!(terminal.take_responses(), b"\x1b[?1;2c");
+}
+
+#[test]
+fn reports_text_area_size_in_characters() {
+    let mut terminal = Terminal::new(24, 80);
+    terminal.process(b"\x1b[18t");
+    assert_eq!(terminal.take_responses(), b"\x1b[8;24;80t");
+}
+
+#[test]
+fn reports_private_mode_state() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"\x1b[?25l\x1b[?25$p");
+    assert_eq!(terminal.take_responses(), b"\x1b[?25;2$y");
+    assert!(!terminal.cursor().visible);
+}
+
+#[test]
+fn bracketed_paste_mode_can_be_enabled_and_queried() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"\x1b[?2004h\x1b[?2004$p");
+    assert_eq!(terminal.take_responses(), b"\x1b[?2004;1$y");
+}
+
+#[test]
+fn full_reset_clears_screen_and_modes() {
+    let mut terminal = Terminal::new(2, 2);
+    terminal.process(b"\x1b[31mAB\x1b[?2004h\x1b[?25l\x1bc");
+    assert_eq!(terminal.text(), ["  ", "  "]);
+    assert!(terminal.cursor().visible);
+    assert_eq!(terminal.take_responses(), b"");
+}
+
+#[test]
 fn resize_while_in_alt_screen_preserves_both_grids() {
     let mut terminal = Terminal::new(2, 3);
     terminal.process(b"main");

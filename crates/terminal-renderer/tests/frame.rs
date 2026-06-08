@@ -1,4 +1,4 @@
-use terminal_core::Terminal;
+use terminal_core::{Attributes, Terminal};
 use terminal_font::FontSystem;
 use terminal_renderer::FrameBuilder;
 
@@ -14,6 +14,50 @@ fn full_frame_counts() {
     assert_eq!(frame.backgrounds.len(), 2);
     assert_eq!(frame.glyphs.len(), 3);
     assert!(frame.cursor.is_some());
+}
+
+#[test]
+fn inverse_swaps_background_and_foreground() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"\x1b[7mX\x1b[0m");
+
+    let fonts = FontSystem::load_default(14.0).unwrap();
+    let mut builder = FrameBuilder::new(fonts);
+    let frame = builder.prepare_full(&terminal);
+
+    let cell = terminal.grid().cell(0, 0).unwrap();
+    assert!(cell.attributes.contains(Attributes::INVERSE));
+    assert_eq!(frame.backgrounds.len(), 1);
+    assert_eq!(frame.glyphs.len(), 1);
+}
+
+#[test]
+fn underline_adds_decoration_background() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"\x1b[4m_\x1b[0m");
+
+    let fonts = FontSystem::load_default(14.0).unwrap();
+    let mut builder = FrameBuilder::new(fonts);
+    let frame = builder.prepare_full(&terminal);
+
+    let cell = terminal.grid().cell(0, 0).unwrap();
+    assert!(cell.attributes.contains(Attributes::UNDERLINE));
+    assert_eq!(frame.glyphs.len(), 1);
+    assert_eq!(frame.backgrounds.len(), 1);
+}
+
+#[test]
+fn bold_renders_glyph() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"\x1b[1mB\x1b[0m");
+
+    let fonts = FontSystem::load_default(14.0).unwrap();
+    let mut builder = FrameBuilder::new(fonts);
+    let frame = builder.prepare_full(&terminal);
+
+    let cell = terminal.grid().cell(0, 0).unwrap();
+    assert!(cell.attributes.contains(Attributes::BOLD));
+    assert_eq!(frame.glyphs.len(), 1);
 }
 
 #[test]

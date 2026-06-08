@@ -14,7 +14,7 @@ fn repeated_glyph_requests_reuse_the_same_atlas_entry() {
     let mut fonts = FontSystem::load_default(14.0).unwrap();
     let first = fonts.rasterize('A').unwrap();
     let second = fonts.rasterize('A').unwrap();
-    assert_eq!(first.key, second.key);
+    assert_eq!(first.atlas, second.atlas);
 }
 
 #[test]

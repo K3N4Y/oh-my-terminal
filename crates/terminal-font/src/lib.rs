@@ -27,14 +27,19 @@ pub struct FontMetrics {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GlyphKey {
+struct GlyphCacheKey {
     ch: char,
-    cache_key: u64,
+    style: GlyphStyle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlyphStyle {
+    bold: bool,
+    italic: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct RasterizedGlyph {
-    pub key: GlyphKey,
     pub atlas: AtlasEntry,
     pub width: u32,
     pub height: u32,
@@ -44,7 +49,6 @@ pub struct RasterizedGlyph {
 }
 
 struct CachedGlyph {
-    key: GlyphKey,
     atlas: AtlasEntry,
     width: u32,
     height: u32,
@@ -53,14 +57,18 @@ struct CachedGlyph {
     alpha: Vec<u8>,
 }
 
+#[derive(Clone)]
+struct FontFace {
+    data: Vec<u8>,
+    index: usize,
+}
+
 pub struct FontSystem {
-    font_data: Vec<u8>,
-    font_index: usize,
+    faces: [FontFace; 4],
     scale_context: ScaleContext,
     metrics: FontMetrics,
-    glyph_cache: HashMap<char, CachedGlyph>,
+    glyph_cache: HashMap<GlyphCacheKey, CachedGlyph>,
     atlas: AtlasAllocator,
-    next_cache_key: u64,
     atlas_dirty: bool,
 }
 
@@ -69,27 +77,54 @@ impl FontSystem {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
 
-        let query = fontdb::Query {
+        let normal_query = fontdb::Query {
             families: &[fontdb::Family::Monospace],
             weight: fontdb::Weight::NORMAL,
             stretch: fontdb::Stretch::Normal,
             style: fontdb::Style::Normal,
         };
 
-        let face_id = db
-            .query(&query)
+        let normal_id = db
+            .query(&normal_query)
             .or_else(|| db.faces().next().map(|face| face.id))
             .ok_or(FontError::NoMonospaceFont)?;
 
-        let (font_data, font_index) = db
-            .with_face_data(face_id, |data, index| (data.to_vec(), index as usize))
-            .ok_or(FontError::FontReadError)?;
+        let normal_face = load_face(&db, normal_id)?;
+        let family_name = db
+            .face(normal_id)
+            .and_then(|face| face.families.first().map(|(name, _)| name.clone()));
+
+        let family = family_name
+            .as_deref()
+            .map(fontdb::Family::Name)
+            .unwrap_or(fontdb::Family::Monospace);
+
+        let bold_face = query_face(
+            &db,
+            &family,
+            fontdb::Weight::BOLD,
+            fontdb::Style::Normal,
+        )
+        .unwrap_or_else(|| normal_face.clone());
+        let italic_face = query_face(
+            &db,
+            &family,
+            fontdb::Weight::NORMAL,
+            fontdb::Style::Italic,
+        )
+        .unwrap_or_else(|| normal_face.clone());
+        let bold_italic_face = query_face(
+            &db,
+            &family,
+            fontdb::Weight::BOLD,
+            fontdb::Style::Italic,
+        )
+        .unwrap_or_else(|| italic_face.clone());
 
         let font_ref =
-            FontRef::from_index(&font_data, font_index).ok_or(FontError::FontReadError)?;
+            FontRef::from_index(&normal_face.data, normal_face.index).ok_or(FontError::FontReadError)?;
 
         let scale_context = ScaleContext::new();
-
         let swash_metrics = font_ref.metrics(&[]).scale(pixel_size);
         let cell_width = swash_metrics.average_width;
         let cell_height = swash_metrics.ascent - swash_metrics.descent + swash_metrics.leading;
@@ -102,13 +137,11 @@ impl FontSystem {
         };
 
         Ok(Self {
-            font_data,
-            font_index,
+            faces: [normal_face, bold_face, italic_face, bold_italic_face],
             scale_context,
             metrics,
             glyph_cache: HashMap::new(),
             atlas: AtlasAllocator::new(1024, 1024),
-            next_cache_key: 0,
             atlas_dirty: false,
         })
     }
@@ -146,9 +179,20 @@ impl FontSystem {
     }
 
     pub fn rasterize(&mut self, ch: char) -> Result<RasterizedGlyph, FontError> {
-        if let Some(cached) = self.glyph_cache.get(&ch) {
+        self.rasterize_styled(ch, false, false)
+    }
+
+    pub fn rasterize_styled(
+        &mut self,
+        ch: char,
+        bold: bool,
+        italic: bool,
+    ) -> Result<RasterizedGlyph, FontError> {
+        let style = GlyphStyle { bold, italic };
+        let key = GlyphCacheKey { ch, style };
+
+        if let Some(cached) = self.glyph_cache.get(&key) {
             return Ok(RasterizedGlyph {
-                key: cached.key,
                 atlas: cached.atlas,
                 width: cached.width,
                 height: cached.height,
@@ -158,8 +202,9 @@ impl FontSystem {
             });
         }
 
-        let font_ref = FontRef::from_index(&self.font_data, self.font_index)
-            .ok_or(FontError::FontReadError)?;
+        let face = self.face_for_style(style).clone();
+        let font_ref =
+            FontRef::from_index(&face.data, face.index).ok_or(FontError::FontReadError)?;
 
         let mut scaler = self
             .scale_context
@@ -187,28 +232,22 @@ impl FontSystem {
             .allocate(width, height)
             .ok_or(FontError::AtlasFull)?;
 
-        let cache_key = self.next_cache_key;
-        self.next_cache_key += 1;
-
-        let key = GlyphKey { ch, cache_key };
-
         let alpha = image.data;
 
-        let cached = CachedGlyph {
+        self.glyph_cache.insert(
             key,
-            atlas,
-            width,
-            height,
-            left,
-            top,
-            alpha: alpha.clone(),
-        };
-
-        self.glyph_cache.insert(ch, cached);
+            CachedGlyph {
+                atlas,
+                width,
+                height,
+                left,
+                top,
+                alpha: alpha.clone(),
+            },
+        );
         self.atlas_dirty = true;
 
         Ok(RasterizedGlyph {
-            key,
             atlas,
             width,
             height,
@@ -217,4 +256,38 @@ impl FontSystem {
             alpha,
         })
     }
+
+    fn face_for_style(&self, style: GlyphStyle) -> &FontFace {
+        let index = match (style.bold, style.italic) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (true, true) => 3,
+        };
+        &self.faces[index]
+    }
+}
+
+fn load_face(db: &fontdb::Database, face_id: fontdb::ID) -> Result<FontFace, FontError> {
+    db.with_face_data(face_id, |data, index| FontFace {
+        data: data.to_vec(),
+        index: index as usize,
+    })
+    .ok_or(FontError::FontReadError)
+}
+
+fn query_face(
+    db: &fontdb::Database,
+    family: &fontdb::Family,
+    weight: fontdb::Weight,
+    style: fontdb::Style,
+) -> Option<FontFace> {
+    let query = fontdb::Query {
+        families: &[family.clone()],
+        weight,
+        stretch: fontdb::Stretch::Normal,
+        style,
+    };
+    db.query(&query)
+        .and_then(|id| load_face(db, id).ok())
 }

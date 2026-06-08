@@ -1,9 +1,12 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use terminal_runtime::{Runtime, RuntimeConfig, RuntimeError, RuntimeEvent};
+
+#[cfg(target_os = "linux")]
+use terminal_pty::{CommandSpec, PtySession, PtySize};
 
 struct ScriptedTransport {
     chunks: Mutex<VecDeque<Vec<u8>>>,
@@ -92,6 +95,24 @@ fn shutdown_is_idempotent_and_joins_workers() {
     let mut runtime = Runtime::start_for_test(transport, RuntimeConfig::default());
     runtime.shutdown().unwrap();
     runtime.shutdown().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shutdown_terminates_long_running_child_without_hanging() {
+    let pty = PtySession::spawn(
+        CommandSpec::new("sleep").args(["3600"]),
+        PtySize { rows: 24, cols: 80 },
+    )
+    .unwrap();
+    let mut runtime = Runtime::start(pty).unwrap();
+
+    let start = Instant::now();
+    runtime.shutdown().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "shutdown should not block waiting for a long-running child"
+    );
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use terminal_core::{Color, Terminal};
+use terminal_core::{Attributes, Cell, Color, Terminal};
 use terminal_font::FontSystem;
 
 #[repr(C)]
@@ -87,25 +87,32 @@ impl FrameBuilder {
         let atlas_w = atlas_w as f32;
         let atlas_h = atlas_h as f32;
 
+        let underline_height = (cell_h * 0.1).max(1.0);
+
         for &row in rows_to_process {
             for col in 0..cols {
                 let cell = grid.cell(row, col).unwrap();
-                let bg_color = resolve_color(&cell.background, false);
+                let (fg_color, bg_color) = resolve_cell_colors(cell);
+                let cell_x = col as f32 * cell_w;
+                let cell_y = row as f32 * cell_h;
 
-                if bg_color != default_bg {
+                if bg_color != default_bg
+                    || cell.attributes.contains(Attributes::INVERSE)
+                {
                     self.backgrounds.push(BackgroundInstance {
-                        position: [col as f32 * cell_w, row as f32 * cell_h],
+                        position: [cell_x, cell_y],
                         size: [cell_w, cell_h],
                         color: bg_color,
                     });
                 }
 
                 if cell.character != ' ' && !cell.character.is_control() {
-                    let fg_color = resolve_color(&cell.foreground, true);
-                    if let Ok(glyph) = self.fonts.rasterize(cell.character) {
+                    let bold = cell.attributes.contains(Attributes::BOLD);
+                    let italic = cell.attributes.contains(Attributes::ITALIC);
+                    if let Ok(glyph) = self.fonts.rasterize_styled(cell.character, bold, italic) {
                         let atlas = glyph.atlas;
-                        let x = col as f32 * cell_w + glyph.left as f32;
-                        let y = row as f32 * cell_h + baseline - glyph.top as f32;
+                        let x = cell_x + glyph.left as f32;
+                        let y = cell_y + baseline - glyph.top as f32;
                         let w = atlas.width as f32;
                         let h = atlas.height as f32;
 
@@ -120,6 +127,14 @@ impl FrameBuilder {
                             color: fg_color,
                         });
                     }
+                }
+
+                if cell.attributes.contains(Attributes::UNDERLINE) {
+                    self.backgrounds.push(BackgroundInstance {
+                        position: [cell_x, cell_y + cell_h - underline_height],
+                        size: [cell_w, underline_height],
+                        color: fg_color,
+                    });
                 }
             }
         }
@@ -148,6 +163,30 @@ impl FrameBuilder {
             dirty_rows: rows_to_process.to_vec(),
         }
     }
+}
+
+fn resolve_cell_colors(cell: &Cell) -> ([f32; 4], [f32; 4]) {
+    let mut fg = resolve_color(&cell.foreground, true);
+    let mut bg = resolve_color(&cell.background, false);
+
+    if cell.attributes.contains(Attributes::INVERSE) {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+
+    if cell.attributes.contains(Attributes::BOLD) {
+        fg = brighten_rgba(fg);
+    }
+
+    (fg, bg)
+}
+
+fn brighten_rgba(color: [f32; 4]) -> [f32; 4] {
+    [
+        (color[0] * 1.2 + 0.1).min(1.0),
+        (color[1] * 1.2 + 0.1).min(1.0),
+        (color[2] * 1.2 + 0.1).min(1.0),
+        color[3],
+    ]
 }
 
 fn resolve_color(color: &Color, is_fg: bool) -> [f32; 4] {

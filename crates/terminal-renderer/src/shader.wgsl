@@ -30,10 +30,7 @@ fn vs_bg(
         0.0,
         1.0,
     );
-    return VsBgOut {
-        clip_position: clip,
-        color: instance_color,
-    };
+    return VsBgOut(clip, instance_color);
 }
 
 @fragment
@@ -58,11 +55,7 @@ fn vs_glyph(
         1.0,
     );
     let uv = uv_min + vertex_pos * (uv_max - uv_min);
-    return VsGlyphOut {
-        clip_position: clip,
-        uv: uv,
-        color: instance_color,
-    };
+    return VsGlyphOut(clip, uv, instance_color);
 }
 
 @group(1) @binding(0)
