@@ -6,3 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+libc = "0.2.186"
+nix = { version = "0.31.3", features = ["fs", "process", "signal", "term"] }
+thiserror = "2.0.18"

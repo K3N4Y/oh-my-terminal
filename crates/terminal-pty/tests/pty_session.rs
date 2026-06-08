@@ -1,0 +1,70 @@
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+use terminal_pty::{CommandSpec, PtySession, PtySize};
+
+fn read_until<R: Read>(reader: &mut R, pattern: &[u8], timeout: Duration) -> Vec<u8> {
+    let start = Instant::now();
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        if start.elapsed() >= timeout {
+            break;
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(pattern.len()).any(|w| w == pattern) {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+#[test]
+fn child_receives_input_and_reports_output() {
+    let mut session = PtySession::spawn(
+        CommandSpec::new("/bin/sh").args(["-c", "read line; printf 'got:%s\n' \"$line\""]),
+        PtySize { rows: 24, cols: 80 },
+    )
+    .unwrap();
+
+    session.write_all(b"hello\n").unwrap();
+    let output = read_until(&mut session, b"got:hello", Duration::from_secs(2));
+    assert!(output.windows(9).any(|part| part == b"got:hello"));
+    assert!(session.wait().unwrap().success());
+}
+
+#[test]
+fn resize_updates_child_stty() {
+    let mut session = PtySession::spawn(
+        CommandSpec::new("/bin/sh").args(["-c", "while true; do stty size; sleep 0.1; done"]),
+        PtySize { rows: 24, cols: 80 },
+    )
+    .unwrap();
+
+    let output = read_until(&mut session, b"24 80", Duration::from_secs(2));
+    assert!(
+        output.windows(5).any(|w| w == b"24 80"),
+        "expected initial size '24 80' in output: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+
+    session.resize(PtySize { rows: 40, cols: 120 }).unwrap();
+
+    let mut reader = session.try_clone_reader().unwrap();
+    let output = read_until(&mut reader, b"40 120", Duration::from_secs(2));
+    assert!(
+        output.windows(6).any(|w| w == b"40 120"),
+        "expected resized '40 120' in output: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+
+    session.terminate().unwrap();
+}
