@@ -1,7 +1,14 @@
-# Tauri + Vanilla
+# Oh My Terminal
 
-This template should help get you started developing with Tauri in vanilla HTML, CSS and Javascript.
+A native, GPU-rendered Linux terminal emulator written in Rust.
 
-## Recommended IDE Setup
+## Development
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run -p terminal-app
+```
+
+The v1 architecture and implementation plan live under `docs/superpowers/`.
