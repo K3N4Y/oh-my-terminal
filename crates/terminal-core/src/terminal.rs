@@ -55,11 +55,119 @@ impl Terminal {
                 self.process_plain_text(&bytes[prev..esc_pos]);
             }
             let seq_end = esc_pos + escape_seq_len(&bytes[esc_pos..]);
-            self.advance_vte(&bytes[esc_pos..seq_end.min(bytes.len())]);
+            let seq = &bytes[esc_pos..seq_end.min(bytes.len())];
+            if !self.try_csi_fast_path(seq) {
+                self.advance_vte(seq);
+            }
             prev = seq_end.min(bytes.len());
         }
         if prev < bytes.len() {
             self.process_plain_text(&bytes[prev..]);
+        }
+    }
+
+    fn try_csi_fast_path(&mut self, seq: &[u8]) -> bool {
+        if seq.len() < 3 {
+            return false;
+        }
+        if seq[0] != 0x1B || seq[1] != b'[' {
+            return false;
+        }
+        let final_byte = seq[seq.len() - 1];
+        if !(0x40..=0x7E).contains(&final_byte) {
+            return false;
+        }
+        let param_region = &seq[2..seq.len() - 1];
+        for &b in param_region {
+            if !b.is_ascii_digit() && b != b';' {
+                return false;
+            }
+        }
+        let mut params = [0u16; 24];
+        let mut count: usize = 0;
+        if !param_region.is_empty() {
+            let mut val: u16 = 0;
+            let mut has_val = false;
+            for &b in param_region.iter() {
+                if b == b';' {
+                    if count >= 24 {
+                        return false;
+                    }
+                    params[count] = val;
+                    count += 1;
+                    val = 0;
+                    has_val = false;
+                } else {
+                    has_val = true;
+                    val = val.saturating_mul(10).saturating_add((b - b'0') as u16);
+                }
+            }
+            if has_val || param_region.last() == Some(&b';') {
+                if count >= 24 {
+                    return false;
+                }
+                params[count] = val;
+                count += 1;
+            }
+        }
+        self.dispatch_csi_fast(final_byte, &params[..count])
+    }
+
+    fn dispatch_csi_fast(&mut self, action: u8, params: &[u16]) -> bool {
+        self.pending_wrap = false;
+        match action {
+            b'A' => {
+                let n = params.first().copied().unwrap_or(1).max(1) as usize;
+                self.cursor.row = self.cursor.row.saturating_sub(n);
+                true
+            }
+            b'B' => {
+                let n = params.first().copied().unwrap_or(1).max(1) as usize;
+                self.cursor.row = (self.cursor.row + n).min(self.grid.rows() - 1);
+                true
+            }
+            b'C' => {
+                let n = params.first().copied().unwrap_or(1).max(1) as usize;
+                self.cursor.col = (self.cursor.col + n).min(self.grid.cols() - 1);
+                true
+            }
+            b'D' => {
+                let n = params.first().copied().unwrap_or(1).max(1) as usize;
+                self.cursor.col = self.cursor.col.saturating_sub(n);
+                true
+            }
+            b'H' => {
+                let row = params.first().copied().unwrap_or(1).max(1) as usize;
+                let col = params.get(1).copied().unwrap_or(1).max(1) as usize;
+                self.cursor.row = (row.saturating_sub(1)).min(self.grid.rows() - 1);
+                self.cursor.col = (col.saturating_sub(1)).min(self.grid.cols() - 1);
+                true
+            }
+            b'J' => {
+                let mode = params.first().copied().unwrap_or(0);
+                erase_display_impl(&mut self.grid, &self.cursor, mode);
+                true
+            }
+            b'K' => {
+                let mode = params.first().copied().unwrap_or(0);
+                erase_line_impl(&mut self.grid, &self.cursor, mode);
+                true
+            }
+            b'm' => {
+                sgr_apply_impl(&mut self.current_cell, params);
+                true
+            }
+            b's' => {
+                self.saved_cursor = self.cursor.clone();
+                true
+            }
+            b'u' => {
+                self.cursor.row = self.saved_cursor.row.min(self.grid.rows() - 1);
+                self.cursor.col = self.saved_cursor.col.min(self.grid.cols() - 1);
+                self.cursor.visible = self.saved_cursor.visible;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -257,6 +365,111 @@ fn escape_seq_len(bytes: &[u8]) -> usize {
                 2
             }
         }
+    }
+}
+
+fn erase_display_impl(grid: &mut Grid, cursor: &Cursor, mode: u16) {
+    let row = cursor.row;
+    let col = cursor.col;
+    match mode {
+        0 => {
+            for c in col..grid.cols() {
+                *grid.cell_mut(row, c).unwrap() = Cell::default();
+            }
+            for r in (row + 1)..grid.rows() {
+                for c in 0..grid.cols() {
+                    *grid.cell_mut(r, c).unwrap() = Cell::default();
+                }
+            }
+        }
+        1 => {
+            for r in 0..row {
+                for c in 0..grid.cols() {
+                    *grid.cell_mut(r, c).unwrap() = Cell::default();
+                }
+            }
+            for c in 0..=col {
+                *grid.cell_mut(row, c).unwrap() = Cell::default();
+            }
+        }
+        2 => {
+            for r in 0..grid.rows() {
+                for c in 0..grid.cols() {
+                    *grid.cell_mut(r, c).unwrap() = Cell::default();
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn erase_line_impl(grid: &mut Grid, cursor: &Cursor, mode: u16) {
+    let row = cursor.row;
+    let col = cursor.col;
+    match mode {
+        0 => {
+            for c in col..grid.cols() {
+                *grid.cell_mut(row, c).unwrap() = Cell::default();
+            }
+        }
+        1 => {
+            for c in 0..=col {
+                *grid.cell_mut(row, c).unwrap() = Cell::default();
+            }
+        }
+        2 => {
+            for c in 0..grid.cols() {
+                *grid.cell_mut(row, c).unwrap() = Cell::default();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sgr_apply_impl(current_cell: &mut Cell, params: &[u16]) {
+    let mut i = 0;
+    while i < params.len() {
+        match params[i] {
+            0 => *current_cell = Cell::default(),
+            1 => current_cell.attributes |= Attributes::BOLD,
+            3 => current_cell.attributes |= Attributes::ITALIC,
+            4 => current_cell.attributes |= Attributes::UNDERLINE,
+            7 => current_cell.attributes |= Attributes::INVERSE,
+            30..=37 => {
+                current_cell.foreground = Color::Indexed((params[i] - 30) as u8);
+            }
+            38 if i + 1 < params.len() => match params[i + 1] {
+                5 if i + 2 < params.len() => {
+                    current_cell.foreground = Color::Indexed(params[i + 2] as u8);
+                    i += 2;
+                }
+                2 if i + 4 < params.len() => {
+                    current_cell.foreground =
+                        Color::Rgb(params[i + 2] as u8, params[i + 3] as u8, params[i + 4] as u8);
+                    i += 4;
+                }
+                _ => {}
+            },
+            39 => current_cell.foreground = Color::Default,
+            40..=47 => {
+                current_cell.background = Color::Indexed((params[i] - 40) as u8);
+            }
+            48 if i + 1 < params.len() => match params[i + 1] {
+                5 if i + 2 < params.len() => {
+                    current_cell.background = Color::Indexed(params[i + 2] as u8);
+                    i += 2;
+                }
+                2 if i + 4 < params.len() => {
+                    current_cell.background =
+                        Color::Rgb(params[i + 2] as u8, params[i + 3] as u8, params[i + 4] as u8);
+                    i += 4;
+                }
+                _ => {}
+            },
+            49 => current_cell.background = Color::Default,
+            _ => {}
+        }
+        i += 1;
     }
 }
 
@@ -533,115 +746,14 @@ impl vte::Perform for Performer<'_> {
             }
             'J' => {
                 let mode = params.first().copied().unwrap_or(0);
-                let row = self.cursor.row;
-                let col = self.cursor.col;
-                match mode {
-                    0 => {
-                        for c in col..self.grid.cols() {
-                            *self.grid.cell_mut(row, c).unwrap() = Cell::default();
-                        }
-                        for r in (row + 1)..self.grid.rows() {
-                            for c in 0..self.grid.cols() {
-                                *self.grid.cell_mut(r, c).unwrap() = Cell::default();
-                            }
-                        }
-                    }
-                    1 => {
-                        for r in 0..row {
-                            for c in 0..self.grid.cols() {
-                                *self.grid.cell_mut(r, c).unwrap() = Cell::default();
-                            }
-                        }
-                        for c in 0..=col {
-                            *self.grid.cell_mut(row, c).unwrap() = Cell::default();
-                        }
-                    }
-                    2 => {
-                        for r in 0..self.grid.rows() {
-                            for c in 0..self.grid.cols() {
-                                *self.grid.cell_mut(r, c).unwrap() = Cell::default();
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                erase_display_impl(self.grid, self.cursor, mode);
             }
             'K' => {
                 let mode = params.first().copied().unwrap_or(0);
-                let row = self.cursor.row;
-                let col = self.cursor.col;
-                match mode {
-                    0 => {
-                        for c in col..self.grid.cols() {
-                            *self.grid.cell_mut(row, c).unwrap() = Cell::default();
-                        }
-                    }
-                    1 => {
-                        for c in 0..=col {
-                            *self.grid.cell_mut(row, c).unwrap() = Cell::default();
-                        }
-                    }
-                    2 => {
-                        for c in 0..self.grid.cols() {
-                            *self.grid.cell_mut(row, c).unwrap() = Cell::default();
-                        }
-                    }
-                    _ => {}
-                }
+                erase_line_impl(self.grid, self.cursor, mode);
             }
             'm' => {
-                let mut i = 0;
-                while i < params.len() {
-                    match params[i] {
-                        0 => {
-                            *self.current_cell = Cell::default();
-                        }
-                        1 => self.current_cell.attributes |= Attributes::BOLD,
-                        3 => self.current_cell.attributes |= Attributes::ITALIC,
-                        4 => self.current_cell.attributes |= Attributes::UNDERLINE,
-                        7 => self.current_cell.attributes |= Attributes::INVERSE,
-                        30..=37 => {
-                            self.current_cell.foreground = Color::Indexed((params[i] - 30) as u8);
-                        }
-                        38 if i + 1 < params.len() => match params[i + 1] {
-                            5 if i + 2 < params.len() => {
-                                self.current_cell.foreground = Color::Indexed(params[i + 2] as u8);
-                                i += 2;
-                            }
-                            2 if i + 4 < params.len() => {
-                                self.current_cell.foreground = Color::Rgb(
-                                    params[i + 2] as u8,
-                                    params[i + 3] as u8,
-                                    params[i + 4] as u8,
-                                );
-                                i += 4;
-                            }
-                            _ => {}
-                        },
-                        39 => self.current_cell.foreground = Color::Default,
-                        40..=47 => {
-                            self.current_cell.background = Color::Indexed((params[i] - 40) as u8);
-                        }
-                        48 if i + 1 < params.len() => match params[i + 1] {
-                            5 if i + 2 < params.len() => {
-                                self.current_cell.background = Color::Indexed(params[i + 2] as u8);
-                                i += 2;
-                            }
-                            2 if i + 4 < params.len() => {
-                                self.current_cell.background = Color::Rgb(
-                                    params[i + 2] as u8,
-                                    params[i + 3] as u8,
-                                    params[i + 4] as u8,
-                                );
-                                i += 4;
-                            }
-                            _ => {}
-                        },
-                        49 => self.current_cell.background = Color::Default,
-                        _ => {}
-                    }
-                    i += 1;
-                }
+                sgr_apply_impl(self.current_cell, &params);
             }
             's' => {
                 *self.saved_cursor = self.cursor.clone();
