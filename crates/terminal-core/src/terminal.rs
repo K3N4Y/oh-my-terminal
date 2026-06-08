@@ -67,6 +67,10 @@ impl Terminal {
         &self.grid
     }
 
+    pub fn grid_mut(&mut self) -> &mut Grid {
+        &mut self.grid
+    }
+
     pub fn cursor(&self) -> &Cursor {
         &self.cursor
     }

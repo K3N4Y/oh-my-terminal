@@ -115,6 +115,10 @@ impl FontSystem {
         &self.metrics
     }
 
+    pub fn atlas_size(&self) -> (u32, u32) {
+        (1024, 1024)
+    }
+
     pub fn rasterize(&mut self, ch: char) -> Result<RasterizedGlyph, FontError> {
         if let Some(cached) = self.glyph_cache.get(&ch) {
             return Ok(RasterizedGlyph {

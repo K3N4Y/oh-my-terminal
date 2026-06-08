@@ -6,3 +6,13 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bytemuck = { version = "1.25.0", features = ["derive"] }
+terminal-core = { version = "0.1.0", path = "../terminal-core" }
+terminal-font = { version = "0.1.0", path = "../terminal-font" }
+
+[dev-dependencies]
+criterion = "0.8.2"
+
+[[bench]]
+name = "frame"
+harness = false

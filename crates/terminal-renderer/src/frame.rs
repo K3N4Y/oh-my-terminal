@@ -1,0 +1,193 @@
+use terminal_core::{Color, Terminal};
+use terminal_font::FontSystem;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct BackgroundInstance {
+    pub position: [f32; 2],
+    pub size: [f32; 2],
+    pub color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GlyphInstance {
+    pub position: [f32; 2],
+    pub size: [f32; 2],
+    pub uv_min: [f32; 2],
+    pub uv_max: [f32; 2],
+    pub color: [f32; 4],
+}
+
+pub struct PreparedFrame {
+    pub backgrounds: Vec<BackgroundInstance>,
+    pub glyphs: Vec<GlyphInstance>,
+    pub cursor: Option<BackgroundInstance>,
+    pub dirty_rows: Vec<usize>,
+}
+
+pub struct FrameBuilder {
+    fonts: FontSystem,
+    backgrounds: Vec<BackgroundInstance>,
+    glyphs: Vec<GlyphInstance>,
+}
+
+impl FrameBuilder {
+    pub fn new(fonts: FontSystem) -> Self {
+        Self {
+            fonts,
+            backgrounds: Vec::new(),
+            glyphs: Vec::new(),
+        }
+    }
+
+    pub fn prepare_full(&mut self, terminal: &Terminal) -> PreparedFrame {
+        let grid = terminal.grid();
+        let rows = grid.rows();
+        let cols = grid.cols();
+        let all_rows: Vec<usize> = (0..rows).collect();
+        self.build_frame(terminal, &all_rows, rows, cols)
+    }
+
+    pub fn prepare_dirty(&mut self, terminal: &Terminal) -> PreparedFrame {
+        let grid = terminal.grid();
+        let rows = grid.rows();
+        let cols = grid.cols();
+        let dirty_rows: Vec<usize> = grid.dirty_rows().collect();
+        self.build_frame(terminal, &dirty_rows, rows, cols)
+    }
+
+    fn build_frame(
+        &mut self,
+        terminal: &Terminal,
+        rows_to_process: &[usize],
+        total_rows: usize,
+        cols: usize,
+    ) -> PreparedFrame {
+        self.backgrounds.clear();
+        self.glyphs.clear();
+
+        let grid = terminal.grid();
+        let metrics = self.fonts.metrics();
+        let cell_w = metrics.cell_width;
+        let cell_h = metrics.cell_height;
+        let baseline = metrics.baseline;
+
+        let default_bg = resolve_color(&Color::Default, false);
+        let (atlas_w, atlas_h) = self.fonts.atlas_size();
+        let atlas_w = atlas_w as f32;
+        let atlas_h = atlas_h as f32;
+
+        for &row in rows_to_process {
+            for col in 0..cols {
+                let cell = grid.cell(row, col).unwrap();
+                let bg_color = resolve_color(&cell.background, false);
+
+                if bg_color != default_bg {
+                    self.backgrounds.push(BackgroundInstance {
+                        position: [col as f32 * cell_w, row as f32 * cell_h],
+                        size: [cell_w, cell_h],
+                        color: bg_color,
+                    });
+                }
+
+                if cell.character != ' ' && !cell.character.is_control() {
+                    let fg_color = resolve_color(&cell.foreground, true);
+                    if let Ok(glyph) = self.fonts.rasterize(cell.character) {
+                        let atlas = glyph.atlas;
+                        let x = col as f32 * cell_w + glyph.left as f32;
+                        let y = row as f32 * cell_h + baseline - glyph.top as f32;
+                        let w = atlas.width as f32;
+                        let h = atlas.height as f32;
+
+                        self.glyphs.push(GlyphInstance {
+                            position: [x, y],
+                            size: [w, h],
+                            uv_min: [
+                                atlas.x as f32 / atlas_w,
+                                atlas.y as f32 / atlas_h,
+                            ],
+                            uv_max: [
+                                (atlas.x + atlas.width) as f32 / atlas_w,
+                                (atlas.y + atlas.height) as f32 / atlas_h,
+                            ],
+                            color: fg_color,
+                        });
+                    }
+                }
+            }
+        }
+
+        let cursor = terminal.cursor();
+        let cursor_instance = if cursor.visible && cursor.row < total_rows {
+            let cursor_color = [0.9, 0.9, 0.9, 1.0];
+            Some(BackgroundInstance {
+                position: [cursor.col as f32 * cell_w, cursor.row as f32 * cell_h],
+                size: [cell_w, cell_h],
+                color: cursor_color,
+            })
+        } else {
+            None
+        };
+
+        let cap_bg = self.backgrounds.capacity();
+        let cap_gl = self.glyphs.capacity();
+        let out_backgrounds = std::mem::replace(&mut self.backgrounds, Vec::with_capacity(cap_bg));
+        let out_glyphs = std::mem::replace(&mut self.glyphs, Vec::with_capacity(cap_gl));
+
+        PreparedFrame {
+            backgrounds: out_backgrounds,
+            glyphs: out_glyphs,
+            cursor: cursor_instance,
+            dirty_rows: rows_to_process.to_vec(),
+        }
+    }
+}
+
+fn resolve_color(color: &Color, is_fg: bool) -> [f32; 4] {
+    match color {
+        Color::Default => {
+            if is_fg {
+                [0.9, 0.9, 0.9, 1.0]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        }
+        Color::Indexed(idx) => indexed_to_rgba(*idx),
+        Color::Rgb(r, g, b) => [*r as f32 / 255.0, *g as f32 / 255.0, *b as f32 / 255.0, 1.0],
+    }
+}
+
+fn indexed_to_rgba(idx: u8) -> [f32; 4] {
+    let (r, g, b) = match idx {
+        0 => (0, 0, 0),
+        1 => (205, 0, 0),
+        2 => (0, 205, 0),
+        3 => (205, 205, 0),
+        4 => (0, 0, 238),
+        5 => (205, 0, 205),
+        6 => (0, 205, 205),
+        7 => (229, 229, 229),
+        8 => (127, 127, 127),
+        9 => (255, 0, 0),
+        10 => (0, 255, 0),
+        11 => (255, 255, 0),
+        12 => (92, 92, 255),
+        13 => (255, 0, 255),
+        14 => (0, 255, 255),
+        15 => (255, 255, 255),
+        16..=231 => {
+            let n = idx - 16;
+            let r_idx = n / 36;
+            let g_idx = (n % 36) / 6;
+            let b_idx = n % 6;
+            let to_val = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
+            (to_val(r_idx), to_val(g_idx), to_val(b_idx))
+        }
+        232..=255 => {
+            let v = 8 + 10 * (idx - 232);
+            (v, v, v)
+        }
+    };
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+}
