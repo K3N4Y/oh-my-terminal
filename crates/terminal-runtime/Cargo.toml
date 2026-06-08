@@ -6,3 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+crossbeam-channel = "0.5.15"
+libc = "0.2.186"
+terminal-pty = { version = "0.1.0", path = "../terminal-pty" }
+thiserror = "2.0.18"
+tracing = "0.1.44"
