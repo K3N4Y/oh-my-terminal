@@ -1,6 +1,7 @@
 mod worker;
 
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +21,6 @@ pub trait PtyTransport: Read + Write + Send {
 
 impl PtyTransport for std::fs::File {
     fn try_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use std::os::fd::AsRawFd;
         let mut pollfd = libc::pollfd {
             fd: self.as_raw_fd(),
             events: libc::POLLIN,
@@ -40,7 +40,6 @@ impl PtyTransport for std::fs::File {
     }
 
     fn is_readable(&self) -> std::io::Result<bool> {
-        use std::os::fd::AsRawFd;
         let mut pollfd = libc::pollfd {
             fd: self.as_raw_fd(),
             events: libc::POLLIN,
@@ -111,6 +110,90 @@ pub enum RuntimeError {
     Pty(#[from] terminal_pty::PtyError),
 }
 
+pub(crate) struct ShutdownFile {
+    file: std::fs::File,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl ShutdownFile {
+    fn new(file: std::fs::File) -> (Self, Arc<AtomicBool>) {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                file,
+                shutdown: shutdown.clone(),
+            },
+            shutdown,
+        )
+    }
+}
+
+impl Read for ShutdownFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+        self.file.read(buf)
+    }
+}
+
+impl Write for ShutdownFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl PtyTransport for ShutdownFile {
+    fn try_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
+        let mut pollfd = libc::pollfd {
+            fd: self.file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ret = unsafe { libc::poll(&mut pollfd, 1, 0) };
+        if ret == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "no data",
+            ));
+        }
+        if ret < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        self.file.read(buf)
+    }
+
+    fn is_readable(&self) -> std::io::Result<bool> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let mut pollfd = libc::pollfd {
+            fd: self.file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ret = unsafe { libc::poll(&mut pollfd, 1, 0) };
+        if ret == 0 {
+            Ok(false)
+        } else if ret > 0 {
+            Ok(true)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    fn mark_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+}
+
 struct TestAdapter<T> {
     inner: T,
     shutdown: Arc<AtomicBool>,
@@ -137,6 +220,9 @@ impl<T: Write> Write for TestAdapter<T> {
 
 impl<T: Read + Write + Send> PtyTransport for TestAdapter<T> {
     fn try_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Ok(0);
+        }
         self.inner.read(buf)
     }
 
@@ -172,8 +258,9 @@ impl Runtime {
 
         let pty_child = pty.child();
 
+        let (reader_transport, reader_shutdown) = ShutdownFile::new(reader_file);
         let reader_handle =
-            worker::spawn_reader(reader_file, event_tx.clone(), shutdown_rx.clone(), &config);
+            worker::spawn_reader(reader_transport, event_tx.clone(), shutdown_rx.clone(), &config);
         let writer_handle = worker::spawn_writer(writer_file, input_rx);
 
         let monitor_handle = std::thread::spawn(move || {
@@ -188,12 +275,16 @@ impl Runtime {
             }
         });
 
+        let transport_shutdown = Box::new(move || {
+            reader_shutdown.store(true, Ordering::SeqCst);
+        });
+
         Ok(Runtime {
             input_tx: Some(input_tx),
             event_rx,
             shutdown_tx,
             joins: vec![reader_handle, writer_handle, monitor_handle],
-            transport_shutdown: None,
+            transport_shutdown: Some(transport_shutdown),
             pty_child: Some(pty_child),
         })
     }
@@ -251,6 +342,20 @@ impl Runtime {
         })
     }
 
+    pub fn signal_shutdown(&mut self) {
+        if let Some(f) = self.transport_shutdown.take() {
+            f();
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(child) = self.pty_child.take() {
+            let _ = child.terminate();
+        }
+
+        let _ = self.shutdown_tx.try_send(());
+        self.input_tx.take();
+    }
+
     pub fn shutdown(&mut self) -> Result<(), RuntimeError> {
         if self.joins.is_empty() {
             return Ok(());
@@ -265,7 +370,7 @@ impl Runtime {
             let _ = child.terminate();
         }
 
-        let _ = self.shutdown_tx.send(());
+        let _ = self.shutdown_tx.try_send(());
         self.input_tx.take();
 
         for handle in self.joins.drain(..) {

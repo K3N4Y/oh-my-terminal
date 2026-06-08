@@ -71,16 +71,7 @@ fn reader_loop<T: PtyTransport>(
             break;
         }
 
-        let readable = match transport.is_readable() {
-            Ok(v) => v,
-            Err(_) => break,
-        };
-        if !readable {
-            std::thread::sleep(Duration::from_millis(1));
-            continue;
-        }
-
-        match transport.read(&mut buf) {
+        match transport.try_read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 let mut total = n;
@@ -96,11 +87,14 @@ fn reader_loop<T: PtyTransport>(
                     }
                 }
                 if event_tx
-                    .send(RuntimeEvent::Output(buf[..total].to_vec()))
+                    .try_send(RuntimeEvent::Output(buf[..total].to_vec()))
                     .is_err()
                 {
                     break;
                 }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
             }
             Err(_) => break,
         }

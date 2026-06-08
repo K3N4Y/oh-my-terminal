@@ -61,6 +61,7 @@ impl PtyChild {
 pub struct PtySession {
     master: OwnedFd,
     child: Pid,
+    child_reaped: bool,
 }
 
 fn os_to_cstr(s: &OsStr) -> Result<CString, PtyError> {
@@ -92,7 +93,7 @@ impl PtySession {
         match unsafe { fork()? } {
             ForkResult::Parent { child } => {
                 drop(slave);
-                Ok(PtySession { master, child })
+                Ok(PtySession { master, child, child_reaped: false })
             }
             ForkResult::Child => {
                 drop(master);
@@ -151,16 +152,21 @@ impl PtySession {
     }
 
     pub fn wait(&mut self) -> Result<ExitStatus, PtyError> {
-        match waitpid(self.child, None)? {
-            WaitStatus::Exited(_, code) => Ok(ExitStatus::from_raw(code << 8)),
-            WaitStatus::Signaled(_, sig, _) => Ok(ExitStatus::from_raw(sig as i32)),
-            _ => Err(PtyError::Spawn("unexpected wait status".into())),
-        }
+        let status = match waitpid(self.child, None)? {
+            WaitStatus::Exited(_, code) => ExitStatus::from_raw(code << 8),
+            WaitStatus::Signaled(_, sig, _) => ExitStatus::from_raw(sig as i32),
+            _ => return Err(PtyError::Spawn("unexpected wait status".into())),
+        };
+        self.child_reaped = true;
+        Ok(status)
     }
 }
 
 impl Drop for PtySession {
     fn drop(&mut self) {
+        if self.child_reaped {
+            return;
+        }
         let _ = self.terminate();
         let _ = self.wait();
     }

@@ -298,7 +298,7 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => {
                 tracing::info!("window close requested, shutting down");
                 if let Some(runtime) = &mut self.runtime {
-                    let _ = runtime.shutdown();
+                    runtime.signal_shutdown();
                 }
                 event_loop.exit();
             }
