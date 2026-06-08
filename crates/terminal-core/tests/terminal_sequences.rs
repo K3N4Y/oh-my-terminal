@@ -191,3 +191,28 @@ fn erase_display_all() {
     terminal.process(b"abcdef\x1b[2J");
     assert_eq!(terminal.text(), ["   ", "   "]);
 }
+
+#[test]
+fn alternate_screen_save_and_restore() {
+    let mut terminal = Terminal::new(3, 5);
+    terminal.process(b"main1\nmain2");
+    let main_text_before = terminal.text();
+    terminal.process(b"\x1b[?1049h");
+    assert_eq!(terminal.text(), ["     ", "     ", "     "]);
+    terminal.process(b"altXX");
+    assert_eq!(terminal.text(), ["altXX", "     ", "     "]);
+    terminal.process(b"\x1b[?1049l");
+    assert_eq!(terminal.text(), main_text_before);
+}
+
+#[test]
+fn resize_while_in_alt_screen_preserves_both_grids() {
+    let mut terminal = Terminal::new(2, 3);
+    terminal.process(b"main");
+    terminal.process(b"\x1b[?1049h");
+    terminal.process(b"alt");
+    terminal.resize(3, 4);
+    terminal.process(b"\x1b[?1049l");
+    assert_eq!(terminal.grid().rows(), 3);
+    assert_eq!(terminal.grid().cols(), 4);
+}

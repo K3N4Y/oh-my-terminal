@@ -15,6 +15,13 @@ A native, GPU-rendered Linux terminal emulator written in Rust.
 
 v1 terminates and reaps the shell when its window closes.
 
+## Performance
+
+Baseline numbers for parser throughput and frame preparation are recorded in
+[`docs/performance/v1-baseline.md`](docs/performance/v1-baseline.md). Re-run
+`cargo bench --workspace` after any change and compare against those figures
+before merging.
+
 ## Development
 
 ```bash

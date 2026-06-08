@@ -26,6 +26,8 @@ pub struct Terminal {
     current_cell: Cell,
     pending_responses: Vec<u8>,
     pending_wrap: bool,
+    alt_grid: Option<Grid>,
+    alt_saved_cursor: Option<Cursor>,
 }
 
 impl Terminal {
@@ -38,6 +40,8 @@ impl Terminal {
             current_cell: Cell::default(),
             pending_responses: Vec::new(),
             pending_wrap: false,
+            alt_grid: None,
+            alt_saved_cursor: None,
         }
     }
 
@@ -48,12 +52,17 @@ impl Terminal {
             saved_cursor: &mut self.saved_cursor,
             current_cell: &mut self.current_cell,
             pending_wrap: &mut self.pending_wrap,
+            alt_grid: &mut self.alt_grid,
+            alt_saved_cursor: &mut self.alt_saved_cursor,
         };
         self.parser.advance(&mut performer, bytes);
     }
 
     pub fn resize(&mut self, rows: usize, cols: usize) {
         self.grid.resize(rows, cols);
+        if let Some(ref mut alt) = self.alt_grid {
+            alt.resize(rows, cols);
+        }
         if self.cursor.row >= rows {
             self.cursor.row = rows.saturating_sub(1);
         }
@@ -98,6 +107,8 @@ struct Performer<'a> {
     saved_cursor: &'a mut Cursor,
     current_cell: &'a mut Cell,
     pending_wrap: &'a mut bool,
+    alt_grid: &'a mut Option<Grid>,
+    alt_saved_cursor: &'a mut Option<Cursor>,
 }
 
 impl Performer<'_> {
@@ -182,12 +193,36 @@ impl vte::Perform for Performer<'_> {
     fn csi_dispatch(
         &mut self,
         params: &vte::Params,
-        _intermediates: &[u8],
+        intermediates: &[u8],
         _ignore: bool,
         action: char,
     ) {
         *self.pending_wrap = false;
         let params: Vec<u16> = params.iter().flat_map(|sub| sub.iter().copied()).collect();
+        if intermediates == b"?" {
+            match action {
+                'h' if params.contains(&1049) && self.alt_grid.is_none() => {
+                    *self.alt_saved_cursor = Some(self.cursor.clone());
+                    let rows = self.grid.rows();
+                    let cols = self.grid.cols();
+                    let fresh = Grid::new(rows, cols);
+                    let old_grid = std::mem::replace(self.grid, fresh);
+                    *self.alt_grid = Some(old_grid);
+                    *self.cursor = Cursor::default();
+                    *self.pending_wrap = false;
+                }
+                'l' if params.contains(&1049) => {
+                    if let Some(alt) = self.alt_grid.take() {
+                        let _ = std::mem::replace(self.grid, alt);
+                        if let Some(saved) = self.alt_saved_cursor.take() {
+                            *self.cursor = saved;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match action {
             'A' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
