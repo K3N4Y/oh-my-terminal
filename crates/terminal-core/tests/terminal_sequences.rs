@@ -1,0 +1,178 @@
+use terminal_core::{Color, Terminal};
+
+#[test]
+fn prints_wraps_and_moves_to_next_row() {
+    let mut terminal = Terminal::new(2, 3);
+    terminal.process(b"abcd");
+    assert_eq!(terminal.text(), ["abc", "d  "]);
+}
+
+#[test]
+fn applies_sgr_foreground_and_reset() {
+    let mut terminal = Terminal::new(1, 2);
+    terminal.process(b"\x1b[31mR\x1b[0mN");
+    assert_eq!(terminal.grid().cell(0, 0).unwrap().foreground, Color::Indexed(1));
+    assert_eq!(terminal.grid().cell(0, 1).unwrap().foreground, Color::Default);
+}
+
+#[test]
+fn cursor_position_and_erase_display_are_bounded() {
+    let mut terminal = Terminal::new(2, 4);
+    terminal.process(b"abcdefgh\x1b[1;2H\x1b[J");
+    assert_eq!(terminal.text(), ["a   ", "    "]);
+}
+
+#[test]
+fn carriage_return_moves_to_column_zero() {
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process(b"abc\rX");
+    assert_eq!(terminal.text(), ["Xbc "]);
+}
+
+#[test]
+fn line_feed_advances_and_scrolls() {
+    let mut terminal = Terminal::new(2, 3);
+    terminal.process(b"a\nb");
+    assert_eq!(terminal.text(), ["a  ", " b "]);
+}
+
+#[test]
+fn line_feed_at_bottom_scrolls_up() {
+    let mut terminal = Terminal::new(3, 1);
+    terminal.process(b"a\nb\nc\nd");
+    assert_eq!(terminal.text(), ["b", "c", "d"]);
+}
+
+#[test]
+fn backspace_moves_cursor_left() {
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process(b"ab\x08X");
+    assert_eq!(terminal.text(), ["aX  "]);
+}
+
+#[test]
+fn backspace_stops_at_column_zero() {
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process(b"\x08X");
+    assert_eq!(terminal.text(), ["X   "]);
+}
+
+#[test]
+fn tab_advances_to_next_tab_stop() {
+    let mut terminal = Terminal::new(1, 16);
+    terminal.process(b"a\tb");
+    assert_eq!(terminal.text(), ["a       b       "]);
+}
+
+#[test]
+fn tab_at_end_stays_in_bounds() {
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process(b"a\t");
+    assert_eq!(terminal.text(), ["a   "]);
+}
+
+#[test]
+fn cursor_up_is_bounded() {
+    let mut terminal = Terminal::new(3, 3);
+    terminal.process(b"\x1b[10AX");
+    assert_eq!(terminal.text(), ["X  ", "   ", "   "]);
+}
+
+#[test]
+fn cursor_down_is_bounded() {
+    let mut terminal = Terminal::new(3, 3);
+    terminal.process(b"\x1b[10BX");
+    assert_eq!(terminal.text(), ["   ", "   ", "X  "]);
+}
+
+#[test]
+fn cursor_right_is_bounded() {
+    let mut terminal = Terminal::new(1, 3);
+    terminal.process(b"\x1b[10CX");
+    assert_eq!(terminal.text(), ["  X"]);
+}
+
+#[test]
+fn cursor_left_is_bounded() {
+    let mut terminal = Terminal::new(1, 3);
+    terminal.process(b"ab\x1b[10DX");
+    assert_eq!(terminal.text(), ["Xb "]);
+}
+
+#[test]
+fn erase_line_right() {
+    let mut terminal = Terminal::new(1, 5);
+    terminal.process(b"abcde\x1b[1;2H\x1b[K");
+    assert_eq!(terminal.text(), ["a    "]);
+}
+
+#[test]
+fn erase_line_left() {
+    let mut terminal = Terminal::new(1, 5);
+    terminal.process(b"abcde\x1b[1;4H\x1b[1K");
+    assert_eq!(terminal.text(), ["    e"]);
+}
+
+#[test]
+fn erase_line_all() {
+    let mut terminal = Terminal::new(1, 5);
+    terminal.process(b"abcde\x1b[2K");
+    assert_eq!(terminal.text(), ["     "]);
+}
+
+#[test]
+fn sgr_256_color_foreground() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"\x1b[38;5;42mX");
+    assert_eq!(terminal.grid().cell(0, 0).unwrap().foreground, Color::Indexed(42));
+}
+
+#[test]
+fn sgr_rgb_foreground() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"\x1b[38;2;10;20;30mX");
+    assert_eq!(
+        terminal.grid().cell(0, 0).unwrap().foreground,
+        Color::Rgb(10, 20, 30)
+    );
+}
+
+#[test]
+fn sgr_background_and_reset() {
+    let mut terminal = Terminal::new(1, 2);
+    terminal.process(b"\x1b[44mA\x1b[0mB");
+    assert_eq!(terminal.grid().cell(0, 0).unwrap().background, Color::Indexed(4));
+    assert_eq!(terminal.grid().cell(0, 1).unwrap().background, Color::Default);
+}
+
+#[test]
+fn save_and_restore_cursor() {
+    let mut terminal = Terminal::new(3, 3);
+    terminal.process(b"ab\x1b[s\x1b[2;2Hcd\x1b[uX");
+    assert_eq!(terminal.text(), ["abX", " cd", "   "]);
+}
+
+#[test]
+fn resize_clamps_cursor() {
+    let mut terminal = Terminal::new(3, 5);
+    terminal.process(b"abcde\nfghij\nklmno");
+    terminal.resize(2, 3);
+    assert!(terminal.cursor().row < 2);
+    assert!(terminal.cursor().col < 3);
+    assert_eq!(terminal.grid().rows(), 2);
+    assert_eq!(terminal.grid().cols(), 3);
+}
+
+#[test]
+fn erase_display_above() {
+    let mut terminal = Terminal::new(3, 3);
+    terminal.process(b"abcdefghi\x1b[3;2H\x1b[1J");
+    assert_eq!(terminal.text(), ["   ", "   ", "  i"]);
+}
+
+#[test]
+fn erase_display_all() {
+    let mut terminal = Terminal::new(2, 3);
+    terminal.process(b"abcdef\x1b[2J");
+    assert_eq!(terminal.text(), ["   ", "   "]);
+}

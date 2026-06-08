@@ -1,0 +1,329 @@
+use crate::cell::{Attributes, Cell, Color};
+use crate::grid::Grid;
+
+#[derive(Clone, Debug)]
+pub struct Cursor {
+    pub row: usize,
+    pub col: usize,
+    pub visible: bool,
+}
+
+impl Default for Cursor {
+    fn default() -> Self {
+        Cursor {
+            row: 0,
+            col: 0,
+            visible: true,
+        }
+    }
+}
+
+pub struct Terminal {
+    parser: vte::Parser,
+    grid: Grid,
+    cursor: Cursor,
+    saved_cursor: Cursor,
+    current_cell: Cell,
+    pending_responses: Vec<u8>,
+    pending_wrap: bool,
+}
+
+impl Terminal {
+    pub fn new(rows: usize, cols: usize) -> Self {
+        Terminal {
+            parser: vte::Parser::new(),
+            grid: Grid::new(rows, cols),
+            cursor: Cursor::default(),
+            saved_cursor: Cursor::default(),
+            current_cell: Cell::default(),
+            pending_responses: Vec::new(),
+            pending_wrap: false,
+        }
+    }
+
+    pub fn process(&mut self, bytes: &[u8]) {
+        let mut performer = Performer {
+            grid: &mut self.grid,
+            cursor: &mut self.cursor,
+            saved_cursor: &mut self.saved_cursor,
+            current_cell: &mut self.current_cell,
+            pending_wrap: &mut self.pending_wrap,
+        };
+        self.parser.advance(&mut performer, bytes);
+    }
+
+    pub fn resize(&mut self, rows: usize, cols: usize) {
+        self.grid.resize(rows, cols);
+        if self.cursor.row >= rows {
+            self.cursor.row = rows.saturating_sub(1);
+        }
+        if self.cursor.col >= cols {
+            self.cursor.col = cols.saturating_sub(1);
+        }
+        self.pending_wrap = false;
+    }
+
+    pub fn grid(&self) -> &Grid {
+        &self.grid
+    }
+
+    pub fn cursor(&self) -> &Cursor {
+        &self.cursor
+    }
+
+    pub fn take_responses(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending_responses)
+    }
+
+    pub fn text(&self) -> Vec<String> {
+        let mut result = Vec::with_capacity(self.grid.rows());
+        for r in 0..self.grid.rows() {
+            let mut row = String::with_capacity(self.grid.cols());
+            for c in 0..self.grid.cols() {
+                row.push(self.grid.cell(r, c).unwrap().character);
+            }
+            result.push(row);
+        }
+        result
+    }
+}
+
+struct Performer<'a> {
+    grid: &'a mut Grid,
+    cursor: &'a mut Cursor,
+    saved_cursor: &'a mut Cursor,
+    current_cell: &'a mut Cell,
+    pending_wrap: &'a mut bool,
+}
+
+impl Performer<'_> {
+    fn wrap_if_needed(&mut self) {
+        if *self.pending_wrap {
+            *self.pending_wrap = false;
+            self.cursor.col = 0;
+            self.cursor.row += 1;
+            if self.cursor.row >= self.grid.rows() {
+                self.cursor.row = self.grid.rows() - 1;
+                self.scroll_up();
+            }
+        }
+    }
+
+    fn put_char(&mut self, c: char) {
+        self.wrap_if_needed();
+        let row = self.cursor.row;
+        let col = self.cursor.col;
+        if let Some(cell) = self.grid.cell_mut(row, col) {
+            cell.character = c;
+            cell.foreground = self.current_cell.foreground.clone();
+            cell.background = self.current_cell.background.clone();
+            cell.attributes = self.current_cell.attributes;
+        }
+        if self.cursor.col + 1 < self.grid.cols() {
+            self.cursor.col += 1;
+        } else {
+            *self.pending_wrap = true;
+        }
+    }
+
+    fn line_feed(&mut self) {
+        *self.pending_wrap = false;
+        if self.cursor.row + 1 >= self.grid.rows() {
+            self.scroll_up();
+        } else {
+            self.cursor.row += 1;
+        }
+    }
+
+    fn scroll_up(&mut self) {
+        let rows = self.grid.rows();
+        let cols = self.grid.cols();
+        for r in 0..rows - 1 {
+            for c in 0..cols {
+                let cell = self.grid.cell(r + 1, c).unwrap().clone();
+                *self.grid.cell_mut(r, c).unwrap() = cell;
+            }
+        }
+        for c in 0..cols {
+            *self.grid.cell_mut(rows - 1, c).unwrap() = Cell::default();
+        }
+    }
+}
+
+impl vte::Perform for Performer<'_> {
+    fn print(&mut self, c: char) {
+        self.put_char(c);
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            0x0A..=0x0C => self.line_feed(),
+            0x0D => {
+                *self.pending_wrap = false;
+                self.cursor.col = 0;
+            }
+            0x08 => {
+                *self.pending_wrap = false;
+                self.cursor.col = self.cursor.col.saturating_sub(1);
+            }
+            0x09 => {
+                *self.pending_wrap = false;
+                let next_tab = ((self.cursor.col / 8) + 1) * 8;
+                self.cursor.col = next_tab.min(self.grid.cols() - 1);
+            }
+            _ => {}
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &vte::Params, _intermediates: &[u8], _ignore: bool, action: char) {
+        *self.pending_wrap = false;
+        let params: Vec<u16> = params.iter().flat_map(|sub| sub.iter().copied()).collect();
+        match action {
+            'A' => {
+                let n = params.first().copied().unwrap_or(1).max(1) as usize;
+                self.cursor.row = self.cursor.row.saturating_sub(n);
+            }
+            'B' => {
+                let n = params.first().copied().unwrap_or(1).max(1) as usize;
+                self.cursor.row = (self.cursor.row + n).min(self.grid.rows() - 1);
+            }
+            'C' => {
+                let n = params.first().copied().unwrap_or(1).max(1) as usize;
+                self.cursor.col = (self.cursor.col + n).min(self.grid.cols() - 1);
+            }
+            'D' => {
+                let n = params.first().copied().unwrap_or(1).max(1) as usize;
+                self.cursor.col = self.cursor.col.saturating_sub(n);
+            }
+            'H' => {
+                let row = params.first().copied().unwrap_or(1).max(1) as usize;
+                let col = params.get(1).copied().unwrap_or(1).max(1) as usize;
+                self.cursor.row = (row.saturating_sub(1)).min(self.grid.rows() - 1);
+                self.cursor.col = (col.saturating_sub(1)).min(self.grid.cols() - 1);
+            }
+            'J' => {
+                let mode = params.first().copied().unwrap_or(0);
+                let row = self.cursor.row;
+                let col = self.cursor.col;
+                match mode {
+                    0 => {
+                        for c in col..self.grid.cols() {
+                            *self.grid.cell_mut(row, c).unwrap() = Cell::default();
+                        }
+                        for r in (row + 1)..self.grid.rows() {
+                            for c in 0..self.grid.cols() {
+                                *self.grid.cell_mut(r, c).unwrap() = Cell::default();
+                            }
+                        }
+                    }
+                    1 => {
+                        for r in 0..row {
+                            for c in 0..self.grid.cols() {
+                                *self.grid.cell_mut(r, c).unwrap() = Cell::default();
+                            }
+                        }
+                        for c in 0..=col {
+                            *self.grid.cell_mut(row, c).unwrap() = Cell::default();
+                        }
+                    }
+                    2 => {
+                        for r in 0..self.grid.rows() {
+                            for c in 0..self.grid.cols() {
+                                *self.grid.cell_mut(r, c).unwrap() = Cell::default();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            'K' => {
+                let mode = params.first().copied().unwrap_or(0);
+                let row = self.cursor.row;
+                let col = self.cursor.col;
+                match mode {
+                    0 => {
+                        for c in col..self.grid.cols() {
+                            *self.grid.cell_mut(row, c).unwrap() = Cell::default();
+                        }
+                    }
+                    1 => {
+                        for c in 0..=col {
+                            *self.grid.cell_mut(row, c).unwrap() = Cell::default();
+                        }
+                    }
+                    2 => {
+                        for c in 0..self.grid.cols() {
+                            *self.grid.cell_mut(row, c).unwrap() = Cell::default();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            'm' => {
+                let mut i = 0;
+                while i < params.len() {
+                    match params[i] {
+                        0 => {
+                            *self.current_cell = Cell::default();
+                        }
+                        1 => self.current_cell.attributes |= Attributes::BOLD,
+                        3 => self.current_cell.attributes |= Attributes::ITALIC,
+                        4 => self.current_cell.attributes |= Attributes::UNDERLINE,
+                        7 => self.current_cell.attributes |= Attributes::INVERSE,
+                        30..=37 => {
+                            self.current_cell.foreground = Color::Indexed((params[i] - 30) as u8);
+                        }
+                        38 if i + 1 < params.len() => match params[i + 1] {
+                            5 if i + 2 < params.len() => {
+                                self.current_cell.foreground =
+                                    Color::Indexed(params[i + 2] as u8);
+                                i += 2;
+                            }
+                            2 if i + 4 < params.len() => {
+                                self.current_cell.foreground = Color::Rgb(
+                                    params[i + 2] as u8,
+                                    params[i + 3] as u8,
+                                    params[i + 4] as u8,
+                                );
+                                i += 4;
+                            }
+                            _ => {}
+                        },
+                        39 => self.current_cell.foreground = Color::Default,
+                        40..=47 => {
+                            self.current_cell.background = Color::Indexed((params[i] - 40) as u8);
+                        }
+                        48 if i + 1 < params.len() => match params[i + 1] {
+                            5 if i + 2 < params.len() => {
+                                self.current_cell.background =
+                                    Color::Indexed(params[i + 2] as u8);
+                                i += 2;
+                            }
+                            2 if i + 4 < params.len() => {
+                                self.current_cell.background = Color::Rgb(
+                                    params[i + 2] as u8,
+                                    params[i + 3] as u8,
+                                    params[i + 4] as u8,
+                                );
+                                i += 4;
+                            }
+                            _ => {}
+                        },
+                        49 => self.current_cell.background = Color::Default,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            's' => {
+                *self.saved_cursor = self.cursor.clone();
+            }
+            'u' => {
+                self.cursor.row = self.saved_cursor.row.min(self.grid.rows() - 1);
+                self.cursor.col = self.saved_cursor.col.min(self.grid.cols() - 1);
+                self.cursor.visible = self.saved_cursor.visible;
+            }
+            _ => {}
+        }
+    }
+}

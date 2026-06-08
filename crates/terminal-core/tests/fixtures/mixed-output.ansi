@@ -1,0 +1,26 @@
+[1;31mError:[0m something went wrong
+[32mSuccess:[0m operation completed
+[2A[10G[K[38;5;42mcolored text[0m
+[38;2;100;200;50mrgb text[0m
+col1	col2	col3
+[2J[HLine 0: [30mcolored[0m content here
+Line 1: [31mcolored[0m content here
+Line 2: [32mcolored[0m content here
+Line 3: [33mcolored[0m content here
+Line 4: [34mcolored[0m content here
+Line 5: [35mcolored[0m content here
+Line 6: [36mcolored[0m content here
+Line 7: [37mcolored[0m content here
+Line 8: [30mcolored[0m content here
+Line 9: [31mcolored[0m content here
+Line 10: [32mcolored[0m content here
+Line 11: [33mcolored[0m content here
+Line 12: [34mcolored[0m content here
+Line 13: [35mcolored[0m content here
+Line 14: [36mcolored[0m content here
+Line 15: [37mcolored[0m content here
+Line 16: [30mcolored[0m content here
+Line 17: [31mcolored[0m content here
+Line 18: [32mcolored[0m content here
+Line 19: [33mcolored[0m content here
+[s[5;5Hmarker[urestored
