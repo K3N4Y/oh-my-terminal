@@ -1,5 +1,5 @@
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use terminal_app::geometry::terminal_size;
@@ -16,13 +16,11 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState};
 use winit::window::{Window, WindowId};
 
-const BYTE_BUDGET_PER_TICK: usize = 1024 * 1024;
-
 struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     frame_builder: Option<FrameBuilder>,
-    terminal: Terminal,
+    terminal: Arc<Mutex<Terminal>>,
     runtime: Option<Runtime>,
     modifiers: ModifiersState,
     redraw_pending: bool,
@@ -36,7 +34,7 @@ impl App {
             window: None,
             renderer: None,
             frame_builder: None,
-            terminal: Terminal::new(24, 80),
+            terminal: Arc::new(Mutex::new(Terminal::new(24, 80))),
             runtime: None,
             modifiers: ModifiersState::empty(),
             redraw_pending: true,
@@ -53,27 +51,14 @@ impl App {
     }
 
     fn drain_runtime_events(&mut self, event_loop: &ActiveEventLoop) {
-        let mut bytes_consumed = 0usize;
         loop {
-            if bytes_consumed >= BYTE_BUDGET_PER_TICK {
-                break;
-            }
-
             let runtime = match &self.runtime {
                 Some(r) => r,
                 None => break,
             };
 
             match runtime.recv_timeout(Duration::ZERO) {
-                Ok(RuntimeEvent::Output(data)) => {
-                    bytes_consumed += data.len();
-                    self.terminal.process(&data);
-
-                    let responses = self.terminal.take_responses();
-                    if !responses.is_empty() {
-                        let _ = runtime.send_input(responses);
-                    }
-
+                Ok(RuntimeEvent::OutputProcessed) => {
                     self.redraw_pending = true;
                 }
                 Ok(RuntimeEvent::ChildExited(status)) => {
@@ -184,7 +169,7 @@ impl ApplicationHandler for App {
             }
         };
 
-        let runtime = match Runtime::start(pty) {
+        let runtime = match Runtime::start(pty, Arc::clone(&self.terminal)) {
             Ok(r) => r,
             Err(e) => {
                 print_error_chain(&e);
@@ -201,6 +186,8 @@ impl ApplicationHandler for App {
 
         let actual_size = terminal_size(size, metrics);
         self.terminal
+            .lock()
+            .unwrap()
             .resize(actual_size.rows as usize, actual_size.cols as usize);
         self.resize_pty(actual_size.rows, actual_size.cols);
     }
@@ -247,6 +234,8 @@ impl ApplicationHandler for App {
                 if let Some(metrics) = &self.font_metrics {
                     let pty_size = terminal_size(size, *metrics);
                     self.terminal
+                        .lock()
+                        .unwrap()
                         .resize(pty_size.rows as usize, pty_size.cols as usize);
                     self.resize_pty(pty_size.rows, pty_size.cols);
                 }
@@ -265,7 +254,10 @@ impl ApplicationHandler for App {
                     None => return,
                 };
 
-                let frame = frame_builder.prepare_full(&self.terminal);
+                let frame = {
+                    let term = self.terminal.lock().unwrap();
+                    frame_builder.prepare_full(&term)
+                };
 
                 if frame_builder.take_atlas_dirty() {
                     renderer.upload_atlas(&frame_builder.atlas_pixels());
@@ -273,7 +265,7 @@ impl ApplicationHandler for App {
 
                 match renderer.render(&frame) {
                     Ok(()) => {
-                        self.terminal.grid_mut().clear_dirty();
+                        self.terminal.lock().unwrap().grid_mut().clear_dirty();
                         self.redraw_pending = false;
                     }
                     Err(RenderError::Timeout) => {

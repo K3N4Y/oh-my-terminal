@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use terminal_core::Terminal;
 use terminal_runtime::{Runtime, RuntimeConfig, RuntimeError, RuntimeEvent};
 
 #[cfg(target_os = "linux")]
@@ -77,8 +78,10 @@ impl Write for ScriptedTransport {
 #[test]
 fn output_is_batched_into_runtime_events() {
     let transport = ScriptedTransport::new(vec![b"abc".to_vec(), b"def".to_vec()]);
+    let terminal = Arc::new(Mutex::new(Terminal::new(24, 80)));
     let runtime = Runtime::start_for_test(
         transport,
+        Arc::clone(&terminal),
         RuntimeConfig {
             output_capacity: 2,
             input_capacity: 2,
@@ -86,13 +89,16 @@ fn output_is_batched_into_runtime_events() {
         },
     );
     let event = runtime.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert_eq!(event, RuntimeEvent::Output(b"abcdef".to_vec()));
+    assert_eq!(event, RuntimeEvent::OutputProcessed);
+    let text = terminal.lock().unwrap().text();
+    assert_eq!(text[0].chars().take(6).collect::<String>(), "abcdef");
 }
 
 #[test]
 fn shutdown_is_idempotent_and_joins_workers() {
     let transport = ScriptedTransport::blocking();
-    let mut runtime = Runtime::start_for_test(transport, RuntimeConfig::default());
+    let terminal = Arc::new(Mutex::new(Terminal::new(24, 80)));
+    let mut runtime = Runtime::start_for_test(transport, terminal, RuntimeConfig::default());
     runtime.shutdown().unwrap();
     runtime.shutdown().unwrap();
 }
@@ -105,7 +111,8 @@ fn shutdown_terminates_long_running_child_without_hanging() {
         PtySize { rows: 24, cols: 80 },
     )
     .unwrap();
-    let mut runtime = Runtime::start(pty).unwrap();
+    let terminal = Arc::new(Mutex::new(Terminal::new(24, 80)));
+    let mut runtime = Runtime::start(pty, terminal).unwrap();
 
     let start = Instant::now();
     runtime.shutdown().unwrap();
@@ -118,8 +125,10 @@ fn shutdown_terminates_long_running_child_without_hanging() {
 #[test]
 fn input_queue_returns_queue_full_when_capacity_exceeded() {
     let transport = ScriptedTransport::blocking();
+    let terminal = Arc::new(Mutex::new(Terminal::new(24, 80)));
     let runtime = Runtime::start_for_test(
         transport,
+        terminal,
         RuntimeConfig {
             output_capacity: 2,
             input_capacity: 1,

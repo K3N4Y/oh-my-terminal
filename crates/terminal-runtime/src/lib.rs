@@ -60,7 +60,7 @@ impl PtyTransport for std::fs::File {
 
 #[derive(Debug)]
 pub enum RuntimeEvent {
-    Output(Vec<u8>),
+    OutputProcessed,
     ChildExited(ExitStatus),
     Fatal(RuntimeError),
 }
@@ -68,7 +68,7 @@ pub enum RuntimeEvent {
 impl PartialEq for RuntimeEvent {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (RuntimeEvent::Output(a), RuntimeEvent::Output(b)) => a == b,
+            (RuntimeEvent::OutputProcessed, RuntimeEvent::OutputProcessed) => true,
             (RuntimeEvent::ChildExited(a), RuntimeEvent::ChildExited(b)) => a == b,
             _ => false,
         }
@@ -247,7 +247,10 @@ pub struct Runtime {
 
 impl Runtime {
     #[cfg(target_os = "linux")]
-    pub fn start(pty: PtySession) -> Result<Self, RuntimeError> {
+    pub fn start(
+        pty: PtySession,
+        terminal: Arc<Mutex<terminal_core::Terminal>>,
+    ) -> Result<Self, RuntimeError> {
         let reader_file = pty.try_clone_reader()?;
         let writer_file = pty.try_clone_writer()?;
 
@@ -259,8 +262,14 @@ impl Runtime {
         let pty_child = pty.child();
 
         let (reader_transport, reader_shutdown) = ShutdownFile::new(reader_file);
-        let reader_handle =
-            worker::spawn_reader(reader_transport, event_tx.clone(), shutdown_rx.clone(), &config);
+        let reader_handle = worker::spawn_reader(
+            reader_transport,
+            terminal,
+            event_tx.clone(),
+            input_tx.clone(),
+            shutdown_rx.clone(),
+            &config,
+        );
         let writer_handle = worker::spawn_writer(writer_file, input_rx);
 
         let monitor_handle = std::thread::spawn(move || {
@@ -291,6 +300,7 @@ impl Runtime {
 
     pub fn start_for_test<T: Read + Write + Send + 'static>(
         transport: T,
+        terminal: Arc<Mutex<terminal_core::Terminal>>,
         config: RuntimeConfig,
     ) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -312,8 +322,14 @@ impl Runtime {
         let (input_tx, input_rx) = bounded(config.input_capacity);
         let (shutdown_tx, shutdown_rx) = bounded(1);
 
-        let reader_handle =
-            worker::spawn_reader(reader_transport, event_tx, shutdown_rx.clone(), &config);
+        let reader_handle = worker::spawn_reader(
+            reader_transport,
+            terminal,
+            event_tx,
+            input_tx.clone(),
+            shutdown_rx.clone(),
+            &config,
+        );
         let writer_handle = worker::spawn_writer(writer_transport, input_rx);
 
         Runtime {

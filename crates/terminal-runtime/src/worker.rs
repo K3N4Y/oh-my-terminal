@@ -4,6 +4,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
+use terminal_core::Terminal;
 
 use crate::{PtyTransport, RuntimeConfig, RuntimeEvent};
 
@@ -41,29 +42,32 @@ impl<T: PtyTransport> PtyTransport for SharedTransport<T> {
 
 pub(crate) fn spawn_reader<T: PtyTransport + 'static>(
     transport: T,
+    terminal: Arc<Mutex<Terminal>>,
     event_tx: Sender<RuntimeEvent>,
+    input_tx: Sender<Vec<u8>>,
     shutdown_rx: Receiver<()>,
     config: &RuntimeConfig,
 ) -> JoinHandle<()> {
     let read_buffer_size = config.read_buffer_size;
-    let output_capacity = config.output_capacity;
     std::thread::spawn(move || {
         reader_loop(
             transport,
+            terminal,
             event_tx,
+            input_tx,
             shutdown_rx,
             read_buffer_size,
-            output_capacity,
         );
     })
 }
 
 fn reader_loop<T: PtyTransport>(
     mut transport: T,
+    terminal: Arc<Mutex<Terminal>>,
     event_tx: Sender<RuntimeEvent>,
+    input_tx: Sender<Vec<u8>>,
     shutdown_rx: Receiver<()>,
     read_buffer_size: usize,
-    _output_capacity: usize,
 ) {
     let mut buf = vec![0u8; read_buffer_size];
     loop {
@@ -76,7 +80,7 @@ fn reader_loop<T: PtyTransport>(
             Ok(n) => {
                 let mut total = n;
                 loop {
-                    if total >= 65536 || total >= read_buffer_size {
+                    if total >= read_buffer_size {
                         break;
                     }
                     match transport.try_read(&mut buf[total..]) {
@@ -86,10 +90,17 @@ fn reader_loop<T: PtyTransport>(
                         Err(_) => break,
                     }
                 }
-                if event_tx
-                    .try_send(RuntimeEvent::Output(buf[..total].to_vec()))
-                    .is_err()
-                {
+
+                let mut term = terminal.lock().unwrap();
+                term.process(&buf[..total]);
+                let responses = term.take_responses();
+                drop(term);
+
+                if !responses.is_empty() {
+                    let _ = input_tx.try_send(responses);
+                }
+
+                if event_tx.try_send(RuntimeEvent::OutputProcessed).is_err() {
                     break;
                 }
             }
