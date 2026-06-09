@@ -256,28 +256,8 @@ impl Terminal {
 
     fn scroll_up_fast(&mut self) {
         let rows = self.screen.grid.rows();
-        let cols = self.screen.grid.cols();
-        for r in 0..rows - 1 {
-            for c in 0..cols {
-                let cell = self.screen.grid.cell(r + 1, c).unwrap().clone();
-                let old_id = self.screen.grid.cell(r, c).unwrap().style_id;
-                self.screen.styles.release(old_id);
-                self.screen.styles.use_(cell.style_id);
-                *self.screen.grid.cell_mut(r, c).unwrap() = cell;
-            }
-        }
-        let bottom = rows - 1;
-        if let Some(row_ref) = self.screen.grid.row_mut(bottom) {
-            if row_ref.styled {
-                for c in 0..cols {
-                    self.screen.styles.release(row_ref.cells[c].style_id);
-                }
-            }
-            for c in 0..cols {
-                row_ref.cells[c].character = ' ';
-                row_ref.cells[c].style_id = 0;
-            }
-        }
+        self.screen.grid.rotate_rows_left(1);
+        self.screen.clear_row(rows - 1);
     }
 
     fn process_plain_text(&mut self, bytes: &[u8]) {
@@ -522,28 +502,8 @@ impl Performer<'_> {
 
     fn scroll_up(&mut self) {
         let rows = self.screen.grid.rows();
-        let cols = self.screen.grid.cols();
-        for r in 0..rows - 1 {
-            for c in 0..cols {
-                let cell = self.screen.grid.cell(r + 1, c).unwrap().clone();
-                let old_id = self.screen.grid.cell(r, c).unwrap().style_id;
-                self.screen.styles.release(old_id);
-                self.screen.styles.use_(cell.style_id);
-                *self.screen.grid.cell_mut(r, c).unwrap() = cell;
-            }
-        }
-        let bottom = rows - 1;
-        if let Some(row_ref) = self.screen.grid.row_mut(bottom) {
-            if row_ref.styled {
-                for c in 0..cols {
-                    self.screen.styles.release(row_ref.cells[c].style_id);
-                }
-            }
-            for c in 0..cols {
-                row_ref.cells[c].character = ' ';
-                row_ref.cells[c].style_id = 0;
-            }
-        }
+        self.screen.grid.rotate_rows_left(1);
+        self.screen.clear_row(rows - 1);
     }
 
     fn reset_state(&mut self) {

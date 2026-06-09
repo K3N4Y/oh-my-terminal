@@ -66,14 +66,17 @@ struct Cell {
 - **Resultado:** 10% mejora en benchmark `mixed_output` (10.3µs → 9.05µs)
 - **Archivos:** `crates/terminal-core/src/{cell,grid,style,screen,terminal}.rs`, `crates/terminal-renderer/src/frame.rs`
 
-### 5. Scroll via intercambio de filas (row pointers)
+### 5. Scroll via intercambio de filas (row pointers) ✅ DONE
 
-`scroll_up()` actualmente copia `(rows-1) * cols` celdas una por una con manejo de ref-counts. La migracion a `Vec<Row>` ya esta hecha en #4. Solo falta implementar el swap O(1):
+**Referencia Ghostty:** Rota descriptores de Row (64-bit offsets) en lugar de copiar celdas. Cada Row es solo un puntero a datos de celda — intercambiar filas es O(1) sin tocar celdas.
 
-- Scroll up = `rows.swap(0, rows.len()-1)` + clear top row + rotate indices (o ring buffer)
-- `swap_rows()` ya expuesto en Grid
-- O(rows) → O(1) para scroll, solo O(cols) para clear de la nueva fila
-- **Archivo:** `crates/terminal-core/src/terminal.rs`
+Nuestra adaptacion: `Vec::rotate_left(1)` rota las filas completas (`Vec<Row>`) una posicion hacia arriba. Como `Row` contiene `Vec<Cell>` (heap-allocated), rotar solo intercambia tripletes de punteros (ptr, len, cap) — cero celdas copiadas. Luego se limpia la fila inferior con `Screen::clear_row()` (O(cols) para liberar style refs).
+
+- `Grid::rotate_rows_left()` — rota rows via `Vec::rotate_left`, marca todas dirty
+- `Screen::clear_row()` — libera style refs + resetea celdas a default
+- `scroll_up_fast()` y `Performer::scroll_up()` ahora son 3 lineas cada una
+- De O(rows × cols) a O(rows + cols) — el rotate es O(rows) en swap de punteros
+- **Archivos:** `crates/terminal-core/src/{grid,screen,terminal}.rs`
 
 ### 6. Atlas de fuente creciente (growable)
 
@@ -178,7 +181,7 @@ Actualmente: `grid.dirty: Vec<bool>` marca por fila entera. Podria ser mas granu
 | 2 | SIMD fast-path texto plano | Alto | Medio | ✅ DONE |
 | 3 | CSI fast-path | Alto | Bajo-Medio | ✅ DONE |
 | 4 | Cell compacto (style_id) | Alto | Bajo | ✅ DONE |
-| 5 | Scroll O(1) via row pointers | Alto | Bajo-Medio | Pending |
+| 5 | Scroll O(1) via row pointers | Alto | Bajo-Medio | ✅ DONE |
 | 6 | Atlas creciente | Medio | Bajo | Pending |
 | 7 | io_uring | Medio | Alto | Pending |
 | 8 | Dirty tracking por celda | Medio | Medio | Pending |

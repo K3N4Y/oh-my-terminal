@@ -63,6 +63,21 @@ impl Screen {
         }
     }
 
+    pub fn clear_row(&mut self, row: usize) {
+        let cols = self.grid.cols();
+        if let Some(r) = self.grid.row_mut(row) {
+            if r.styled {
+                for c in 0..cols {
+                    self.styles.release(r.cells[c].style_id);
+                }
+            }
+            for c in 0..cols {
+                r.cells[c] = Cell::default();
+            }
+            r.styled = false;
+        }
+    }
+
     /// Release refs for all cells in the screen. Used before discarding a screen
     /// (e.g., alternate screen swap) to avoid leaking style references.
     pub fn release_all_cells(&mut self) {

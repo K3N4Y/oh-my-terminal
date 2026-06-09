@@ -110,6 +110,13 @@ impl Grid {
             self.dirty[b] = true;
         }
     }
+
+    pub fn rotate_rows_left(&mut self, count: usize) {
+        self.rows.rotate_left(count);
+        for d in &mut self.dirty {
+            *d = true;
+        }
+    }
 }
 
 #[cfg(test)]
