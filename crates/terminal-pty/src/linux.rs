@@ -93,7 +93,11 @@ impl PtySession {
         match unsafe { fork()? } {
             ForkResult::Parent { child } => {
                 drop(slave);
-                Ok(PtySession { master, child, child_reaped: false })
+                Ok(PtySession {
+                    master,
+                    child,
+                    child_reaped: false,
+                })
             }
             ForkResult::Child => {
                 drop(master);

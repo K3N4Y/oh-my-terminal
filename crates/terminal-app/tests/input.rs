@@ -252,3 +252,113 @@ fn clamps_minimum_dimensions() {
         PtySize { rows: 1, cols: 1 }
     );
 }
+
+#[test]
+fn encodes_sgr_mouse_press_left_button() {
+    let result = encode_sgr_mouse(0, 10, 5, false);
+    assert_eq!(result, b"\x1b[<0;11;6M");
+}
+
+#[test]
+fn encodes_sgr_mouse_release() {
+    let result = encode_sgr_mouse(3, 10, 5, true);
+    assert_eq!(result, b"\x1b[<3;11;6m");
+}
+
+#[test]
+fn encodes_sgr_mouse_one_based_coordinates() {
+    let result = encode_sgr_mouse(0, 0, 0, false);
+    assert_eq!(result, b"\x1b[<0;1;1M");
+}
+
+#[test]
+fn encodes_sgr_mouse_right_button() {
+    let result = encode_sgr_mouse(2, 20, 15, false);
+    assert_eq!(result, b"\x1b[<2;21;16M");
+}
+
+#[test]
+fn encodes_sgr_mouse_wheel_up() {
+    let result = encode_sgr_mouse(64, 10, 5, false);
+    assert_eq!(result, b"\x1b[<64;11;6M");
+}
+
+#[test]
+fn encodes_sgr_mouse_wheel_down() {
+    let result = encode_sgr_mouse(65, 10, 5, true);
+    assert_eq!(result, b"\x1b[<65;11;6m");
+}
+
+#[test]
+fn mouse_button_no_mods_left() {
+    assert_eq!(mouse_button_with_mods(0, ModifiersState::empty(), false), 0);
+}
+
+#[test]
+fn mouse_button_no_mods_middle() {
+    assert_eq!(mouse_button_with_mods(1, ModifiersState::empty(), false), 1);
+}
+
+#[test]
+fn mouse_button_no_mods_right() {
+    assert_eq!(mouse_button_with_mods(2, ModifiersState::empty(), false), 2);
+}
+
+#[test]
+fn mouse_button_with_shift() {
+    assert_eq!(mouse_button_with_mods(0, ModifiersState::SHIFT, false), 4);
+}
+
+#[test]
+fn mouse_button_with_alt() {
+    assert_eq!(mouse_button_with_mods(0, ModifiersState::ALT, false), 8);
+}
+
+#[test]
+fn mouse_button_with_control() {
+    assert_eq!(
+        mouse_button_with_mods(0, ModifiersState::CONTROL, false),
+        16
+    );
+}
+
+#[test]
+fn mouse_button_with_motion() {
+    assert_eq!(mouse_button_with_mods(0, ModifiersState::empty(), true), 32);
+}
+
+#[test]
+fn mouse_button_all_modifiers() {
+    assert_eq!(
+        mouse_button_with_mods(
+            2,
+            ModifiersState::SHIFT | ModifiersState::ALT | ModifiersState::CONTROL,
+            true
+        ),
+        2 | 4 | 8 | 16 | 32
+    );
+}
+
+#[test]
+fn encodes_bracketed_paste_empty() {
+    let result = encode_bracketed_paste("");
+    assert_eq!(result, b"\x1b[200~\x1b[201~");
+}
+
+#[test]
+fn encodes_bracketed_paste_simple() {
+    let result = encode_bracketed_paste("hello");
+    assert_eq!(result, b"\x1b[200~hello\x1b[201~");
+}
+
+#[test]
+fn encodes_bracketed_paste_newlines() {
+    let result = encode_bracketed_paste("line1\nline2\n");
+    assert_eq!(result, b"\x1b[200~line1\nline2\n\x1b[201~");
+}
+
+#[test]
+fn encodes_bracketed_paste_special_chars() {
+    let result = encode_bracketed_paste("\t\x1b");
+    assert_eq!(result, b"\x1b[200~\t\x1b\x1b[201~");
+}

@@ -99,30 +99,16 @@ impl FontSystem {
             .map(fontdb::Family::Name)
             .unwrap_or(fontdb::Family::Monospace);
 
-        let bold_face = query_face(
-            &db,
-            &family,
-            fontdb::Weight::BOLD,
-            fontdb::Style::Normal,
-        )
-        .unwrap_or_else(|| normal_face.clone());
-        let italic_face = query_face(
-            &db,
-            &family,
-            fontdb::Weight::NORMAL,
-            fontdb::Style::Italic,
-        )
-        .unwrap_or_else(|| normal_face.clone());
-        let bold_italic_face = query_face(
-            &db,
-            &family,
-            fontdb::Weight::BOLD,
-            fontdb::Style::Italic,
-        )
-        .unwrap_or_else(|| italic_face.clone());
+        let bold_face = query_face(&db, &family, fontdb::Weight::BOLD, fontdb::Style::Normal)
+            .unwrap_or_else(|| normal_face.clone());
+        let italic_face = query_face(&db, &family, fontdb::Weight::NORMAL, fontdb::Style::Italic)
+            .unwrap_or_else(|| normal_face.clone());
+        let bold_italic_face =
+            query_face(&db, &family, fontdb::Weight::BOLD, fontdb::Style::Italic)
+                .unwrap_or_else(|| italic_face.clone());
 
-        let font_ref =
-            FontRef::from_index(&normal_face.data, normal_face.index).ok_or(FontError::FontReadError)?;
+        let font_ref = FontRef::from_index(&normal_face.data, normal_face.index)
+            .ok_or(FontError::FontReadError)?;
 
         let scale_context = ScaleContext::new();
         let swash_metrics = font_ref.metrics(&[]).scale(pixel_size);
@@ -288,6 +274,5 @@ fn query_face(
         stretch: fontdb::Stretch::Normal,
         style,
     };
-    db.query(&query)
-        .and_then(|id| load_face(db, id).ok())
+    db.query(&query).and_then(|id| load_face(db, id).ok())
 }

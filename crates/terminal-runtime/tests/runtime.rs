@@ -150,3 +150,67 @@ fn input_queue_returns_queue_full_when_capacity_exceeded() {
         "expected QueueFull error when input capacity exceeded"
     );
 }
+
+#[test]
+fn reader_survives_event_queue_backpressure() {
+    // When the event channel is full, the reader must NOT exit.
+    // It should coalesce/discard OutputProcessed events and keep reading.
+    let chunk_count = 20;
+    let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(chunk_count);
+    for i in 0..chunk_count {
+        chunks.push(format!("chunk{i}\r\n").into_bytes());
+    }
+    let total_bytes: usize = chunks.iter().map(|c| c.len()).sum();
+
+    let transport = ScriptedTransport::new(chunks);
+    let terminal = Arc::new(Mutex::new(Terminal::new(24, 80)));
+    let config = RuntimeConfig {
+        output_capacity: 1, // force backpressure
+        input_capacity: 1,
+        read_buffer_size: 4096,
+    };
+    let runtime = Runtime::start_for_test(transport, terminal.clone(), config);
+
+    // Drain events until we time out — proving the reader didn't exit early.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut event_count = 0;
+    loop {
+        match runtime.recv_timeout(Duration::from_millis(50)) {
+            Ok(RuntimeEvent::OutputProcessed) => event_count += 1,
+            Err(RuntimeError::Timeout) => break,
+            other => panic!("unexpected event: {:?}", other),
+        }
+        if Instant::now() > deadline {
+            break;
+        }
+    }
+    assert!(
+        event_count >= 1,
+        "reader survived backpressure and produced events (got {event_count})"
+    );
+
+    let text = terminal.lock().unwrap().text();
+    let chars: String = text.iter().flat_map(|row| row.chars()).collect();
+    // All chunks except the last newline's trailing whitespace should be present.
+    assert!(
+        chars.contains("chunk0"),
+        "terminal should contain data from all chunks, but got: {chars}"
+    );
+    assert!(
+        chars.contains("chunk19"),
+        "terminal should contain data from all chunks, last chunk missing: {chars}"
+    );
+
+    // Prove we haven't lost half the data.
+    // \r\n bytes are terminal control chars, not visible text.
+    // Count significant (non-control) bytes: total minus \r\n pairs.
+    let control_bytes = chunk_count * 2; // \r\n per chunk
+    let significant_bytes = total_bytes.saturating_sub(control_bytes);
+    let non_space: String = chars.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        non_space.len() >= significant_bytes,
+        "only {}/{} significant bytes preserved ({non_space})",
+        non_space.len(),
+        significant_bytes,
+    );
+}

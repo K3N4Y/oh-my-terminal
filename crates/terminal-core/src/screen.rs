@@ -18,13 +18,7 @@ impl Screen {
     /// Set character and style_id on a cell at (row, col), managing ref counts.
     /// Increments ref for new_style_id, decrements for old style_id.
     /// Also sets Row.styled = true if the style_id is non-zero.
-    pub fn set_cell_style(
-        &mut self,
-        row: usize,
-        col: usize,
-        character: char,
-        new_style_id: u16,
-    ) {
+    pub fn set_cell_style(&mut self, row: usize, col: usize, character: char, new_style_id: u16) {
         if let Some(r) = self.grid.row_mut(row) {
             let cell = &mut r.cells[col];
             let old_id = cell.style_id;
@@ -123,5 +117,82 @@ impl Screen {
         }
 
         self.grid.resize(new_rows, new_cols);
+    }
+
+    pub fn scroll_region_up(&mut self, top: usize, bottom: usize, n: usize) {
+        if top > bottom {
+            return;
+        }
+        let region_size = bottom + 1 - top;
+        let n = n.min(region_size);
+        if n == 0 {
+            return;
+        }
+        self.grid.scroll_region_up(top, bottom, n);
+        let clear_start = bottom + 1 - n;
+        for r in clear_start..=bottom {
+            self.clear_row(r);
+        }
+    }
+
+    pub fn scroll_region_down(&mut self, top: usize, bottom: usize, n: usize) {
+        if top > bottom {
+            return;
+        }
+        let region_size = bottom + 1 - top;
+        let n = n.min(region_size);
+        if n == 0 {
+            return;
+        }
+        self.grid.scroll_region_down(top, bottom, n);
+        for r in top..top + n {
+            self.clear_row(r);
+        }
+    }
+
+    pub fn insert_chars(&mut self, row: usize, col: usize, n: usize) {
+        let cols = self.grid.cols();
+        let n = n.min(cols - col);
+        if n == 0 {
+            return;
+        }
+        if let Some(r) = self.grid.row_mut(row) {
+            let saved: Vec<Cell> = r.cells[col..cols - n].to_vec();
+            self.erase_range(row, row + 1, col, cols);
+            if let Some(r2) = self.grid.row_mut(row) {
+                for (i, cell) in saved.into_iter().enumerate() {
+                    let dest = col + n + i;
+                    r2.cells[dest] = cell.clone();
+                    self.styles.use_(cell.style_id);
+                }
+            }
+        }
+    }
+
+    pub fn delete_chars(&mut self, row: usize, col: usize, n: usize) {
+        let cols = self.grid.cols();
+        let n = n.min(cols - col);
+        if n == 0 {
+            return;
+        }
+        if let Some(r) = self.grid.row_mut(row) {
+            let saved: Vec<Cell> = r.cells[col + n..cols].to_vec();
+            self.erase_range(row, row + 1, col, cols);
+            if let Some(r2) = self.grid.row_mut(row) {
+                for (i, cell) in saved.into_iter().enumerate() {
+                    r2.cells[col + i] = cell.clone();
+                    self.styles.use_(cell.style_id);
+                }
+            }
+        }
+    }
+
+    pub fn erase_chars(&mut self, row: usize, col: usize, n: usize) {
+        let cols = self.grid.cols();
+        let n = n.min(cols - col);
+        if n == 0 {
+            return;
+        }
+        self.erase_range(row, row + 1, col, col + n);
     }
 }

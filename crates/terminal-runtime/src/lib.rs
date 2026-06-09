@@ -405,8 +405,12 @@ impl Runtime {
         #[cfg(target_os = "linux")]
         if let Some(fd) = self.shutdown_fd.take() {
             let val: u64 = 1;
-            unsafe { libc::write(fd, &val as *const _ as *const libc::c_void, 8); }
-            unsafe { libc::close(fd); }
+            unsafe {
+                libc::write(fd, &val as *const _ as *const libc::c_void, 8);
+            }
+            unsafe {
+                libc::close(fd);
+            }
         }
 
         let _ = self.shutdown_tx.try_send(());
@@ -430,8 +434,12 @@ impl Runtime {
         #[cfg(target_os = "linux")]
         if let Some(fd) = self.shutdown_fd.take() {
             let val: u64 = 1;
-            unsafe { libc::write(fd, &val as *const _ as *const libc::c_void, 8); }
-            unsafe { libc::close(fd); }
+            unsafe {
+                libc::write(fd, &val as *const _ as *const libc::c_void, 8);
+            }
+            unsafe {
+                libc::close(fd);
+            }
         }
 
         let _ = self.shutdown_tx.try_send(());

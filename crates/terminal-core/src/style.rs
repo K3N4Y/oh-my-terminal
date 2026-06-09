@@ -82,7 +82,9 @@ impl StyleTable {
         }
     }
 
-    pub fn default_id(&self) -> u16 { 0 }
+    pub fn default_id(&self) -> u16 {
+        0
+    }
 
     pub fn lookup_or_insert(&mut self, style: Style) -> u16 {
         let hash = self.hash_style(&style);
@@ -94,12 +96,16 @@ impl StyleTable {
     }
 
     pub fn use_(&mut self, id: u16) {
-        if id == 0 { return; }
+        if id == 0 {
+            return;
+        }
         self.entries[id as usize].ref_count += 1;
     }
 
     pub fn release(&mut self, id: u16) {
-        if id == 0 { return; }
+        if id == 0 {
+            return;
+        }
         let entry = &mut self.entries[id as usize];
         entry.ref_count = entry.ref_count.saturating_sub(1);
         if entry.ref_count == 0 {
@@ -127,18 +133,26 @@ impl StyleTable {
         let mut psl: u8 = 0;
         loop {
             let id = self.table[bucket];
-            if id == 0 { return None; }
+            if id == 0 {
+                return None;
+            }
             if id == TOMBSTONE {
                 bucket = (bucket + 1) & self.mask;
                 psl += 1;
                 continue;
             }
             let entry = &self.entries[id as usize];
-            if entry.style == *style { return Some(id); }
-            if psl > entry.psl { return None; }
+            if entry.style == *style {
+                return Some(id);
+            }
+            if psl > entry.psl {
+                return None;
+            }
             bucket = (bucket + 1) & self.mask;
             psl += 1;
-            if psl as usize > self.mask { return None; }
+            if psl as usize > self.mask {
+                return None;
+            }
         }
     }
 

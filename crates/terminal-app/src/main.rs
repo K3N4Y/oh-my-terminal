@@ -3,17 +3,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use terminal_app::geometry::terminal_size;
-use terminal_app::input::{encode_named, encode_text_with_modifiers};
-use terminal_core::Terminal;
+use terminal_app::input::{
+    encode_bracketed_paste, encode_named, encode_sgr_mouse, encode_text_with_modifiers,
+    mouse_button_with_mods, read_clipboard,
+};
+use terminal_core::{MouseMode, Terminal};
 use terminal_font::FontSystem;
 use terminal_pty::{CommandSpec, PtySession, PtySize};
 use terminal_renderer::{FrameBuilder, RenderError, Renderer};
 use terminal_runtime::{Runtime, RuntimeError, RuntimeEvent};
 
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, WindowEvent};
+use winit::dpi::PhysicalPosition;
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{Key, ModifiersState};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
 struct App {
@@ -26,6 +30,7 @@ struct App {
     redraw_pending: bool,
     resize_fd: Option<std::fs::File>,
     font_metrics: Option<terminal_font::FontMetrics>,
+    last_cursor_position: Option<PhysicalPosition<f64>>,
 }
 
 impl App {
@@ -40,6 +45,7 @@ impl App {
             redraw_pending: true,
             resize_fd: None,
             font_metrics: None,
+            last_cursor_position: None,
         }
     }
 
@@ -211,6 +217,19 @@ impl ApplicationHandler for App {
                     Some(r) => r,
                     None => return,
                 };
+                if let Key::Named(NamedKey::Insert) = &event.logical_key {
+                    if self.modifiers.contains(ModifiersState::SHIFT) {
+                        if let Some(text) = read_clipboard() {
+                            let bytes = if self.terminal.lock().unwrap().bracketed_paste() {
+                                encode_bracketed_paste(&text)
+                            } else {
+                                text.into_bytes()
+                            };
+                            let _ = runtime.send_input(bytes);
+                        }
+                        return;
+                    }
+                }
                 match &event.logical_key {
                     Key::Named(named) => {
                         if let Some(bytes) = encode_named(*named, self.modifiers) {
@@ -293,6 +312,100 @@ impl ApplicationHandler for App {
                     runtime.signal_shutdown();
                 }
                 event_loop.exit();
+            }
+            WindowEvent::Focused(focused) => {
+                if let Some(runtime) = &self.runtime {
+                    let focus_active = self.terminal.lock().unwrap().focus_reporting();
+                    if focus_active {
+                        if focused {
+                            let _ = runtime.send_input(b"\x1b[I".to_vec());
+                        } else {
+                            let _ = runtime.send_input(b"\x1b[O".to_vec());
+                        }
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.last_cursor_position = Some(position);
+                let mouse_mode = self.terminal.lock().unwrap().mouse_mode();
+                if mouse_mode != MouseMode::AnyEvent {
+                    return;
+                }
+                if let Some(metrics) = self.font_metrics {
+                    let col = (position.x / metrics.cell_width as f64) as u16;
+                    let row = (position.y / metrics.cell_height as f64) as u16;
+                    let encoded = mouse_button_with_mods(3, self.modifiers, true);
+                    let seq = encode_sgr_mouse(encoded, col, row, false);
+                    if let Some(runtime) = &self.runtime {
+                        let _ = runtime.send_input(seq);
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let btn_num = match button {
+                    MouseButton::Left => 0,
+                    MouseButton::Middle => 1,
+                    MouseButton::Right => 2,
+                    _ => return,
+                };
+                let mouse_mode = self.terminal.lock().unwrap().mouse_mode();
+                if mouse_mode == MouseMode::None {
+                    return;
+                }
+                if let Some(position) = self.last_cursor_position {
+                    if let Some(metrics) = self.font_metrics {
+                        let col = (position.x / metrics.cell_width as f64) as u16;
+                        let row = (position.y / metrics.cell_height as f64) as u16;
+                        if state == ElementState::Released {
+                            if mouse_mode == MouseMode::Normal {
+                                return;
+                            }
+                            let encoded = mouse_button_with_mods(btn_num, self.modifiers, false);
+                            let seq = encode_sgr_mouse(encoded, col, row, true);
+                            if let Some(runtime) = &self.runtime {
+                                let _ = runtime.send_input(seq);
+                            }
+                        } else {
+                            let encoded = mouse_button_with_mods(btn_num, self.modifiers, false);
+                            let seq = encode_sgr_mouse(encoded, col, row, false);
+                            if let Some(runtime) = &self.runtime {
+                                let _ = runtime.send_input(seq);
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let mouse_mode = self.terminal.lock().unwrap().mouse_mode();
+                if mouse_mode == MouseMode::None {
+                    return;
+                }
+                let button = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_x, y) => {
+                        if y > 0.0 {
+                            64
+                        } else {
+                            65
+                        }
+                    }
+                    winit::event::MouseScrollDelta::PixelDelta(px) => {
+                        if px.y > 0.0 {
+                            64
+                        } else {
+                            65
+                        }
+                    }
+                };
+                if let Some(position) = self.last_cursor_position {
+                    if let Some(metrics) = self.font_metrics {
+                        let col = (position.x / metrics.cell_width as f64) as u16;
+                        let row = (position.y / metrics.cell_height as f64) as u16;
+                        let seq = encode_sgr_mouse(button, col, row, false);
+                        if let Some(runtime) = &self.runtime {
+                            let _ = runtime.send_input(seq);
+                        }
+                    }
+                }
             }
             _ => {}
         }

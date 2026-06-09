@@ -98,7 +98,9 @@ impl FrameBuilder {
                 let cell_y = row as f32 * cell_h;
 
                 if bg_color != default_bg
-                    || style.attributes.contains(terminal_core::Attributes::INVERSE)
+                    || style
+                        .attributes
+                        .contains(terminal_core::Attributes::INVERSE)
                 {
                     self.backgrounds.push(BackgroundInstance {
                         position: [cell_x, cell_y],
@@ -130,7 +132,10 @@ impl FrameBuilder {
                     }
                 }
 
-                if style.attributes.contains(terminal_core::Attributes::UNDERLINE) {
+                if style
+                    .attributes
+                    .contains(terminal_core::Attributes::UNDERLINE)
+                {
                     self.backgrounds.push(BackgroundInstance {
                         position: [cell_x, cell_y + cell_h - underline_height],
                         size: [cell_w, underline_height],
@@ -170,7 +175,10 @@ fn resolve_cell_colors(style: &terminal_core::Style) -> ([f32; 4], [f32; 4]) {
     let mut fg = resolve_color(&style.foreground, true);
     let mut bg = resolve_color(&style.background, false);
 
-    if style.attributes.contains(terminal_core::Attributes::INVERSE) {
+    if style
+        .attributes
+        .contains(terminal_core::Attributes::INVERSE)
+    {
         std::mem::swap(&mut fg, &mut bg);
     }
 

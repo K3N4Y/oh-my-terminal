@@ -117,6 +117,36 @@ impl Grid {
             *d = true;
         }
     }
+
+    pub fn scroll_region_up(&mut self, top: usize, bottom: usize, n: usize) {
+        if top > bottom {
+            return;
+        }
+        let region_size = bottom + 1 - top;
+        let n = n.min(region_size);
+        if n == 0 || top >= self.rows.len() || bottom >= self.rows.len() {
+            return;
+        }
+        self.rows[top..=bottom].rotate_left(n);
+        for d in &mut self.dirty[top..=bottom] {
+            *d = true;
+        }
+    }
+
+    pub fn scroll_region_down(&mut self, top: usize, bottom: usize, n: usize) {
+        if top > bottom {
+            return;
+        }
+        let region_size = bottom + 1 - top;
+        let n = n.min(region_size);
+        if n == 0 || top >= self.rows.len() || bottom >= self.rows.len() {
+            return;
+        }
+        self.rows[top..=bottom].rotate_right(n);
+        for d in &mut self.dirty[top..=bottom] {
+            *d = true;
+        }
+    }
 }
 
 #[cfg(test)]

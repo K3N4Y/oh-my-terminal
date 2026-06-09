@@ -4,6 +4,38 @@ pub fn encode_text(text: &str) -> Vec<u8> {
     text.as_bytes().to_vec()
 }
 
+pub fn encode_bracketed_paste(text: &str) -> Vec<u8> {
+    let mut result = vec![0x1b, b'[', b'2', b'0', b'0', b'~'];
+    result.extend_from_slice(text.as_bytes());
+    result.extend_from_slice(b"\x1b[201~");
+    result
+}
+
+pub fn read_clipboard() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(output) = std::process::Command::new("wl-paste")
+            .arg("--no-newline")
+            .output()
+        {
+            if output.status.success() {
+                return String::from_utf8(output.stdout).ok();
+            }
+        }
+        if let Ok(output) = std::process::Command::new("xclip")
+            .args(["-o", "-selection", "clipboard"])
+            .output()
+        {
+            if output.status.success() {
+                return String::from_utf8(output.stdout).ok();
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 fn encoding_modifiers(modifiers: ModifiersState) -> ModifiersState {
     (ModifiersState::SHIFT | ModifiersState::ALT | ModifiersState::CONTROL) & modifiers
 }
@@ -99,4 +131,33 @@ pub fn encode_text_with_modifiers(text: &str, modifiers: ModifiersState) -> Vec<
     } else {
         text.as_bytes().to_vec()
     }
+}
+
+pub fn encode_sgr_mouse(button: u8, col: u16, row: u16, release: bool) -> Vec<u8> {
+    let terminator = if release { b'm' } else { b'M' };
+    format!(
+        "\x1b[<{};{};{}{}",
+        button,
+        col.saturating_add(1),
+        row.saturating_add(1),
+        terminator as char
+    )
+    .into_bytes()
+}
+
+pub fn mouse_button_with_mods(button: u8, modifiers: ModifiersState, motion: bool) -> u8 {
+    let mut bits = button & 0x03;
+    if modifiers.contains(ModifiersState::SHIFT) {
+        bits |= 0x04;
+    }
+    if modifiers.contains(ModifiersState::ALT) {
+        bits |= 0x08;
+    }
+    if modifiers.contains(ModifiersState::CONTROL) {
+        bits |= 0x10;
+    }
+    if motion {
+        bits |= 0x20;
+    }
+    bits
 }

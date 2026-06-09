@@ -8,4 +8,4 @@ pub use cell::{Attributes, Cell, CellFlags, Color};
 pub use grid::Grid;
 pub use screen::Screen;
 pub use style::{Style, StyleTable};
-pub use terminal::{Cursor, Terminal};
+pub use terminal::{Cursor, MouseMode, Terminal};

@@ -86,8 +86,16 @@ fn reader_loop<T: PtyTransport>(
         let pty_fd = transport.as_raw_fd();
         loop {
             let mut pollfds = [
-                libc::pollfd { fd: pty_fd, events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: shutdown_fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd {
+                    fd: pty_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: shutdown_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
             match unsafe { libc::poll(pollfds.as_mut_ptr(), 2, -1) } {
                 n if n > 0 => {
@@ -129,12 +137,16 @@ fn reader_loop<T: PtyTransport>(
                     let mut term = terminal.lock().unwrap();
                     term.process(&buf[..total]);
                     let responses = term.take_responses();
+                    let should_redraw = term.take_redraw_request();
                     drop(term);
                     if !responses.is_empty() {
                         let _ = input_tx.try_send(responses);
                     }
-                    if event_tx.try_send(RuntimeEvent::OutputProcessed).is_err() {
-                        break;
+                    if should_redraw {
+                        match event_tx.try_send(RuntimeEvent::OutputProcessed) {
+                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => break,
+                            _ => {}
+                        }
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -169,12 +181,16 @@ fn reader_loop<T: PtyTransport>(
                 let mut term = terminal.lock().unwrap();
                 term.process(&buf[..total]);
                 let responses = term.take_responses();
+                let should_redraw = term.take_redraw_request();
                 drop(term);
                 if !responses.is_empty() {
                     let _ = input_tx.try_send(responses);
                 }
-                if event_tx.try_send(RuntimeEvent::OutputProcessed).is_err() {
-                    break;
+                if should_redraw {
+                    match event_tx.try_send(RuntimeEvent::OutputProcessed) {
+                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => break,
+                        _ => {}
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

@@ -3,6 +3,14 @@ use crate::screen::Screen;
 use crate::style::Style;
 use memchr::memchr_iter;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseMode {
+    None,
+    Normal,
+    ButtonEvent,
+    AnyEvent,
+}
+
 #[derive(Clone, Debug)]
 pub struct Cursor {
     pub row: usize,
@@ -31,7 +39,17 @@ pub struct Terminal {
     pending_wrap: bool,
     alt_screen: Option<Screen>,
     alt_saved_cursor: Option<Cursor>,
+    alt_origin_mode: Option<bool>,
+    alt_application_cursor_mode: Option<bool>,
     bracketed_paste: bool,
+    scroll_top: usize,
+    scroll_bottom: usize,
+    origin_mode: bool,
+    application_cursor_mode: bool,
+    synchronized_output: bool,
+    mouse_mode: MouseMode,
+    sgr_mouse: bool,
+    focus_reporting: bool,
 }
 
 impl Terminal {
@@ -47,8 +65,22 @@ impl Terminal {
             pending_wrap: false,
             alt_screen: None,
             alt_saved_cursor: None,
+            alt_origin_mode: None,
+            alt_application_cursor_mode: None,
             bracketed_paste: false,
+            scroll_top: 0,
+            scroll_bottom: rows.saturating_sub(1),
+            origin_mode: false,
+            application_cursor_mode: false,
+            synchronized_output: false,
+            mouse_mode: MouseMode::None,
+            sgr_mouse: false,
+            focus_reporting: false,
         }
+    }
+
+    pub fn take_redraw_request(&mut self) -> bool {
+        !self.synchronized_output
     }
 
     pub fn process(&mut self, bytes: &[u8]) {
@@ -121,12 +153,21 @@ impl Terminal {
         match action {
             b'A' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
-                self.cursor.row = self.cursor.row.saturating_sub(n);
+                if self.origin_mode {
+                    self.cursor.row = self.cursor.row.saturating_sub(n).max(self.scroll_top);
+                } else {
+                    self.cursor.row = self.cursor.row.saturating_sub(n);
+                }
                 true
             }
             b'B' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
-                self.cursor.row = (self.cursor.row + n).min(self.screen.grid.rows() - 1);
+                let max_row = if self.origin_mode {
+                    self.scroll_bottom
+                } else {
+                    self.screen.grid.rows() - 1
+                };
+                self.cursor.row = (self.cursor.row + n).min(max_row);
                 true
             }
             b'C' => {
@@ -142,7 +183,12 @@ impl Terminal {
             b'H' => {
                 let row = params.first().copied().unwrap_or(1).max(1) as usize;
                 let col = params.get(1).copied().unwrap_or(1).max(1) as usize;
-                self.cursor.row = (row.saturating_sub(1)).min(self.screen.grid.rows() - 1);
+                if self.origin_mode {
+                    let abs_row = self.scroll_top + row.saturating_sub(1);
+                    self.cursor.row = abs_row.min(self.scroll_bottom);
+                } else {
+                    self.cursor.row = (row.saturating_sub(1)).min(self.screen.grid.rows() - 1);
+                }
                 self.cursor.col = (col.saturating_sub(1)).min(self.screen.grid.cols() - 1);
                 true
             }
@@ -158,7 +204,10 @@ impl Terminal {
             }
             b'm' => {
                 sgr_apply_impl(&mut self.current_style, params);
-                self.current_style_id = self.screen.styles.lookup_or_insert(self.current_style.clone());
+                self.current_style_id = self
+                    .screen
+                    .styles
+                    .lookup_or_insert(self.current_style.clone());
                 true
             }
             b's' => {
@@ -169,6 +218,87 @@ impl Terminal {
                 self.cursor.row = self.saved_cursor.row.min(self.screen.grid.rows() - 1);
                 self.cursor.col = self.saved_cursor.col.min(self.screen.grid.cols() - 1);
                 self.cursor.visible = self.saved_cursor.visible;
+                true
+            }
+            b'r' => {
+                let top_param = params.first().copied().unwrap_or(0);
+                let bottom_param = params.get(1).copied().unwrap_or(0);
+                let rows = self.screen.grid.rows();
+                let top_raw = if top_param == 0 {
+                    0
+                } else {
+                    top_param as usize
+                };
+                let bottom_raw = if bottom_param == 0 {
+                    rows
+                } else {
+                    bottom_param as usize
+                };
+                if top_raw == 0 || top_raw < bottom_raw {
+                    let top = top_raw.saturating_sub(1).min(rows.saturating_sub(2));
+                    let bottom = (bottom_raw.saturating_sub(1))
+                        .max(top.saturating_add(1))
+                        .min(rows.saturating_sub(1));
+                    if top < bottom && bottom < rows {
+                        self.scroll_top = top;
+                        self.scroll_bottom = bottom;
+                        if self.origin_mode {
+                            self.cursor.row = top;
+                            self.cursor.col = 0;
+                        }
+                    }
+                }
+                true
+            }
+            b'S' => {
+                let n = params.first().copied().unwrap_or(1) as usize;
+                self.screen
+                    .scroll_region_up(self.scroll_top, self.scroll_bottom, n);
+                true
+            }
+            b'T' => {
+                let n = params.first().copied().unwrap_or(1) as usize;
+                self.screen
+                    .scroll_region_down(self.scroll_top, self.scroll_bottom, n);
+                true
+            }
+            b'L' => {
+                let n = params.first().copied().unwrap_or(1) as usize;
+                let cursor_row = self.cursor.row;
+                if n > 0 && cursor_row >= self.scroll_top && cursor_row <= self.scroll_bottom {
+                    let max_n = self.scroll_bottom - cursor_row + 1;
+                    let n = n.min(max_n);
+                    self.screen
+                        .scroll_region_down(cursor_row, self.scroll_bottom, n);
+                }
+                true
+            }
+            b'M' => {
+                let n = params.first().copied().unwrap_or(1) as usize;
+                let cursor_row = self.cursor.row;
+                if n > 0 && cursor_row >= self.scroll_top && cursor_row <= self.scroll_bottom {
+                    let max_n = self.scroll_bottom - cursor_row + 1;
+                    let n = n.min(max_n);
+                    self.screen
+                        .scroll_region_up(cursor_row, self.scroll_bottom, n);
+                }
+                true
+            }
+            b'@' => {
+                let n = params.first().copied().unwrap_or(1) as usize;
+                self.screen
+                    .insert_chars(self.cursor.row, self.cursor.col, n);
+                true
+            }
+            b'P' => {
+                let n = params.first().copied().unwrap_or(1) as usize;
+                self.screen
+                    .delete_chars(self.cursor.row, self.cursor.col, n);
+                true
+            }
+            b'X' => {
+                let n = params.first().copied().unwrap_or(1) as usize;
+                self.screen.erase_chars(self.cursor.row, self.cursor.col, n);
                 true
             }
             _ => false,
@@ -186,6 +316,8 @@ impl Terminal {
         if self.cursor.col >= cols {
             self.cursor.col = cols.saturating_sub(1);
         }
+        self.scroll_top = 0;
+        self.scroll_bottom = rows.saturating_sub(1);
         self.pending_wrap = false;
     }
 
@@ -209,6 +341,22 @@ impl Terminal {
         std::mem::take(&mut self.pending_responses)
     }
 
+    pub fn mouse_mode(&self) -> MouseMode {
+        self.mouse_mode
+    }
+
+    pub fn sgr_mouse(&self) -> bool {
+        self.sgr_mouse
+    }
+
+    pub fn focus_reporting(&self) -> bool {
+        self.focus_reporting
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste
+    }
+
     pub fn text(&self) -> Vec<String> {
         let mut result = Vec::with_capacity(self.screen.grid.rows());
         for r in 0..self.screen.grid.rows() {
@@ -226,8 +374,8 @@ impl Terminal {
             self.pending_wrap = false;
             self.cursor.col = 0;
             self.cursor.row += 1;
-            if self.cursor.row >= self.screen.grid.rows() {
-                self.cursor.row = self.screen.grid.rows() - 1;
+            if self.cursor.row > self.scroll_bottom {
+                self.cursor.row = self.scroll_bottom;
                 self.scroll_up_fast();
             }
         }
@@ -237,7 +385,8 @@ impl Terminal {
         self.wrap_if_needed();
         let row = self.cursor.row;
         let col = self.cursor.col;
-        self.screen.set_cell_style(row, col, c, self.current_style_id);
+        self.screen
+            .set_cell_style(row, col, c, self.current_style_id);
         if self.cursor.col + 1 < self.screen.grid.cols() {
             self.cursor.col += 1;
         } else {
@@ -246,18 +395,23 @@ impl Terminal {
     }
 
     fn line_feed_fast(&mut self) {
-        self.pending_wrap = false;
-        if self.cursor.row + 1 >= self.screen.grid.rows() {
+        if self.pending_wrap {
+            self.pending_wrap = false;
+            self.cursor.col = 0;
+        }
+        let rows = self.screen.grid.rows();
+        if self.cursor.row == self.scroll_bottom {
             self.scroll_up_fast();
+        } else if self.cursor.row + 1 >= rows {
+            self.cursor.row = rows.saturating_sub(1);
         } else {
             self.cursor.row += 1;
         }
     }
 
     fn scroll_up_fast(&mut self) {
-        let rows = self.screen.grid.rows();
-        self.screen.grid.rotate_rows_left(1);
-        self.screen.clear_row(rows - 1);
+        self.screen
+            .scroll_region_up(self.scroll_top, self.scroll_bottom, 1);
     }
 
     fn process_plain_text(&mut self, bytes: &[u8]) {
@@ -316,8 +470,18 @@ impl Terminal {
             pending_wrap: &mut self.pending_wrap,
             alt_screen: &mut self.alt_screen,
             alt_saved_cursor: &mut self.alt_saved_cursor,
+            alt_origin_mode: &mut self.alt_origin_mode,
+            alt_application_cursor_mode: &mut self.alt_application_cursor_mode,
             bracketed_paste: &mut self.bracketed_paste,
             pending_responses: &mut self.pending_responses,
+            scroll_top: &mut self.scroll_top,
+            scroll_bottom: &mut self.scroll_bottom,
+            origin_mode: &mut self.origin_mode,
+            application_cursor_mode: &mut self.application_cursor_mode,
+            synchronized_output: &mut self.synchronized_output,
+            mouse_mode: &mut self.mouse_mode,
+            sgr_mouse: &mut self.sgr_mouse,
+            focus_reporting: &mut self.focus_reporting,
         };
         self.parser.advance(&mut performer, bytes);
     }
@@ -420,8 +584,11 @@ fn sgr_apply_impl(current_style: &mut Style, params: &[u16]) {
                     i += 2;
                 }
                 2 if i + 4 < params.len() => {
-                    current_style.foreground =
-                        Color::Rgb(params[i + 2] as u8, params[i + 3] as u8, params[i + 4] as u8);
+                    current_style.foreground = Color::Rgb(
+                        params[i + 2] as u8,
+                        params[i + 3] as u8,
+                        params[i + 4] as u8,
+                    );
                     i += 4;
                 }
                 _ => {}
@@ -436,8 +603,11 @@ fn sgr_apply_impl(current_style: &mut Style, params: &[u16]) {
                     i += 2;
                 }
                 2 if i + 4 < params.len() => {
-                    current_style.background =
-                        Color::Rgb(params[i + 2] as u8, params[i + 3] as u8, params[i + 4] as u8);
+                    current_style.background = Color::Rgb(
+                        params[i + 2] as u8,
+                        params[i + 3] as u8,
+                        params[i + 4] as u8,
+                    );
                     i += 4;
                 }
                 _ => {}
@@ -458,8 +628,18 @@ struct Performer<'a> {
     pending_wrap: &'a mut bool,
     alt_screen: &'a mut Option<Screen>,
     alt_saved_cursor: &'a mut Option<Cursor>,
+    alt_origin_mode: &'a mut Option<bool>,
+    alt_application_cursor_mode: &'a mut Option<bool>,
     bracketed_paste: &'a mut bool,
     pending_responses: &'a mut Vec<u8>,
+    scroll_top: &'a mut usize,
+    scroll_bottom: &'a mut usize,
+    origin_mode: &'a mut bool,
+    application_cursor_mode: &'a mut bool,
+    synchronized_output: &'a mut bool,
+    mouse_mode: &'a mut MouseMode,
+    sgr_mouse: &'a mut bool,
+    focus_reporting: &'a mut bool,
 }
 
 fn push_response(buf: &mut Vec<u8>, response: &[u8]) {
@@ -472,8 +652,8 @@ impl Performer<'_> {
             *self.pending_wrap = false;
             self.cursor.col = 0;
             self.cursor.row += 1;
-            if self.cursor.row >= self.screen.grid.rows() {
-                self.cursor.row = self.screen.grid.rows() - 1;
+            if self.cursor.row > *self.scroll_bottom {
+                self.cursor.row = *self.scroll_bottom;
                 self.scroll_up();
             }
         }
@@ -483,7 +663,8 @@ impl Performer<'_> {
         self.wrap_if_needed();
         let row = self.cursor.row;
         let col = self.cursor.col;
-        self.screen.set_cell_style(row, col, c, *self.current_style_id);
+        self.screen
+            .set_cell_style(row, col, c, *self.current_style_id);
         if self.cursor.col + 1 < self.screen.grid.cols() {
             self.cursor.col += 1;
         } else {
@@ -492,18 +673,24 @@ impl Performer<'_> {
     }
 
     fn line_feed(&mut self) {
-        *self.pending_wrap = false;
-        if self.cursor.row + 1 >= self.screen.grid.rows() {
+        if *self.pending_wrap {
+            *self.pending_wrap = false;
+            self.cursor.col = 0;
+        }
+        let rows = self.screen.grid.rows();
+        if self.cursor.row == *self.scroll_bottom {
             self.scroll_up();
+        } else if self.cursor.row + 1 >= rows {
+            self.cursor.row = rows.saturating_sub(1);
         } else {
             self.cursor.row += 1;
         }
     }
 
     fn scroll_up(&mut self) {
-        let rows = self.screen.grid.rows();
-        self.screen.grid.rotate_rows_left(1);
-        self.screen.clear_row(rows - 1);
+        let top = *self.scroll_top;
+        let bottom = *self.scroll_bottom;
+        self.screen.scroll_region_up(top, bottom, 1);
     }
 
     fn reset_state(&mut self) {
@@ -518,7 +705,17 @@ impl Performer<'_> {
         *self.pending_wrap = false;
         *self.alt_screen = None;
         *self.alt_saved_cursor = None;
+        *self.alt_origin_mode = None;
+        *self.alt_application_cursor_mode = None;
         *self.bracketed_paste = false;
+        *self.scroll_top = 0;
+        *self.scroll_bottom = rows.saturating_sub(1);
+        *self.origin_mode = false;
+        *self.application_cursor_mode = false;
+        *self.synchronized_output = false;
+        *self.mouse_mode = MouseMode::None;
+        *self.sgr_mouse = false;
+        *self.focus_reporting = false;
     }
 
     fn enter_alternate_screen(&mut self) {
@@ -526,41 +723,137 @@ impl Performer<'_> {
             return;
         }
         *self.alt_saved_cursor = Some(self.cursor.clone());
+        *self.alt_origin_mode = Some(*self.origin_mode);
+        *self.alt_application_cursor_mode = Some(*self.application_cursor_mode);
         let rows = self.screen.grid.rows();
         let cols = self.screen.grid.cols();
         let fresh = Screen::new(rows, cols);
         let old_screen = std::mem::replace(self.screen, fresh);
-        *self.current_style_id = self.screen.styles.lookup_or_insert(self.current_style.clone());
+        *self.current_style_id = self
+            .screen
+            .styles
+            .lookup_or_insert(self.current_style.clone());
         *self.alt_screen = Some(old_screen);
         *self.cursor = Cursor::default();
         *self.pending_wrap = false;
+        *self.scroll_top = 0;
+        *self.scroll_bottom = rows.saturating_sub(1);
+        *self.origin_mode = false;
+        *self.application_cursor_mode = false;
     }
 
     fn leave_alternate_screen(&mut self) {
         if let Some(alt) = self.alt_screen.take() {
             self.screen.release_all_cells();
             *self.screen = alt;
-            *self.current_style_id = self.screen.styles.lookup_or_insert(self.current_style.clone());
+            *self.current_style_id = self
+                .screen
+                .styles
+                .lookup_or_insert(self.current_style.clone());
             if let Some(saved) = self.alt_saved_cursor.take() {
                 *self.cursor = saved;
+            }
+            if let Some(saved) = self.alt_origin_mode.take() {
+                *self.origin_mode = saved;
+            }
+            if let Some(saved) = self.alt_application_cursor_mode.take() {
+                *self.application_cursor_mode = saved;
             }
         }
     }
 
     fn set_private_mode(&mut self, mode: u16, enabled: bool) {
         match mode {
+            1 => *self.application_cursor_mode = enabled,
+            6 => {
+                *self.origin_mode = enabled;
+                if enabled {
+                    self.cursor.row = *self.scroll_top;
+                    self.cursor.col = 0;
+                }
+            }
             25 => self.cursor.visible = enabled,
+            1000 if enabled => {
+                *self.mouse_mode = MouseMode::Normal;
+            }
+            1002 if enabled => {
+                *self.mouse_mode = MouseMode::ButtonEvent;
+            }
+            1003 if enabled => {
+                *self.mouse_mode = MouseMode::AnyEvent;
+            }
+            1000 if !enabled && *self.mouse_mode == MouseMode::Normal => {
+                *self.mouse_mode = MouseMode::None;
+            }
+            1002 if !enabled && *self.mouse_mode == MouseMode::ButtonEvent => {
+                *self.mouse_mode = MouseMode::None;
+            }
+            1003 if !enabled && *self.mouse_mode == MouseMode::AnyEvent => {
+                *self.mouse_mode = MouseMode::None;
+            }
+            1004 => *self.focus_reporting = enabled,
+            1006 => *self.sgr_mouse = enabled,
             1049 if enabled => self.enter_alternate_screen(),
             1049 => self.leave_alternate_screen(),
             2004 => *self.bracketed_paste = enabled,
+            2026 => *self.synchronized_output = enabled,
             _ => {}
         }
     }
 
     fn report_private_mode(&mut self, mode: u16) {
         let value = match mode {
+            1 => {
+                if *self.application_cursor_mode {
+                    1
+                } else {
+                    2
+                }
+            }
+            6 => {
+                if *self.origin_mode {
+                    1
+                } else {
+                    2
+                }
+            }
             25 => {
                 if self.cursor.visible {
+                    1
+                } else {
+                    2
+                }
+            }
+            1000 => {
+                if *self.mouse_mode == MouseMode::Normal {
+                    1
+                } else {
+                    2
+                }
+            }
+            1002 => {
+                if *self.mouse_mode == MouseMode::ButtonEvent {
+                    1
+                } else {
+                    2
+                }
+            }
+            1003 => {
+                if *self.mouse_mode == MouseMode::AnyEvent {
+                    1
+                } else {
+                    2
+                }
+            }
+            1004 => {
+                if *self.focus_reporting {
+                    1
+                } else {
+                    2
+                }
+            }
+            1006 => {
+                if *self.sgr_mouse {
                     1
                 } else {
                     2
@@ -575,6 +868,13 @@ impl Performer<'_> {
             }
             2004 => {
                 if *self.bracketed_paste {
+                    1
+                } else {
+                    2
+                }
+            }
+            2026 => {
+                if *self.synchronized_output {
                     1
                 } else {
                     2
@@ -693,11 +993,20 @@ impl vte::Perform for Performer<'_> {
         match action {
             'A' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
-                self.cursor.row = self.cursor.row.saturating_sub(n);
+                if *self.origin_mode {
+                    self.cursor.row = self.cursor.row.saturating_sub(n).max(*self.scroll_top);
+                } else {
+                    self.cursor.row = self.cursor.row.saturating_sub(n);
+                }
             }
             'B' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
-                self.cursor.row = (self.cursor.row + n).min(self.screen.grid.rows() - 1);
+                let max_row = if *self.origin_mode {
+                    *self.scroll_bottom
+                } else {
+                    self.screen.grid.rows() - 1
+                };
+                self.cursor.row = (self.cursor.row + n).min(max_row);
             }
             'C' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
@@ -710,7 +1019,12 @@ impl vte::Perform for Performer<'_> {
             'H' => {
                 let row = params.first().copied().unwrap_or(1).max(1) as usize;
                 let col = params.get(1).copied().unwrap_or(1).max(1) as usize;
-                self.cursor.row = (row.saturating_sub(1)).min(self.screen.grid.rows() - 1);
+                if *self.origin_mode {
+                    let abs_row = *self.scroll_top + row.saturating_sub(1);
+                    self.cursor.row = abs_row.min(*self.scroll_bottom);
+                } else {
+                    self.cursor.row = (row.saturating_sub(1)).min(self.screen.grid.rows() - 1);
+                }
                 self.cursor.col = (col.saturating_sub(1)).min(self.screen.grid.cols() - 1);
             }
             'J' => {
@@ -723,7 +1037,10 @@ impl vte::Perform for Performer<'_> {
             }
             'm' => {
                 sgr_apply_impl(self.current_style, &params);
-                *self.current_style_id = self.screen.styles.lookup_or_insert(self.current_style.clone());
+                *self.current_style_id = self
+                    .screen
+                    .styles
+                    .lookup_or_insert(self.current_style.clone());
             }
             's' => {
                 *self.saved_cursor = self.cursor.clone();
@@ -732,6 +1049,79 @@ impl vte::Perform for Performer<'_> {
                 self.cursor.row = self.saved_cursor.row.min(self.screen.grid.rows() - 1);
                 self.cursor.col = self.saved_cursor.col.min(self.screen.grid.cols() - 1);
                 self.cursor.visible = self.saved_cursor.visible;
+            }
+            'r' => {
+                let top_param = params.first().copied().unwrap_or(0);
+                let bottom_param = params.get(1).copied().unwrap_or(0);
+                let rows = self.screen.grid.rows();
+                let top_raw = if top_param == 0 {
+                    0
+                } else {
+                    top_param as usize
+                };
+                let bottom_raw = if bottom_param == 0 {
+                    rows
+                } else {
+                    bottom_param as usize
+                };
+                if top_raw == 0 || top_raw < bottom_raw {
+                    let top = top_raw.saturating_sub(1).min(rows.saturating_sub(2));
+                    let bottom = (bottom_raw.saturating_sub(1))
+                        .max(top.saturating_add(1))
+                        .min(rows.saturating_sub(1));
+                    if top < bottom && bottom < rows {
+                        *self.scroll_top = top;
+                        *self.scroll_bottom = bottom;
+                        if *self.origin_mode {
+                            self.cursor.row = top;
+                            self.cursor.col = 0;
+                        }
+                    }
+                }
+            }
+            'S' => {
+                let n = params.first().copied().unwrap_or(1) as usize;
+                self.screen
+                    .scroll_region_up(*self.scroll_top, *self.scroll_bottom, n);
+            }
+            'T' => {
+                let n = params.first().copied().unwrap_or(1) as usize;
+                self.screen
+                    .scroll_region_down(*self.scroll_top, *self.scroll_bottom, n);
+            }
+            'L' => {
+                let n = params.first().copied().unwrap_or(1) as usize;
+                let cursor_row = self.cursor.row;
+                if n > 0 && cursor_row >= *self.scroll_top && cursor_row <= *self.scroll_bottom {
+                    let max_n = *self.scroll_bottom - cursor_row + 1;
+                    let n = n.min(max_n);
+                    self.screen
+                        .scroll_region_down(cursor_row, *self.scroll_bottom, n);
+                }
+            }
+            'M' => {
+                let n = params.first().copied().unwrap_or(1) as usize;
+                let cursor_row = self.cursor.row;
+                if n > 0 && cursor_row >= *self.scroll_top && cursor_row <= *self.scroll_bottom {
+                    let max_n = *self.scroll_bottom - cursor_row + 1;
+                    let n = n.min(max_n);
+                    self.screen
+                        .scroll_region_up(cursor_row, *self.scroll_bottom, n);
+                }
+            }
+            '@' => {
+                let n = params.first().copied().unwrap_or(1) as usize;
+                self.screen
+                    .insert_chars(self.cursor.row, self.cursor.col, n);
+            }
+            'P' => {
+                let n = params.first().copied().unwrap_or(1) as usize;
+                self.screen
+                    .delete_chars(self.cursor.row, self.cursor.col, n);
+            }
+            'X' => {
+                let n = params.first().copied().unwrap_or(1) as usize;
+                self.screen.erase_chars(self.cursor.row, self.cursor.col, n);
             }
             _ => {}
         }
