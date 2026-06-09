@@ -26,7 +26,8 @@ fn inverse_swaps_background_and_foreground() {
     let frame = builder.prepare_full(&terminal);
 
     let cell = terminal.grid().cell(0, 0).unwrap();
-    assert!(cell.attributes.contains(Attributes::INVERSE));
+    let style = terminal.style(cell.style_id);
+    assert!(style.attributes.contains(Attributes::INVERSE));
     assert_eq!(frame.backgrounds.len(), 1);
     assert_eq!(frame.glyphs.len(), 1);
 }
@@ -41,7 +42,8 @@ fn underline_adds_decoration_background() {
     let frame = builder.prepare_full(&terminal);
 
     let cell = terminal.grid().cell(0, 0).unwrap();
-    assert!(cell.attributes.contains(Attributes::UNDERLINE));
+    let style = terminal.style(cell.style_id);
+    assert!(style.attributes.contains(Attributes::UNDERLINE));
     assert_eq!(frame.glyphs.len(), 1);
     assert_eq!(frame.backgrounds.len(), 1);
 }
@@ -56,7 +58,8 @@ fn bold_renders_glyph() {
     let frame = builder.prepare_full(&terminal);
 
     let cell = terminal.grid().cell(0, 0).unwrap();
-    assert!(cell.attributes.contains(Attributes::BOLD));
+    let style = terminal.style(cell.style_id);
+    assert!(style.attributes.contains(Attributes::BOLD));
     assert_eq!(frame.glyphs.len(), 1);
 }
 

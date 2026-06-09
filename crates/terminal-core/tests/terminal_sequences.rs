@@ -11,14 +11,10 @@ fn prints_wraps_and_moves_to_next_row() {
 fn applies_sgr_foreground_and_reset() {
     let mut terminal = Terminal::new(1, 2);
     terminal.process(b"\x1b[31mR\x1b[0mN");
-    assert_eq!(
-        terminal.grid().cell(0, 0).unwrap().foreground,
-        Color::Indexed(1)
-    );
-    assert_eq!(
-        terminal.grid().cell(0, 1).unwrap().foreground,
-        Color::Default
-    );
+    let style0 = terminal.style(terminal.grid().cell(0, 0).unwrap().style_id);
+    assert_eq!(style0.foreground, Color::Indexed(1));
+    let style1 = terminal.style(terminal.grid().cell(0, 1).unwrap().style_id);
+    assert_eq!(style1.foreground, Color::Default);
 }
 
 #[test]
@@ -130,34 +126,26 @@ fn erase_line_all() {
 fn sgr_256_color_foreground() {
     let mut terminal = Terminal::new(1, 1);
     terminal.process(b"\x1b[38;5;42mX");
-    assert_eq!(
-        terminal.grid().cell(0, 0).unwrap().foreground,
-        Color::Indexed(42)
-    );
+    let style = terminal.style(terminal.grid().cell(0, 0).unwrap().style_id);
+    assert_eq!(style.foreground, Color::Indexed(42));
 }
 
 #[test]
 fn sgr_rgb_foreground() {
     let mut terminal = Terminal::new(1, 1);
     terminal.process(b"\x1b[38;2;10;20;30mX");
-    assert_eq!(
-        terminal.grid().cell(0, 0).unwrap().foreground,
-        Color::Rgb(10, 20, 30)
-    );
+    let style = terminal.style(terminal.grid().cell(0, 0).unwrap().style_id);
+    assert_eq!(style.foreground, Color::Rgb(10, 20, 30));
 }
 
 #[test]
 fn sgr_background_and_reset() {
     let mut terminal = Terminal::new(1, 2);
     terminal.process(b"\x1b[44mA\x1b[0mB");
-    assert_eq!(
-        terminal.grid().cell(0, 0).unwrap().background,
-        Color::Indexed(4)
-    );
-    assert_eq!(
-        terminal.grid().cell(0, 1).unwrap().background,
-        Color::Default
-    );
+    let style0 = terminal.style(terminal.grid().cell(0, 0).unwrap().style_id);
+    assert_eq!(style0.background, Color::Indexed(4));
+    let style1 = terminal.style(terminal.grid().cell(0, 1).unwrap().style_id);
+    assert_eq!(style1.background, Color::Default);
 }
 
 #[test]
