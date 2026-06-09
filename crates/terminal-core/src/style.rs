@@ -57,6 +57,8 @@ pub struct StyleTable {
     dead_count: usize,
 }
 
+const TOMBSTONE: u16 = u16::MAX;
+
 const DEFAULT_STYLE: Style = Style {
     foreground: Color::Default,
     background: Color::Default,
@@ -101,7 +103,7 @@ impl StyleTable {
         let entry = &mut self.entries[id as usize];
         entry.ref_count = entry.ref_count.saturating_sub(1);
         if entry.ref_count == 0 {
-            self.table[entry.bucket] = 0;
+            self.table[entry.bucket] = TOMBSTONE;
             self.dead_count += 1;
             self.free_ids.push(id);
         }
@@ -126,6 +128,11 @@ impl StyleTable {
         loop {
             let id = self.table[bucket];
             if id == 0 { return None; }
+            if id == TOMBSTONE {
+                bucket = (bucket + 1) & self.mask;
+                psl += 1;
+                continue;
+            }
             let entry = &self.entries[id as usize];
             if entry.style == *style { return Some(id); }
             if psl > entry.psl { return None; }
@@ -154,14 +161,13 @@ impl StyleTable {
             self.dead_count -= 1;
         }
 
-        let original_style = style.clone();
         let mut bucket = hash as usize & self.mask;
         let mut current_id = id;
         let mut current_psl: u8 = 0;
 
         loop {
             let occupant = self.table[bucket];
-            if occupant == 0 {
+            if occupant == 0 || occupant == TOMBSTONE {
                 self.table[bucket] = current_id;
                 self.entries[current_id as usize].bucket = bucket;
                 self.entries[current_id as usize].psl = current_psl;
@@ -182,6 +188,7 @@ impl StyleTable {
             current_psl += 1;
 
             if current_psl as usize > self.mask {
+                let original_style = style.clone();
                 self.grow();
                 let new_hash = self.hash_style(&original_style);
                 if let Some(found_id) = self.find(new_hash, &original_style) {
@@ -206,42 +213,32 @@ impl StyleTable {
         self.mask = new_cap - 1;
         self.table = vec![0; new_cap];
         self.free_ids.clear();
+
+        for id in 1..self.entries.len() {
+            if self.entries[id].ref_count == 0 {
+                self.free_ids.push(id as u16);
+            }
+        }
         self.dead_count = 0;
 
-        let mut new_entries: Vec<StyleEntry> = vec![StyleEntry {
-            style: DEFAULT_STYLE.clone(),
-            ref_count: 0,
-            bucket: 0,
-            psl: 0,
-        }];
-
-        let drained: Vec<StyleEntry> = self.entries.drain(1..).collect();
-        for entry in drained {
-            if entry.ref_count == 0 {
+        for id in 1..self.entries.len() {
+            if self.entries[id].ref_count == 0 {
                 continue;
             }
-            let hash = self.hash_style(&entry.style);
-            let new_id = new_entries.len() as u16;
-
+            let hash = self.hash_style(&self.entries[id].style);
             let mut bucket = hash as usize & self.mask;
             let mut psl: u8 = 0;
             loop {
                 if self.table[bucket] == 0 {
-                    self.table[bucket] = new_id;
-                    new_entries.push(StyleEntry {
-                        style: entry.style,
-                        ref_count: entry.ref_count,
-                        bucket,
-                        psl,
-                    });
+                    self.table[bucket] = id as u16;
+                    self.entries[id].bucket = bucket;
+                    self.entries[id].psl = psl;
                     break;
                 }
                 bucket = (bucket + 1) & self.mask;
                 psl += 1;
             }
         }
-
-        self.entries = new_entries;
     }
 }
 
