@@ -92,12 +92,13 @@ Atlas actual: fijo 1024x1024, shelf allocator. Si se llena, glitchea.
 
 ## P2 — Impacto medio, esfuerzo medio-alto
 
-### 7. io_uring en reader thread
+### 7. Blocking poll en reader thread ✅ DONE
 
-**Referencia Ghostty:** `libxev` proactor con io_uring en Linux. Zero syscalls por I/O, submission queue polling.
+**Referencia Ghostty:** `ReadThread.threadMainPosix()` — poll bloqueante con fd de shutdown. Ghostty explícitamente NO usa io_uring para reads de PTY ("empirically slower").
 
-- Reemplazar `poll() + read()` con `io_uring` (crate `io-uring` o `tokio-uring`)
-- Soportar `epoll` como fallback
+- Reemplazar busy-poll `poll(timeout=0) + sleep(1ms)` por `poll([pty_fd, eventfd], -1)` bloqueante
+- eventfd como mecanismo de wakeup para shutdown
+- Cero CPU en idle (antes: 1000 wakeups/sec)
 - **Archivo:** `crates/terminal-runtime/src/worker.rs`, `lib.rs`
 
 ### 8. Dirty tracking por celda, no por fila
@@ -183,7 +184,7 @@ Actualmente: `grid.dirty: Vec<bool>` marca por fila entera. Podria ser mas granu
 | 4 | Cell compacto (style_id) | Alto | Bajo | ✅ DONE |
 | 5 | Scroll O(1) via row pointers | Alto | Bajo-Medio | ✅ DONE |
 | 6 | Atlas creciente | Medio | Bajo | Pending |
-| 7 | io_uring | Medio | Alto | Pending |
+| 7 | Blocking poll reader | Medio | Bajo | ✅ DONE |
 | 8 | Dirty tracking por celda | Medio | Medio | Pending |
 | 9 | Arena allocator | Bajo | Bajo | Pending |
 | 10 | Linear-corrected blending | Bajo | Bajo | Pending |
