@@ -18,6 +18,9 @@ pub struct Grid {
     rows: Vec<Row>,
     cols: usize,
     dirty: Vec<bool>,
+    viewport_offset: usize,
+    max_viewport_offset: usize,
+    needs_auto_scroll: bool,
 }
 
 impl Grid {
@@ -26,6 +29,9 @@ impl Grid {
             rows: (0..rows).map(|_| Row::new(cols)).collect(),
             cols,
             dirty: vec![true; rows],
+            viewport_offset: 0,
+            max_viewport_offset: 0,
+            needs_auto_scroll: false,
         }
     }
 
@@ -147,6 +153,62 @@ impl Grid {
             *d = true;
         }
     }
+
+    pub fn viewport_offset(&self) -> usize {
+        self.viewport_offset
+    }
+
+    pub fn set_max_viewport(&mut self, max: usize) {
+        self.max_viewport_offset = max;
+    }
+
+    pub fn scroll_viewport(&mut self, delta: isize) {
+        if delta > 0 {
+            self.viewport_offset =
+                (self.viewport_offset + delta as usize).min(self.max_viewport_offset);
+        } else {
+            self.viewport_offset =
+                self.viewport_offset.saturating_sub((-delta) as usize);
+        }
+        for d in &mut self.dirty {
+            *d = true;
+        }
+    }
+
+    pub fn needs_auto_scroll(&self) -> bool {
+        self.needs_auto_scroll
+    }
+
+    pub fn set_needs_auto_scroll(&mut self) {
+        self.needs_auto_scroll = true;
+    }
+
+    pub fn clear_auto_scroll(&mut self) {
+        self.needs_auto_scroll = false;
+        self.viewport_offset = 0;
+        for d in &mut self.dirty {
+            *d = true;
+        }
+    }
+
+    /// Total logical rows: scrollback + visible
+    pub fn total_rows(&self, scrollback_rows: usize) -> usize {
+        scrollback_rows + self.rows.len()
+    }
+
+    /// Map a logical row index to a visible row index, or None if it falls in scrollback.
+    pub fn logical_to_visible(&self, logical_row: usize, scrollback_rows: usize) -> Option<usize> {
+        if logical_row < scrollback_rows {
+            None
+        } else {
+            let vis_idx = logical_row - scrollback_rows;
+            if vis_idx < self.rows.len() {
+                Some(vis_idx)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -210,5 +272,72 @@ mod tests {
             proptest::prop_assert!(grid.cell(rows - 1, cols - 1).is_some());
             proptest::prop_assert!(grid.cell(rows, cols).is_none());
         }
+    }
+
+    #[test]
+    fn new_grid_has_zero_viewport_offset() {
+        let grid = Grid::new(24, 80);
+        assert_eq!(grid.viewport_offset(), 0);
+    }
+
+    #[test]
+    fn scroll_viewport_up_increases_offset() {
+        let mut grid = Grid::new(24, 80);
+        grid.set_max_viewport(100);
+        grid.scroll_viewport(10);
+        assert_eq!(grid.viewport_offset(), 10);
+    }
+
+    #[test]
+    fn scroll_viewport_saturates_at_max() {
+        let mut grid = Grid::new(24, 80);
+        grid.set_max_viewport(5);
+        grid.scroll_viewport(20);
+        assert_eq!(grid.viewport_offset(), 5);
+    }
+
+    #[test]
+    fn scroll_viewport_down_saturates_at_zero() {
+        let mut grid = Grid::new(24, 80);
+        grid.set_max_viewport(100);
+        grid.scroll_viewport(50);
+        grid.scroll_viewport(-10);
+        assert_eq!(grid.viewport_offset(), 40);
+        grid.scroll_viewport(-100);
+        assert_eq!(grid.viewport_offset(), 0);
+    }
+
+    #[test]
+    fn viewport_change_marks_all_dirty() {
+        let mut grid = Grid::new(24, 80);
+        grid.clear_dirty();
+        assert_eq!(grid.dirty_rows().count(), 0);
+        grid.set_max_viewport(100);
+        grid.scroll_viewport(5);
+        assert_eq!(grid.dirty_rows().count(), 24);
+    }
+
+    #[test]
+    fn set_needs_auto_scroll() {
+        let mut grid = Grid::new(24, 80);
+        assert!(!grid.needs_auto_scroll());
+        grid.set_needs_auto_scroll();
+        assert!(grid.needs_auto_scroll());
+    }
+
+    #[test]
+    fn logical_to_visible_maps_correctly() {
+        let mut grid = Grid::new(24, 80);
+        grid.cell_mut(0, 0).unwrap().character = 'A';
+        grid.cell_mut(23, 79).unwrap().character = 'Z';
+        // With 0 scrollback rows
+        assert_eq!(grid.logical_to_visible(0, 0), Some(0));
+        assert_eq!(grid.logical_to_visible(23, 0), Some(23));
+        assert_eq!(grid.logical_to_visible(24, 0), None);
+        // With 10 scrollback rows
+        assert_eq!(grid.logical_to_visible(10, 10), Some(0));
+        assert_eq!(grid.logical_to_visible(33, 10), Some(23));
+        assert_eq!(grid.logical_to_visible(9, 10), None);
+        assert_eq!(grid.logical_to_visible(34, 10), None);
     }
 }
