@@ -213,6 +213,30 @@ impl ApplicationHandler for App {
                 if event.state != ElementState::Pressed {
                     return;
                 }
+
+                // Intercept PageUp/PageDown for scrollback when not in mouse mode
+                let mouse_mode = self.terminal.lock().unwrap().mouse_mode();
+                if mouse_mode == MouseMode::None {
+                    let viewport_rows = {
+                        let term = self.terminal.lock().unwrap();
+                        term.grid().rows()
+                    };
+                    let half_page = (viewport_rows / 2).max(1) as isize;
+                    match &event.logical_key {
+                        Key::Named(NamedKey::PageUp) => {
+                            self.terminal.lock().unwrap().grid_mut().scroll_viewport(half_page);
+                            self.redraw_pending = true;
+                            return;
+                        }
+                        Key::Named(NamedKey::PageDown) => {
+                            self.terminal.lock().unwrap().grid_mut().scroll_viewport(-half_page);
+                            self.redraw_pending = true;
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
                 let runtime = match &self.runtime {
                     Some(r) => r,
                     None => return,
@@ -272,6 +296,15 @@ impl ApplicationHandler for App {
                     Some(fb) => fb,
                     None => return,
                 };
+
+                // Check and reset auto-scroll flag
+                {
+                    let mut term = self.terminal.lock().unwrap();
+                    if term.needs_auto_scroll() {
+                        term.clear_auto_scroll();
+                        self.redraw_pending = true;
+                    }
+                }
 
                 let frame = {
                     let term = self.terminal.lock().unwrap();
@@ -378,6 +411,20 @@ impl ApplicationHandler for App {
             WindowEvent::MouseWheel { delta, .. } => {
                 let mouse_mode = self.terminal.lock().unwrap().mouse_mode();
                 if mouse_mode == MouseMode::None {
+                    let lines: isize = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_x, y) => (y * 3.0) as isize,
+                        winit::event::MouseScrollDelta::PixelDelta(px) => {
+                            if let Some(metrics) = self.font_metrics {
+                                (px.y / metrics.cell_height as f64) as isize
+                            } else {
+                                (px.y / 16.0) as isize
+                            }
+                        }
+                    };
+                    if lines != 0 {
+                        self.terminal.lock().unwrap().grid_mut().scroll_viewport(-lines);
+                        self.redraw_pending = true;
+                    }
                     return;
                 }
                 let button = match delta {
