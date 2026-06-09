@@ -77,6 +77,9 @@ impl FrameBuilder {
         self.glyphs.clear();
 
         let grid = terminal.grid();
+        let scrollback = terminal.scrollback();
+        let sb_len = scrollback.total_rows();
+        let viewport_offset = grid.viewport_offset();
         let metrics = self.fonts.metrics();
         let cell_w = metrics.cell_width;
         let cell_h = metrics.cell_height;
@@ -91,7 +94,16 @@ impl FrameBuilder {
 
         for &row in rows_to_process {
             for col in 0..cols {
-                let cell = grid.cell(row, col).unwrap();
+                let logical_row = sb_len + row - viewport_offset;
+                let cell = if logical_row < sb_len {
+                    scrollback.cell(logical_row, col)
+                } else {
+                    grid.cell(logical_row - sb_len, col)
+                };
+                let cell = match cell {
+                    Some(c) => c,
+                    None => continue,
+                };
                 let style = terminal.style(cell.style_id);
                 let (fg_color, bg_color) = resolve_cell_colors(style);
                 let cell_x = col as f32 * cell_w;
@@ -146,10 +158,11 @@ impl FrameBuilder {
         }
 
         let cursor = terminal.cursor();
-        let cursor_instance = if cursor.visible && cursor.row < total_rows {
+        let cursor_visible_row = cursor.row;
+        let cursor_instance = if cursor.visible && cursor_visible_row < total_rows {
             let cursor_color = [0.9, 0.9, 0.9, 1.0];
             Some(BackgroundInstance {
-                position: [cursor.col as f32 * cell_w, cursor.row as f32 * cell_h],
+                position: [cursor.col as f32 * cell_w, cursor_visible_row as f32 * cell_h],
                 size: [cell_w, cell_h],
                 color: cursor_color,
             })
