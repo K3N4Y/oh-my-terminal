@@ -254,6 +254,9 @@ impl Terminal {
                 let n = params.first().copied().unwrap_or(1) as usize;
                 self.screen
                     .scroll_region_up(self.scroll_top, self.scroll_bottom, n);
+                if self.screen.grid.viewport_offset() > 0 {
+                    self.screen.grid.set_needs_auto_scroll();
+                }
                 true
             }
             b'T' => {
@@ -281,6 +284,9 @@ impl Terminal {
                     let n = n.min(max_n);
                     self.screen
                         .scroll_region_up(cursor_row, self.scroll_bottom, n);
+                    if self.screen.grid.viewport_offset() > 0 {
+                        self.screen.grid.set_needs_auto_scroll();
+                    }
                 }
                 true
             }
@@ -1108,6 +1114,9 @@ impl vte::Perform for Performer<'_> {
                 let n = params.first().copied().unwrap_or(1) as usize;
                 self.screen
                     .scroll_region_up(*self.scroll_top, *self.scroll_bottom, n);
+                if self.screen.grid.viewport_offset() > 0 {
+                    self.screen.grid.set_needs_auto_scroll();
+                }
             }
             'T' => {
                 let n = params.first().copied().unwrap_or(1) as usize;
@@ -1132,6 +1141,9 @@ impl vte::Perform for Performer<'_> {
                     let n = n.min(max_n);
                     self.screen
                         .scroll_region_up(cursor_row, *self.scroll_bottom, n);
+                    if self.screen.grid.viewport_offset() > 0 {
+                        self.screen.grid.set_needs_auto_scroll();
+                    }
                 }
             }
             '@' => {
