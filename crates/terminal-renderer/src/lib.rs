@@ -1,5 +1,6 @@
 mod frame;
 mod gpu;
+pub mod palette;
 
 pub use frame::{BackgroundInstance, FrameBuilder, GlyphInstance, PreparedFrame};
 pub use gpu::{RenderError, Renderer};
