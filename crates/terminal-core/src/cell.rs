@@ -16,21 +16,28 @@ bitflags::bitflags! {
     }
 }
 
+bitflags::bitflags! {
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct CellFlags: u8 {
+        const WIDE = 1 << 0;
+        const WIDE_SPACER_HEAD = 1 << 1;
+        const WIDE_SPACER_TAIL = 1 << 2;
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cell {
     pub character: char,
-    pub foreground: Color,
-    pub background: Color,
-    pub attributes: Attributes,
+    pub style_id: u16,
+    pub flags: CellFlags,
 }
 
 impl Default for Cell {
     fn default() -> Self {
         Cell {
             character: ' ',
-            foreground: Color::Default,
-            background: Color::Default,
-            attributes: Attributes::empty(),
+            style_id: 0,
+            flags: CellFlags::empty(),
         }
     }
 }
