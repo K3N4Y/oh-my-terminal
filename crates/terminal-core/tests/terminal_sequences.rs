@@ -475,9 +475,7 @@ fn margins_reset_on_resize() {
     terminal.process(b"111\n222\n333\n444\n555\n666\n777\n888\n999\naaa\nbbb");
     assert_eq!(
         terminal.text(),
-        [
-            "222", "333", "444", "555", "666", "777", "888", "999", "aaa", "bbb"
-        ]
+        ["222", "333", "444", "555", "666", "777", "888", "999", "aaa", "bbb"]
     );
 }
 
@@ -787,18 +785,16 @@ fn emoji_wide_character_occupies_two_cells() {
     terminal.process("\u{1f600}".as_bytes()); // 😀 has width 2
     terminal.process(b"ab");
     let grid = terminal.grid();
-    assert!(
-        grid.cell(0, 0)
-            .unwrap()
-            .flags
-            .contains(terminal_core::cell::CellFlags::WIDE)
-    );
-    assert!(
-        grid.cell(0, 1)
-            .unwrap()
-            .flags
-            .contains(terminal_core::cell::CellFlags::WIDE_SPACER_TAIL)
-    );
+    assert!(grid
+        .cell(0, 0)
+        .unwrap()
+        .flags
+        .contains(terminal_core::cell::CellFlags::WIDE));
+    assert!(grid
+        .cell(0, 1)
+        .unwrap()
+        .flags
+        .contains(terminal_core::cell::CellFlags::WIDE_SPACER_TAIL));
     assert_eq!(grid.cell(0, 2).unwrap().character, 'a');
 }
 
@@ -832,17 +828,192 @@ fn grapheme_cluster_treated_as_single_unit() {
     terminal.process("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}".as_bytes());
     terminal.process(b"ab");
     let grid = terminal.grid();
-    assert!(
-        grid.cell(0, 0)
-            .unwrap()
-            .flags
-            .contains(terminal_core::cell::CellFlags::WIDE)
-    );
-    assert!(
-        grid.cell(0, 1)
-            .unwrap()
-            .flags
-            .contains(terminal_core::cell::CellFlags::WIDE_SPACER_TAIL)
-    );
+    assert!(grid
+        .cell(0, 0)
+        .unwrap()
+        .flags
+        .contains(terminal_core::cell::CellFlags::WIDE));
+    assert!(grid
+        .cell(0, 1)
+        .unwrap()
+        .flags
+        .contains(terminal_core::cell::CellFlags::WIDE_SPACER_TAIL));
     assert_eq!(grid.cell(0, 2).unwrap().character, 'a');
+}
+
+// --- OSC sequences (Phase 1) ---
+
+use terminal_core::TerminalEvent;
+
+#[test]
+fn osc_window_title_sets_title_and_emits_event() {
+    let mut terminal = Terminal::new(1, 4);
+    // OSC 2 ; <title> BEL
+    terminal.process(b"\x1b]2;hello\x07");
+    assert_eq!(terminal.title(), Some("hello"));
+    assert_eq!(
+        terminal.take_events(),
+        vec![TerminalEvent::SetTitle("hello".to_string())]
+    );
+    // events are drained
+    assert!(terminal.take_events().is_empty());
+}
+
+#[test]
+fn osc_title_with_semicolons_is_rejoined() {
+    let mut terminal = Terminal::new(1, 4);
+    // OSC 0 sets icon + title; title contains a semicolon, ST-terminated.
+    terminal.process(b"\x1b]0;a;b\x1b\\");
+    assert_eq!(terminal.title(), Some("a;b"));
+}
+
+#[test]
+fn osc7_working_directory_is_percent_decoded() {
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process(b"\x1b]7;file://host/home/user/my%20dir\x07");
+    assert_eq!(terminal.working_directory(), Some("/home/user/my dir"));
+    assert_eq!(
+        terminal.take_events(),
+        vec![TerminalEvent::SetWorkingDirectory(
+            "/home/user/my dir".to_string()
+        )]
+    );
+}
+
+#[test]
+fn osc52_write_decodes_base64_to_clipboard_event() {
+    let mut terminal = Terminal::new(1, 4);
+    // base64("hello") = aGVsbG8=
+    terminal.process(b"\x1b]52;c;aGVsbG8=\x07");
+    assert_eq!(
+        terminal.take_events(),
+        vec![TerminalEvent::ClipboardWrite {
+            primary: false,
+            text: "hello".to_string()
+        }]
+    );
+}
+
+#[test]
+fn osc52_primary_selection_sets_primary_flag() {
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process(b"\x1b]52;p;aGVsbG8=\x07");
+    assert_eq!(
+        terminal.take_events(),
+        vec![TerminalEvent::ClipboardWrite {
+            primary: true,
+            text: "hello".to_string()
+        }]
+    );
+}
+
+#[test]
+fn osc52_tolerates_whitespace_in_base64() {
+    let mut terminal = Terminal::new(1, 4);
+    // tmux-style wrapped payload with an embedded newline and spaces.
+    terminal.process(b"\x1b]52;c;aGVs\n bG8=\x07");
+    assert_eq!(
+        terminal.take_events(),
+        vec![TerminalEvent::ClipboardWrite {
+            primary: false,
+            text: "hello".to_string()
+        }]
+    );
+}
+
+#[test]
+fn osc52_read_request_is_ignored() {
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process(b"\x1b]52;c;?\x07");
+    assert!(terminal.take_events().is_empty());
+}
+
+#[test]
+fn unknown_osc_is_ignored() {
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process(b"\x1b]9;some notification\x07");
+    assert!(terminal.take_events().is_empty());
+    assert_eq!(terminal.title(), None);
+}
+
+#[test]
+fn osc_split_across_process_calls_is_reassembled() {
+    let mut terminal = Terminal::new(1, 20);
+    // OSC 2 title split mid-sequence across two reads (BEL terminator).
+    terminal.process(b"\x1b]2;hel");
+    assert_eq!(
+        terminal.title(),
+        None,
+        "incomplete sequence must not dispatch yet"
+    );
+    terminal.process(b"lo\x07");
+    assert_eq!(terminal.title(), Some("hello"));
+    // The continuation bytes must NOT have leaked onto the screen as literal text.
+    assert_eq!(terminal.text(), ["                    "]);
+}
+
+#[test]
+fn csi_split_across_process_calls_is_reassembled() {
+    let mut terminal = Terminal::new(2, 8);
+    terminal.process(b"X\x1b[2");
+    terminal.process(b";3H");
+    terminal.process(b"Y");
+    // CSI 2;3H moves the cursor to row 2, col 3 (1-based); Y lands there.
+    assert_eq!(terminal.text(), ["X       ", "  Y     "]);
+}
+
+#[test]
+fn dcs_payload_is_consumed_until_st_bel_and_not_printed() {
+    let mut terminal = Terminal::new(1, 12);
+    terminal.process(b"A\x1bPignored\x1b\\B");
+    terminal.process(b"C\x1bPignored\x07D");
+
+    assert_eq!(terminal.text(), ["ABCD        "]);
+}
+
+#[test]
+fn string_controls_split_across_process_calls_are_reassembled() {
+    for introducer in [b'P', b'X', b'^', b'_'] {
+        let mut terminal = Terminal::new(1, 12);
+        terminal.process(&[0x1b, introducer, b'i', b'g']);
+        assert_eq!(
+            terminal.text(),
+            ["            "],
+            "unterminated string control must not print its partial payload"
+        );
+
+        terminal.process(b"nored\x1b\\A");
+        assert_eq!(
+            terminal.text(),
+            ["A           "],
+            "string control {:?} must consume payload through ST",
+            introducer as char
+        );
+    }
+}
+
+
+#[test]
+fn oversized_unterminated_string_control_discards_until_terminator_without_leaking() {
+    let mut terminal = Terminal::new(1, 12);
+    let mut first = b"\x1b]2;".to_vec();
+    first.extend(std::iter::repeat_n(b'a', (1 << 20) + 1));
+
+    terminal.process(&first);
+    terminal.process(b"LEAK\x07Z");
+
+    assert_eq!(terminal.title(), None);
+    assert_eq!(terminal.text(), ["Z           "]);
+}
+
+#[test]
+fn ris_clears_title_and_working_directory() {
+    let mut terminal = Terminal::new(1, 8);
+    terminal.process(b"\x1b]2;hi\x07\x1b]7;file:///tmp\x07");
+    assert_eq!(terminal.title(), Some("hi"));
+    assert_eq!(terminal.working_directory(), Some("/tmp"));
+    let _ = terminal.take_events();
+    terminal.process(b"\x1bc"); // RIS
+    assert_eq!(terminal.title(), None);
+    assert_eq!(terminal.working_directory(), None);
 }

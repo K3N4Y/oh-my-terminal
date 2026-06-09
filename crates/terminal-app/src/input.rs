@@ -36,6 +36,60 @@ pub fn read_clipboard() -> Option<String> {
     None
 }
 
+#[cfg(target_os = "linux")]
+fn run_clipboard_command(mut cmd: std::process::Command, text: &str) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let Ok(mut child) = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    let wrote_stdin = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+
+    matches!(child.wait(), Ok(status) if wrote_stdin && status.success())
+}
+
+/// Write `text` to the system clipboard (used by the OSC 52 write path). `primary`
+/// selects the primary selection instead of the clipboard. Mirrors [`read_clipboard`]:
+/// prefers Wayland's `wl-copy`, falls back to `xclip`.
+///
+/// Runs on a detached thread: `xclip` does not daemonize — it keeps serving the
+/// selection until ownership changes — so waiting on it inline would block the caller
+/// (the UI event loop) indefinitely.
+pub fn write_clipboard(text: &str, primary: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        let text = text.to_string();
+        std::thread::spawn(move || {
+            let mut wl = std::process::Command::new("wl-copy");
+            if primary {
+                wl.arg("--primary");
+            }
+            if run_clipboard_command(wl, &text) {
+                return;
+            }
+            let mut xclip = std::process::Command::new("xclip");
+            xclip.args([
+                "-i",
+                "-selection",
+                if primary { "primary" } else { "clipboard" },
+            ]);
+            run_clipboard_command(xclip, &text);
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (text, primary);
+}
+
 fn encoding_modifiers(modifiers: ModifiersState) -> ModifiersState {
     (ModifiersState::SHIFT | ModifiersState::ALT | ModifiersState::CONTROL) & modifiers
 }
@@ -179,4 +233,28 @@ pub fn mouse_button_with_mods(button: u8, modifiers: ModifiersState, motion: boo
         bits |= 0x20;
     }
     bits
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_command_reports_child_exit_failure() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "cat >/dev/null; exit 1"]);
+
+        assert!(!run_clipboard_command(cmd, "payload"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_command_reports_child_exit_success() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "cat >/dev/null; exit 0"]);
+
+        assert!(run_clipboard_command(cmd, "payload"));
+    }
 }

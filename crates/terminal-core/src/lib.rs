@@ -10,4 +10,4 @@ pub use grid::Grid;
 pub use screen::Screen;
 pub use scrollback::ScrollbackBuffer;
 pub use style::{Style, StyleTable};
-pub use terminal::{Cursor, MouseMode, Terminal};
+pub use terminal::{Cursor, MouseMode, Terminal, TerminalEvent};

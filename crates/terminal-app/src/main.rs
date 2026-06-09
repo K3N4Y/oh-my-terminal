@@ -6,9 +6,9 @@ use terminal_app::config::Config;
 use terminal_app::geometry::terminal_size;
 use terminal_app::input::{
     encode_bracketed_paste, encode_named, encode_sgr_mouse, encode_text_with_modifiers,
-    mouse_button_with_mods, read_clipboard,
+    mouse_button_with_mods, read_clipboard, write_clipboard,
 };
-use terminal_core::{MouseMode, Terminal};
+use terminal_core::{MouseMode, Terminal, TerminalEvent};
 use terminal_font::FontSystem;
 use terminal_pty::{CommandSpec, PtySession, PtySize};
 use terminal_renderer::{FrameBuilder, RenderError, Renderer};
@@ -121,6 +121,9 @@ impl App {
                     event_loop.exit();
                     return;
                 }
+                Ok(RuntimeEvent::Terminal(event)) => {
+                    self.handle_terminal_event(event);
+                }
                 Err(RuntimeError::Timeout) => break,
                 Err(RuntimeError::ChannelClosed) => {
                     tracing::info!("runtime channel closed");
@@ -138,6 +141,25 @@ impl App {
             && let Some(window) = &self.window
         {
             window.request_redraw();
+        }
+    }
+
+    /// Apply a host-side side-effect surfaced from the terminal (OSC sequences).
+    fn handle_terminal_event(&mut self, event: TerminalEvent) {
+        match event {
+            TerminalEvent::SetTitle(title) => {
+                if let Some(window) = &self.window {
+                    window.set_title(&title);
+                }
+            }
+            TerminalEvent::ClipboardWrite { primary, text } => {
+                write_clipboard(&text, primary);
+            }
+            TerminalEvent::SetWorkingDirectory(path) => {
+                // Already tracked on the Terminal (queryable via `working_directory()`);
+                // will seed the cwd of new tabs/splits in a later phase.
+                tracing::debug!("working directory: {}", path);
+            }
         }
     }
 

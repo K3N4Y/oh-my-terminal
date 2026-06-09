@@ -137,16 +137,22 @@ fn reader_loop<T: PtyTransport>(
                     let mut term = terminal.lock().unwrap();
                     term.process(&buf[..total]);
                     let responses = term.take_responses();
+                    let events = term.take_events();
                     let should_redraw = term.take_redraw_request();
                     drop(term);
                     if !responses.is_empty() {
                         let _ = input_tx.try_send(responses);
                     }
+                    // Enqueue the redraw signal before the host events so a burst of OSC
+                    // events can't starve it out of the bounded channel and freeze the view.
                     if should_redraw {
                         match event_tx.try_send(RuntimeEvent::OutputProcessed) {
                             Err(crossbeam_channel::TrySendError::Disconnected(_)) => break,
                             _ => {}
                         }
+                    }
+                    for event in events {
+                        let _ = event_tx.try_send(RuntimeEvent::Terminal(event));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -181,16 +187,22 @@ fn reader_loop<T: PtyTransport>(
                 let mut term = terminal.lock().unwrap();
                 term.process(&buf[..total]);
                 let responses = term.take_responses();
+                let events = term.take_events();
                 let should_redraw = term.take_redraw_request();
                 drop(term);
                 if !responses.is_empty() {
                     let _ = input_tx.try_send(responses);
                 }
+                // Enqueue the redraw signal before the host events so a burst of OSC
+                // events can't starve it out of the bounded channel and freeze the view.
                 if should_redraw {
                     match event_tx.try_send(RuntimeEvent::OutputProcessed) {
                         Err(crossbeam_channel::TrySendError::Disconnected(_)) => break,
                         _ => {}
                     }
+                }
+                for event in events {
+                    let _ = event_tx.try_send(RuntimeEvent::Terminal(event));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

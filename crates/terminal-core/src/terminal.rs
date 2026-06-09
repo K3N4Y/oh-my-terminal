@@ -11,6 +11,27 @@ pub enum MouseMode {
     AnyEvent,
 }
 
+/// A side-effect requested by the running program that the host application (window,
+/// OS clipboard, …) must carry out. Parsed out of OSC sequences and drained by the
+/// runtime via [`Terminal::take_events`]. These are distinct from `pending_responses`,
+/// which are bytes written *back to the PTY*.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalEvent {
+    /// Window title (OSC 0 / OSC 2). The string is the raw title text.
+    SetTitle(String),
+    /// Current working directory reported via OSC 7, already decoded from its
+    /// `file://host/path` URI to a filesystem path.
+    SetWorkingDirectory(String),
+    /// The program asked to put text on the system clipboard (OSC 52, write).
+    /// `primary` selects the X11/Wayland primary selection rather than the clipboard.
+    ClipboardWrite { primary: bool, text: String },
+}
+
+/// Upper bound on bytes buffered while waiting for an unterminated escape sequence to
+/// complete across reads. Beyond this the partial is handed to vte rather than buffered
+/// without limit (defends against a stream that never sends a terminator).
+const MAX_ESCAPE_BUFFER: usize = 1 << 20;
+
 #[derive(Clone, Debug)]
 pub struct Cursor {
     pub row: usize,
@@ -36,6 +57,11 @@ pub struct Terminal {
     current_style: Style,
     current_style_id: u16,
     pending_responses: Vec<u8>,
+    pending_events: Vec<TerminalEvent>,
+    title: Option<String>,
+    working_directory: Option<String>,
+    escape_buffer: Vec<u8>,
+    discarding_oversized_escape: Option<OversizedEscape>,
     pending_wrap: bool,
     alt_screen: Option<Screen>,
     alt_saved_cursor: Option<Cursor>,
@@ -62,6 +88,11 @@ impl Terminal {
             current_style: Style::default(),
             current_style_id: 0,
             pending_responses: Vec::new(),
+            pending_events: Vec::new(),
+            title: None,
+            working_directory: None,
+            escape_buffer: Vec::new(),
+            discarding_oversized_escape: None,
             pending_wrap: false,
             alt_screen: None,
             alt_saved_cursor: None,
@@ -84,17 +115,66 @@ impl Terminal {
     }
 
     pub fn process(&mut self, bytes: &[u8]) {
+        if let Some(discarding) = &mut self.discarding_oversized_escape {
+            match consume_oversized_escape(discarding, bytes) {
+                Some(rest_start) => {
+                    self.discarding_oversized_escape = None;
+                    if rest_start < bytes.len() {
+                        self.process(&bytes[rest_start..]);
+                    }
+                }
+                None => return,
+            }
+            return;
+        }
+
+        // Reassemble an escape sequence that was split across reads: if the previous
+        // chunk ended mid-sequence its tail was stashed in `escape_buffer`, so prepend it.
+        if self.escape_buffer.is_empty() {
+            self.process_inner(bytes);
+        } else {
+            let mut combined = std::mem::take(&mut self.escape_buffer);
+            combined.extend_from_slice(bytes);
+            self.process_inner(&combined);
+        }
+    }
+
+    fn process_inner(&mut self, bytes: &[u8]) {
         let mut prev = 0;
         for esc_pos in memchr_iter(0x1B, bytes) {
+            // Skip ESC bytes that live inside a sequence we already consumed (e.g. the
+            // ESC of an ST terminator, or an ESC embedded in an OSC string).
+            if esc_pos < prev {
+                continue;
+            }
             if esc_pos > prev {
                 self.process_plain_text(&bytes[prev..esc_pos]);
             }
-            let seq_end = esc_pos + escape_seq_len(&bytes[esc_pos..]);
-            let seq = &bytes[esc_pos..seq_end.min(bytes.len())];
-            if !self.try_csi_fast_path(seq) {
-                self.advance_vte(seq);
+            match escape_seq_len(&bytes[esc_pos..]) {
+                Some(len) => {
+                    let seq = &bytes[esc_pos..esc_pos + len];
+                    if !self.try_csi_fast_path(seq) {
+                        self.advance_vte(seq);
+                    }
+                    prev = esc_pos + len;
+                }
+                None => {
+                    // The sequence runs past the end of this buffer. Stash the tail and
+                    // resume when the next chunk arrives so it parses as one whole unit.
+                    let tail = &bytes[esc_pos..];
+                    if tail.len() <= MAX_ESCAPE_BUFFER {
+                        self.escape_buffer.extend_from_slice(tail);
+                    } else if let Some(discarding) = OversizedEscape::from_escape_tail(tail) {
+                        // Pathologically long unterminated sequence: stop buffering, but
+                        // keep subsequent payload bytes out of plain-text parsing until
+                        // the sequence terminates.
+                        self.discarding_oversized_escape = Some(discarding);
+                    } else {
+                        self.advance_vte(tail);
+                    }
+                    return;
+                }
             }
-            prev = seq_end.min(bytes.len());
         }
         if prev < bytes.len() {
             self.process_plain_text(&bytes[prev..]);
@@ -347,6 +427,21 @@ impl Terminal {
         std::mem::take(&mut self.pending_responses)
     }
 
+    /// Drain host-side side-effects (title/cwd/clipboard) accumulated while processing.
+    pub fn take_events(&mut self) -> Vec<TerminalEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    /// Last window title set via OSC 0 / OSC 2, if any.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// Last working directory reported via OSC 7, if any.
+    pub fn working_directory(&self) -> Option<&str> {
+        self.working_directory.as_deref()
+    }
+
     pub fn viewport_offset(&self) -> usize {
         self.screen.grid.viewport_offset()
     }
@@ -506,6 +601,9 @@ impl Terminal {
             alt_application_cursor_mode: &mut self.alt_application_cursor_mode,
             bracketed_paste: &mut self.bracketed_paste,
             pending_responses: &mut self.pending_responses,
+            pending_events: &mut self.pending_events,
+            title: &mut self.title,
+            working_directory: &mut self.working_directory,
             scroll_top: &mut self.scroll_top,
             scroll_bottom: &mut self.scroll_bottom,
             origin_mode: &mut self.origin_mode,
@@ -519,45 +617,116 @@ impl Terminal {
     }
 }
 
-fn escape_seq_len(bytes: &[u8]) -> usize {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OversizedEscape {
+    Csi,
+    EscIntermediate,
+    StringControl { pending_esc: bool },
+}
+
+impl OversizedEscape {
+    fn from_escape_tail(bytes: &[u8]) -> Option<Self> {
+        match bytes.get(1).copied()? {
+            b'[' => Some(Self::Csi),
+            b']' | b'P' | b'X' | b'^' | b'_' => Some(Self::StringControl {
+                pending_esc: bytes.last() == Some(&0x1B),
+            }),
+            introducer if introducer.wrapping_sub(0x20) < 0x10 => Some(Self::EscIntermediate),
+            _ => None,
+        }
+    }
+}
+
+fn consume_oversized_escape(discarding: &mut OversizedEscape, bytes: &[u8]) -> Option<usize> {
+    match discarding {
+        OversizedEscape::Csi => bytes
+            .iter()
+            .position(|byte| (0x40..=0x7E).contains(byte))
+            .map(|pos| pos + 1),
+        OversizedEscape::EscIntermediate => bytes
+            .iter()
+            .position(|byte| (0x30..=0x7E).contains(byte))
+            .map(|pos| pos + 1),
+        OversizedEscape::StringControl { pending_esc } => {
+            let mut i = 0;
+            if *pending_esc {
+                if bytes.first() == Some(&b'\\') {
+                    return Some(1);
+                }
+                *pending_esc = false;
+            }
+
+            while i < bytes.len() {
+                match bytes[i] {
+                    0x07 => return Some(i + 1),
+                    0x1B => match bytes.get(i + 1) {
+                        Some(b'\\') => return Some(i + 2),
+                        Some(_) => {}
+                        None => {
+                            *pending_esc = true;
+                            return None;
+                        }
+                    },
+                    _ => {}
+                }
+                i += 1;
+            }
+            None
+        }
+    }
+}
+
+/// Length of the escape sequence beginning at `bytes[0]` (which must be ESC), or `None`
+/// if the sequence is not yet terminated within `bytes` — in which case the caller should
+/// buffer the remainder and resume once more bytes arrive.
+fn escape_seq_len(bytes: &[u8]) -> Option<usize> {
     if bytes.len() < 2 {
-        return bytes.len();
+        return None; // lone ESC; the type byte hasn't arrived yet
     }
     match bytes[1] {
         b'[' => {
             for i in 2..bytes.len() {
                 if (0x40..=0x7E).contains(&bytes[i]) {
-                    return i + 1;
+                    return Some(i + 1);
                 }
             }
-            bytes.len()
+            None
         }
-        b']' => {
-            let mut i = 2;
-            while i < bytes.len() {
-                if bytes[i] == 0x07 {
-                    return i + 1;
-                }
-                if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                    return i + 2;
-                }
-                i += 1;
-            }
-            bytes.len()
-        }
+        // OSC, DCS, SOS, PM, and APC are string controls. They consume an
+        // arbitrary payload until BEL or ST (ESC \). If the terminator is split
+        // across reads, buffer the whole sequence rather than letting the payload
+        // leak through the plain-text fast path.
+        b']' | b'P' | b'X' | b'^' | b'_' => string_control_seq_len(bytes),
         _ => {
             if bytes[1].wrapping_sub(0x20) < 0x10 {
                 for i in 2..bytes.len() {
                     if (0x30..=0x7E).contains(&bytes[i]) {
-                        return i + 1;
+                        return Some(i + 1);
                     }
                 }
-                bytes.len()
+                None
             } else {
-                2
+                Some(2)
             }
         }
     }
+}
+
+fn string_control_seq_len(bytes: &[u8]) -> Option<usize> {
+    let mut i = 2;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x07 => return Some(i + 1), // BEL terminator
+            0x1B => match bytes.get(i + 1) {
+                Some(b'\\') => return Some(i + 2), // ST terminator (ESC \)
+                Some(_) => {}                      // stray ESC in the string; keep scanning
+                None => return None,               // ST may be split across reads
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn erase_display_impl(screen: &mut Screen, cursor: &Cursor, mode: u16) {
@@ -664,6 +833,9 @@ struct Performer<'a> {
     alt_application_cursor_mode: &'a mut Option<bool>,
     bracketed_paste: &'a mut bool,
     pending_responses: &'a mut Vec<u8>,
+    pending_events: &'a mut Vec<TerminalEvent>,
+    title: &'a mut Option<String>,
+    working_directory: &'a mut Option<String>,
     scroll_top: &'a mut usize,
     scroll_bottom: &'a mut usize,
     origin_mode: &'a mut bool,
@@ -751,6 +923,11 @@ impl Performer<'_> {
         *self.mouse_mode = MouseMode::None;
         *self.sgr_mouse = false;
         *self.focus_reporting = false;
+        // RIS returns to power-on state, so drop the tracked title/cwd. Already-queued
+        // host events (pending_events) are left intact — they were requested before the
+        // reset and dropping them would surprise the program.
+        *self.title = None;
+        *self.working_directory = None;
     }
 
     fn enter_alternate_screen(&mut self) {
@@ -1168,9 +1345,146 @@ impl vte::Perform for Performer<'_> {
         }
     }
 
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        if params.is_empty() {
+            return;
+        }
+        let code = match std::str::from_utf8(params[0])
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+        {
+            Some(c) => c,
+            None => return,
+        };
+        match code {
+            // OSC 0 = set icon name + window title; OSC 2 = set window title.
+            // The title text may itself contain `;`, which vte splits into separate
+            // params, so rejoin everything after the code.
+            0 | 2 if params.len() > 1 => {
+                let title = join_osc_params(&params[1..]);
+                *self.title = Some(title.clone());
+                self.pending_events.push(TerminalEvent::SetTitle(title));
+            }
+            // OSC 7 = report working directory as a `file://host/path` URI.
+            7 => {
+                if let Some(uri) = params.get(1).and_then(|p| std::str::from_utf8(p).ok())
+                    && let Some(path) = parse_osc7_path(uri)
+                {
+                    *self.working_directory = Some(path.clone());
+                    self.pending_events
+                        .push(TerminalEvent::SetWorkingDirectory(path));
+                }
+            }
+            // OSC 52 = clipboard. Form: `52 ; <selection> ; <base64 | ?>`.
+            // We honor writes; read requests (`?`) are ignored, since exposing the host
+            // clipboard to the program is an exfiltration vector (deny-by-default, as in
+            // Ghostty's `clipboard-read = deny`).
+            52 => {
+                if let Some(&data) = params.get(2)
+                    && data != b"?"
+                    && let Some(text) =
+                        decode_base64(data).and_then(|b| String::from_utf8(b).ok())
+                {
+                    // params[1] is the selection target: `p`/`s` = primary, anything else
+                    // (commonly `c` or empty) = clipboard.
+                    let selection = params.get(1).copied().unwrap_or(b"");
+                    let primary = selection == b"p" || selection == b"s";
+                    self.pending_events
+                        .push(TerminalEvent::ClipboardWrite { primary, text });
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
         if intermediates.is_empty() && byte == b'c' {
             self.reset_state();
         }
     }
+}
+
+/// Rejoin OSC parameters that vte split on `;` back into a single string (used for
+/// titles, which may legitimately contain semicolons).
+fn join_osc_params(params: &[&[u8]]) -> String {
+    let mut out = String::new();
+    for (i, p) in params.iter().enumerate() {
+        if i > 0 {
+            out.push(';');
+        }
+        out.push_str(&String::from_utf8_lossy(p));
+    }
+    out
+}
+
+/// Parse an OSC 7 `file://host/path` URI into a percent-decoded filesystem path.
+/// Returns `None` if the URI is not a `file://` URI.
+fn parse_osc7_path(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("file://")?;
+    // `rest` is `host/path`; the path starts at the first `/` (an empty host is common).
+    let path = match rest.find('/') {
+        Some(idx) => &rest[idx..],
+        None => "/",
+    };
+    Some(percent_decode(path))
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Minimal standard-alphabet base64 decoder (RFC 4648). Skips padding and whitespace;
+/// returns `None` on any invalid character. Avoids pulling in a base64 dependency.
+fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+    fn sextet(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &c in input {
+        // Skip padding and any ASCII whitespace — multiplexers (e.g. tmux) wrap long
+        // OSC 52 payloads with embedded newlines/spaces.
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        acc = (acc << 6) | sextet(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
 }

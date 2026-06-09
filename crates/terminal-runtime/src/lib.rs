@@ -70,6 +70,8 @@ pub enum RuntimeEvent {
     OutputProcessed,
     ChildExited(ExitStatus),
     Fatal(RuntimeError),
+    /// A host-side side-effect requested by the program (title, cwd, clipboard).
+    Terminal(terminal_core::TerminalEvent),
 }
 
 impl PartialEq for RuntimeEvent {
@@ -77,6 +79,7 @@ impl PartialEq for RuntimeEvent {
         match (self, other) {
             (RuntimeEvent::OutputProcessed, RuntimeEvent::OutputProcessed) => true,
             (RuntimeEvent::ChildExited(a), RuntimeEvent::ChildExited(b)) => a == b,
+            (RuntimeEvent::Terminal(a), RuntimeEvent::Terminal(b)) => a == b,
             _ => false,
         }
     }
