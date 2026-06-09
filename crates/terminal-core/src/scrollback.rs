@@ -49,6 +49,27 @@ impl ScrollbackBuffer {
             }
             (*self.tail).rows.push(row);
             self.total_rows += 1;
+            if self.total_rows > self.max_rows {
+                self.prune();
+            }
+        }
+    }
+
+    pub fn prune(&mut self) {
+        unsafe {
+            while self.total_rows > self.max_rows && !self.head.is_null() {
+                let old_head = self.head;
+                let page = &mut *old_head;
+                let removed = page.rows.len();
+                self.head = page.next;
+                if !self.head.is_null() {
+                    (*self.head).prev = std::ptr::null_mut();
+                } else {
+                    self.tail = std::ptr::null_mut();
+                }
+                drop(Box::from_raw(old_head));
+                self.total_rows = self.total_rows.saturating_sub(removed);
+            }
         }
     }
 }
@@ -133,6 +154,38 @@ mod tests {
             assert_eq!(third.rows.len(), 5);
             assert!(third.next.is_null());
             assert_eq!(sb.tail as *const Page, third as *const Page);
+        }
+    }
+
+    #[test]
+    fn prune_removes_oldest_page_when_over_max() {
+        let mut sb = ScrollbackBuffer::new(2, 80); // max 2 rows
+        for _ in 0..3 {
+            sb.push_row(Row::new(80));
+        }
+        // After 3 pushes with max=2, oldest page should be pruned
+        assert!(sb.total_rows() <= 2);
+    }
+
+    #[test]
+    fn prune_handles_empty_buffer() {
+        let mut sb = ScrollbackBuffer::new(10000, 80);
+        sb.prune();
+        assert_eq!(sb.total_rows(), 0);
+    }
+
+    #[test]
+    fn prune_drops_entire_head_page() {
+        let mut sb = ScrollbackBuffer::new(PAGE_ROWS - 1, 80); // max < 1 page
+        // Push enough rows to create 2 pages so pruning leaves at least one page
+        for _ in 0..PAGE_ROWS + 1 {
+            sb.push_row(Row::new(80));
+        }
+        // After filling beyond max, pruning should drop the head page entirely
+        assert!(sb.total_rows() < PAGE_ROWS);
+        unsafe {
+            let head = &*sb.head;
+            assert!(head.prev.is_null());
         }
     }
 }
