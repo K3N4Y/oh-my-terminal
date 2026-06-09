@@ -42,7 +42,10 @@ impl Config {
         let font_size = parsed
             .get("font")
             .and_then(|f| f.get("size"))
-            .and_then(|v| v.as_float())
+            .and_then(|v| {
+                v.as_float()
+                    .or_else(|| v.as_integer().map(|i| i as f64))
+            })
             .unwrap_or(14.0) as f32;
 
         let palette = Self::parse_palette(&parsed);
@@ -157,6 +160,16 @@ size = 12.0
         assert_eq!(config.font_family, "JetBrains Mono");
         assert_eq!(config.font_size, 12.0);
         assert_eq!(config.palette.foreground, hex_str_to_rgba("#D8DEE9"));
+    }
+
+    #[test]
+    fn parse_integer_font_size() {
+        let toml = r#"
+[font]
+size = 24
+"#;
+        let config = Config::parse(toml);
+        assert_eq!(config.font_size, 24.0);
     }
 
     #[test]
