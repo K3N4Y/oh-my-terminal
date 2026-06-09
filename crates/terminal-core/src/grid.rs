@@ -51,6 +51,7 @@ impl Grid {
     }
 
     pub fn row_mut(&mut self, row: usize) -> Option<&mut Row> {
+        #[allow(clippy::manual_inspect)]
         self.rows.get_mut(row).map(|r| {
             self.dirty[row] = true;
             r

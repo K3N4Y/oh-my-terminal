@@ -67,11 +67,11 @@ impl Screen {
     /// (e.g., alternate screen swap) to avoid leaking style references.
     pub fn release_all_cells(&mut self) {
         for r in 0..self.grid.rows() {
-            if let Some(row) = self.grid.row(r) {
-                if row.styled {
-                    for c in 0..self.grid.cols() {
-                        self.styles.release(row.cells[c].style_id);
-                    }
+            if let Some(row) = self.grid.row(r)
+                && row.styled
+            {
+                for c in 0..self.grid.cols() {
+                    self.styles.release(row.cells[c].style_id);
                 }
             }
         }
@@ -98,11 +98,11 @@ impl Screen {
 
         // Release old cells (balances use_ for overlap, releases truncated)
         for r in 0..old_rows {
-            if let Some(row) = self.grid.row(r) {
-                if row.styled {
-                    for c in 0..old_cols {
-                        self.styles.release(row.cells[c].style_id);
-                    }
+            if let Some(row) = self.grid.row(r)
+                && row.styled
+            {
+                for c in 0..old_cols {
+                    self.styles.release(row.cells[c].style_id);
                 }
             }
         }
