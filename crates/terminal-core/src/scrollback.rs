@@ -1,0 +1,101 @@
+use crate::grid::Row;
+
+const PAGE_ROWS: usize = 256;
+
+struct Page {
+    rows: Vec<Row>,
+    prev: *mut Page,
+    next: *mut Page,
+}
+
+pub struct ScrollbackBuffer {
+    head: *mut Page,
+    tail: *mut Page,
+    total_rows: usize,
+    max_rows: usize,
+    cols: usize,
+}
+
+impl ScrollbackBuffer {
+    pub fn new(max_rows: usize, cols: usize) -> Self {
+        ScrollbackBuffer {
+            head: std::ptr::null_mut(),
+            tail: std::ptr::null_mut(),
+            total_rows: 0,
+            max_rows,
+            cols,
+        }
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    pub fn push_row(&mut self, row: Row) {
+        unsafe {
+            if self.tail.is_null() || (*self.tail).rows.len() >= PAGE_ROWS {
+                let new_page = Box::new(Page {
+                    rows: Vec::with_capacity(PAGE_ROWS),
+                    prev: self.tail,
+                    next: std::ptr::null_mut(),
+                });
+                let page_ptr: *mut Page = Box::into_raw(new_page);
+                if self.tail.is_null() {
+                    self.head = page_ptr;
+                } else {
+                    (*self.tail).next = page_ptr;
+                }
+                self.tail = page_ptr;
+            }
+            (*self.tail).rows.push(row);
+            self.total_rows += 1;
+        }
+    }
+}
+
+impl Drop for ScrollbackBuffer {
+    fn drop(&mut self) {
+        let mut page = self.head;
+        while !page.is_null() {
+            unsafe {
+                let next = (*page).next;
+                drop(Box::from_raw(page));
+                page = next;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_buffer_is_empty() {
+        let sb = ScrollbackBuffer::new(10000, 80);
+        assert_eq!(sb.total_rows(), 0);
+        assert!(sb.head.is_null());
+        assert!(sb.tail.is_null());
+    }
+
+    #[test]
+    fn push_row_increases_count() {
+        let mut sb = ScrollbackBuffer::new(10000, 80);
+        sb.push_row(Row::new(80));
+        assert_eq!(sb.total_rows(), 1);
+        assert!(!sb.head.is_null());
+        assert_eq!(sb.head, sb.tail);
+    }
+
+    #[test]
+    fn push_preserves_cell_content() {
+        let mut sb = ScrollbackBuffer::new(10000, 80);
+        let mut row = Row::new(80);
+        row.cells[5].character = 'X';
+        sb.push_row(row);
+        unsafe {
+            let page = &*sb.head;
+            assert_eq!(page.rows[0].cells[5].character, 'X');
+        }
+    }
+}
