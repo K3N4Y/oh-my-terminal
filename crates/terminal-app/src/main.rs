@@ -2,6 +2,7 @@ use std::error::Error;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use terminal_app::config::Config;
 use terminal_app::geometry::terminal_size;
 use terminal_app::input::{
     encode_bracketed_paste, encode_named, encode_sgr_mouse, encode_text_with_modifiers,
@@ -132,7 +133,9 @@ impl ApplicationHandler for App {
             }
         };
 
-        let fonts = match FontSystem::load_default(16.0) {
+        let config = Config::load();
+
+        let fonts = match FontSystem::load_default(&config.font_family, config.font_size) {
             Ok(f) => f,
             Err(e) => {
                 print_error_chain(&e);
@@ -154,7 +157,7 @@ impl ApplicationHandler for App {
             }
         };
 
-        let frame_builder = FrameBuilder::new(fonts);
+        let frame_builder = FrameBuilder::new(fonts, config.palette.clone());
 
         let initial_size = PtySize { rows: 24, cols: 80 };
         let command = Self::default_shell();
