@@ -1,10 +1,12 @@
 use crate::cell::Cell;
-use crate::grid::Grid;
+use crate::grid::{Grid, Row};
+use crate::scrollback::ScrollbackBuffer;
 use crate::style::StyleTable;
 
 pub struct Screen {
     pub grid: Grid,
     pub styles: StyleTable,
+    pub scrollback: ScrollbackBuffer,
 }
 
 impl Screen {
@@ -12,6 +14,7 @@ impl Screen {
         Screen {
             grid: Grid::new(rows, cols),
             styles: StyleTable::new(64),
+            scrollback: ScrollbackBuffer::new(10000, cols),
         }
     }
 
@@ -128,11 +131,30 @@ impl Screen {
         if n == 0 {
             return;
         }
+        // Capture the rows that will scroll off before the rotate
+        for r in top..top + n {
+            if let Some(row) = self.grid.row(r) {
+                let mut cloned = Row::new(self.grid.cols());
+                cloned.cells.clone_from(&row.cells);
+                cloned.styled = row.styled;
+                // Acquire style refs for the cloned row
+                if cloned.styled {
+                    for c in 0..self.grid.cols() {
+                        let sid = cloned.cells[c].style_id;
+                        if sid != 0 {
+                            self.styles.use_(sid);
+                        }
+                    }
+                }
+                self.scrollback.push_row(cloned);
+            }
+        }
         self.grid.scroll_region_up(top, bottom, n);
         let clear_start = bottom + 1 - n;
         for r in clear_start..=bottom {
             self.clear_row(r);
         }
+        self.grid.set_max_viewport(self.scrollback.total_rows());
     }
 
     pub fn scroll_region_down(&mut self, top: usize, bottom: usize, n: usize) {
@@ -144,10 +166,28 @@ impl Screen {
         if n == 0 {
             return;
         }
+        // Capture rows from the bottom of region before rotate
+        for r in (bottom + 1 - n)..=bottom {
+            if let Some(row) = self.grid.row(r) {
+                let mut cloned = Row::new(self.grid.cols());
+                cloned.cells.clone_from(&row.cells);
+                cloned.styled = row.styled;
+                if cloned.styled {
+                    for c in 0..self.grid.cols() {
+                        let sid = cloned.cells[c].style_id;
+                        if sid != 0 {
+                            self.styles.use_(sid);
+                        }
+                    }
+                }
+                self.scrollback.push_row(cloned);
+            }
+        }
         self.grid.scroll_region_down(top, bottom, n);
         for r in top..top + n {
             self.clear_row(r);
         }
+        self.grid.set_max_viewport(self.scrollback.total_rows());
     }
 
     pub fn insert_chars(&mut self, row: usize, col: usize, n: usize) {
