@@ -36,16 +36,16 @@ impl Config {
             .get("font")
             .and_then(|f| f.get("family"))
             .and_then(|v| v.as_str())
+            .or_else(|| parsed.get("font-family").and_then(|v| v.as_str()))
             .unwrap_or("Iosevka")
             .to_string();
 
         let font_size = parsed
             .get("font")
             .and_then(|f| f.get("size"))
-            .and_then(|v| {
-                v.as_float()
-                    .or_else(|| v.as_integer().map(|i| i as f64))
-            })
+            .or_else(|| parsed.get("font-size"))
+            .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+            .filter(|size| size.is_finite() && *size > 0.0 && *size <= f32::MAX as f64)
             .unwrap_or(14.0) as f32;
 
         let palette = Self::parse_palette(&parsed);
@@ -84,19 +84,21 @@ impl Config {
         ];
 
         let nord_defaults = [
-            "#3B4252", "#BF616A", "#A3BE8C", "#EBCB8B", "#81A1C1", "#B48EAD",
-            "#88C0D0", "#E5E9F0", "#4C566A", "#BF616A", "#A3BE8C", "#EBCB8B",
-            "#81A1C1", "#B48EAD", "#8FBCBB", "#ECEFF4",
+            "#3B4252", "#BF616A", "#A3BE8C", "#EBCB8B", "#81A1C1", "#B48EAD", "#88C0D0", "#E5E9F0",
+            "#4C566A", "#BF616A", "#A3BE8C", "#EBCB8B", "#81A1C1", "#B48EAD", "#8FBCBB", "#ECEFF4",
         ];
 
-        let mut ansi_hex: [&str; 16] = nord_defaults;
+        let mut ansi_colors = [[0.0; 4]; 16];
         for (i, name) in ansi_names.iter().enumerate() {
-            if let Some(hex) = palette.and_then(|p| p.get(name)).and_then(|v| v.as_str()) {
-                ansi_hex[i] = hex;
-            }
+            ansi_colors[i] = parse_hex(palette, name, nord_defaults[i]);
         }
 
-        TerminalPalette::new(foreground, background, cursor, &ansi_hex)
+        let mut terminal_palette = TerminalPalette::nord();
+        terminal_palette.foreground = foreground;
+        terminal_palette.background = background;
+        terminal_palette.cursor = cursor;
+        terminal_palette.ansi_colors = ansi_colors;
+        terminal_palette
     }
 }
 
@@ -122,18 +124,32 @@ fn parse_hex(palette: Option<&toml::Value>, key: &str, default: &str) -> [f32; 4
         .and_then(|p| p.get(key))
         .and_then(|v| v.as_str())
         .unwrap_or(default);
-    hex_str_to_rgba(hex)
+    match try_hex_str_to_rgba(hex) {
+        Some(color) => color,
+        None => {
+            eprintln!(
+                "warning: invalid color '{}' for palette.{}, using {}",
+                hex, key, default
+            );
+            try_hex_str_to_rgba(default).expect("built-in palette colors must be valid")
+        }
+    }
 }
 
+#[cfg(test)]
 fn hex_str_to_rgba(hex: &str) -> [f32; 4] {
+    try_hex_str_to_rgba(hex).unwrap_or([0.0, 0.0, 0.0, 1.0])
+}
+
+fn try_hex_str_to_rgba(hex: &str) -> Option<[f32; 4]> {
     let hex = hex.trim_start_matches('#');
-    if hex.len() < 6 {
-        return [0.0, 0.0, 0.0, 1.0];
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
     }
-    let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(0);
-    let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(0);
-    let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(0);
-    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0])
 }
 
 #[cfg(test)]
@@ -173,6 +189,26 @@ size = 24
     }
 
     #[test]
+    fn parse_legacy_flat_font_config() {
+        let toml = r#"
+font-family = "JetBrains Mono"
+font-size = 24.0
+"#;
+        let config = Config::parse(toml);
+        assert_eq!(config.font_family, "JetBrains Mono");
+        assert_eq!(config.font_size, 24.0);
+    }
+
+    #[test]
+    fn invalid_font_sizes_fall_back_to_default() {
+        for size in ["0", "-2", "1e100"] {
+            let toml = format!("[font]\nsize = {size}\n");
+            let config = Config::parse(&toml);
+            assert_eq!(config.font_size, 14.0);
+        }
+    }
+
+    #[test]
     fn parse_custom_palette() {
         let toml = r##"
 [palette]
@@ -189,10 +225,28 @@ red = "#FF0000"
 
     #[test]
     fn hex_parsing() {
-        assert_eq!(hex_str_to_rgba("#D8DEE9"), [216.0 / 255.0, 222.0 / 255.0, 233.0 / 255.0, 1.0]);
+        assert_eq!(
+            hex_str_to_rgba("#D8DEE9"),
+            [216.0 / 255.0, 222.0 / 255.0, 233.0 / 255.0, 1.0]
+        );
         assert_eq!(hex_str_to_rgba("#000000"), [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(hex_str_to_rgba("#FFFFFF"), [1.0, 1.0, 1.0, 1.0]);
-        assert_eq!(hex_str_to_rgba("D8DEE9"), [216.0 / 255.0, 222.0 / 255.0, 233.0 / 255.0, 1.0]);
+        assert_eq!(
+            hex_str_to_rgba("D8DEE9"),
+            [216.0 / 255.0, 222.0 / 255.0, 233.0 / 255.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn invalid_hex_colors_fall_back_individually() {
+        let toml = r##"
+[palette]
+foreground = "#XYZXYZ"
+red = "💥💥"
+"##;
+        let config = Config::parse(toml);
+        assert_eq!(config.palette.foreground, hex_str_to_rgba("#D8DEE9"));
+        assert_eq!(config.palette.ansi_colors[1], hex_str_to_rgba("#BF616A"));
     }
 
     #[test]

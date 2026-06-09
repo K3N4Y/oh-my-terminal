@@ -1,11 +1,11 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use terminal_core::Terminal;
 use terminal_font::FontSystem;
-use terminal_renderer::FrameBuilder;
+use terminal_renderer::{FrameBuilder, palette::TerminalPalette};
 
 fn full_frame(c: &mut Criterion) {
-    let fonts = FontSystem::load_default(14.0).unwrap();
-    let mut builder = FrameBuilder::new(fonts);
+    let fonts = FontSystem::load_default("monospace", 14.0).unwrap();
+    let mut builder = FrameBuilder::new(fonts, TerminalPalette::nord());
     let mut terminal = Terminal::new(40, 120);
     terminal.process(b"Hello, world!\n".repeat(100).as_slice());
 
@@ -15,8 +15,8 @@ fn full_frame(c: &mut Criterion) {
 }
 
 fn dirty_frame(c: &mut Criterion) {
-    let fonts = FontSystem::load_default(14.0).unwrap();
-    let mut builder = FrameBuilder::new(fonts);
+    let fonts = FontSystem::load_default("monospace", 14.0).unwrap();
+    let mut builder = FrameBuilder::new(fonts, TerminalPalette::nord());
     let mut terminal = Terminal::new(40, 120);
     terminal.process(b"Hello, world!\n".repeat(100).as_slice());
     let _ = builder.prepare_full(&terminal);

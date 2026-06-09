@@ -105,7 +105,7 @@ impl FontSystem {
             .and_then(|face| face.families.first().map(|(name, _)| name.clone()))
             .unwrap_or_default();
 
-        if !actual_family.to_lowercase().contains(&family.to_lowercase()) {
+        if !actual_family.eq_ignore_ascii_case(family) {
             eprintln!(
                 "warning: font '{}' not found, using '{}' instead",
                 family, actual_family
@@ -284,7 +284,7 @@ fn query_face(
     style: fontdb::Style,
 ) -> Option<FontFace> {
     let query = fontdb::Query {
-        families: &[family.clone()],
+        families: &[*family],
         weight,
         stretch: fontdb::Stretch::Normal,
         style,
