@@ -42,31 +42,38 @@ El reader thread ahora parsea bytes via `terminal.process()` en vez de mandar by
 
 ## P1 — Alto impacto, esfuerzo bajo-medio
 
-### 4. Cell mas compacto (style_id)
+### 4. Cell mas compacto (style_id) ✅ DONE
 
-**Referencia Ghostty:** `style_id: u16` en vez de `Attributes` completos por celda. Styles deduplicados con ref-counting.
+**Commits:** `5cb7f6a`..`e68c3af`
 
-Cada `Cell` actual ocupa ~40+ bytes (char 4B + Color 12B x2 + Attributes 1B + padding). Reducir a ~16B o menos:
+Cell reducido de 16B a 8B extrayendo colores/atributos a `StyleTable` deduplicada con ref-counting (open-addressing + Robin Hood hashing, como Ghostty).
 
 ```rust
 struct Cell {
     character: char,       // 4 bytes
-    style_id: u16,         // 2 bytes (indice a tabla de estilos)
-    flags: u8,             // 1 byte (dirty, wide, etc)
+    style_id: u16,         // 2 bytes (indice a StyleTable)
+    flags: CellFlags,      // 1 byte (wide, etc)
 }
+// 8 bytes total (50% reduction from 16B)
 ```
 
-- Tabla de estilos: `Vec<Style>` con foreground, background, attributes
-- Deduplicacion al escribir: buscar o insertar style en la tabla
-- **Archivos:** `crates/terminal-core/src/cell.rs`, `grid.rs`
+- `StyleTable` con `lookup_or_insert()`, `use_()`, `release()`, `get()` — ref-counting completo
+- `style_id = 0` = default (zero-cost, no ref-counting)
+- `Screen { grid: Grid, styles: StyleTable }` como wrapper
+- `Grid` migrado a `Vec<Row>` con `Row.styled` fast-path para erase (~4x en filas sin estilos)
+- SGR modifica `current_style: Style`, resuelve `style_id` via `lookup_or_insert`
+- Renderer lee colores via `terminal.style(cell.style_id)` en vez de `cell.foreground/background`
+- **Resultado:** 10% mejora en benchmark `mixed_output` (10.3µs → 9.05µs)
+- **Archivos:** `crates/terminal-core/src/{cell,grid,style,screen,terminal}.rs`, `crates/terminal-renderer/src/frame.rs`
 
 ### 5. Scroll via intercambio de filas (row pointers)
 
-`scroll_up()` actualmente copia `(rows-1) * cols` celdas una por una. Cambiar `Grid.cells` de `Vec<Cell>` a `Vec<Vec<Cell>>` por filas o usar ring buffer de punteros de fila:
+`scroll_up()` actualmente copia `(rows-1) * cols` celdas una por una con manejo de ref-counts. La migracion a `Vec<Row>` ya esta hecha en #4. Solo falta implementar el swap O(1):
 
-- Scroll up = `rows.swap(0, rows-1)` + clear row 0 + rotate indices
-- O(1) en vez de O(rows * cols)
-- **Archivo:** `crates/terminal-core/src/grid.rs`
+- Scroll up = `rows.swap(0, rows.len()-1)` + clear top row + rotate indices (o ring buffer)
+- `swap_rows()` ya expuesto en Grid
+- O(rows) → O(1) para scroll, solo O(cols) para clear de la nueva fila
+- **Archivo:** `crates/terminal-core/src/terminal.rs`
 
 ### 6. Atlas de fuente creciente (growable)
 
@@ -170,7 +177,7 @@ Actualmente: `grid.dirty: Vec<bool>` marca por fila entera. Podria ser mas granu
 | 1 | Parser en reader thread | Alto | Medio | ✅ DONE |
 | 2 | SIMD fast-path texto plano | Alto | Medio | ✅ DONE |
 | 3 | CSI fast-path | Alto | Bajo-Medio | ✅ DONE |
-| 4 | Cell compacto (style_id) | Alto | Bajo | Pending |
+| 4 | Cell compacto (style_id) | Alto | Bajo | ✅ DONE |
 | 5 | Scroll O(1) via row pointers | Alto | Bajo-Medio | Pending |
 | 6 | Atlas creciente | Medio | Bajo | Pending |
 | 7 | io_uring | Medio | Alto | Pending |
