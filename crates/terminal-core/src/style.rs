@@ -219,7 +219,7 @@ impl StyleTable {
                 self.free_ids.push(id as u16);
             }
         }
-        self.dead_count = 0;
+        self.dead_count = self.free_ids.len();
 
         for id in 1..self.entries.len() {
             if self.entries[id].ref_count == 0 {
