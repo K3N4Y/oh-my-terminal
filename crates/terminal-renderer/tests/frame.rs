@@ -1,7 +1,7 @@
 use terminal_core::{Attributes, Terminal};
 use terminal_font::FontSystem;
-use terminal_renderer::palette::TerminalPalette;
 use terminal_renderer::FrameBuilder;
+use terminal_renderer::palette::TerminalPalette;
 
 #[test]
 fn full_frame_counts() {

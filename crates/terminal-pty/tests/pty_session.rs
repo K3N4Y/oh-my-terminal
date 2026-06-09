@@ -73,3 +73,34 @@ fn resize_updates_child_stty() {
 
     session.terminate().unwrap();
 }
+
+#[test]
+fn spawn_does_not_mutate_parent_term_but_child_receives_default_term() {
+    let original_term = std::env::var_os("TERM");
+    unsafe { std::env::set_var("TERM", "oh-my-terminal-parent-sentinel") };
+
+    let mut session = PtySession::spawn(
+        CommandSpec::new("/bin/sh").args(["-c", "printf 'term:%s\n' \"$TERM\""]),
+        PtySize { rows: 24, cols: 80 },
+    )
+    .unwrap();
+
+    let output = read_until(&mut session, b"term:xterm-256color", Duration::from_secs(2));
+    let expected = b"term:xterm-256color";
+    assert!(
+        output.windows(expected.len()).any(|part| part == expected),
+        "expected child TERM in output: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    assert_eq!(
+        std::env::var("TERM").as_deref(),
+        Ok("oh-my-terminal-parent-sentinel")
+    );
+
+    let _ = session.wait();
+
+    match original_term {
+        Some(value) => unsafe { std::env::set_var("TERM", value) },
+        None => unsafe { std::env::remove_var("TERM") },
+    }
+}

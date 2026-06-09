@@ -1,5 +1,5 @@
 use terminal_core::{Color, Terminal};
-use terminal_font::FontSystem;
+use terminal_font::{DirtyAtlasRegion, FontSystem};
 
 use crate::palette::TerminalPalette;
 
@@ -68,6 +68,10 @@ impl FrameBuilder {
 
     pub fn atlas_pixels(&self) -> Vec<u8> {
         self.fonts.atlas_pixels()
+    }
+
+    pub fn take_atlas_dirty_regions(&mut self) -> Vec<DirtyAtlasRegion> {
+        self.fonts.take_atlas_dirty_regions()
     }
 
     fn build_frame(
@@ -171,7 +175,10 @@ impl FrameBuilder {
         let cursor_instance = if cursor.visible && cursor_visible_row < total_rows {
             let cursor_color = self.palette.cursor;
             Some(BackgroundInstance {
-                position: [cursor.col as f32 * cell_w, cursor_visible_row as f32 * cell_h],
+                position: [
+                    cursor.col as f32 * cell_w,
+                    cursor_visible_row as f32 * cell_h,
+                ],
                 size: [cell_w, cell_h],
                 color: cursor_color,
             })
@@ -202,9 +209,7 @@ impl FrameBuilder {
                 }
             }
             Color::Indexed(idx) => self.indexed_to_rgba(*idx),
-            Color::Rgb(r, g, b) => {
-                [*r as f32 / 255.0, *g as f32 / 255.0, *b as f32 / 255.0, 1.0]
-            }
+            Color::Rgb(r, g, b) => [*r as f32 / 255.0, *g as f32 / 255.0, *b as f32 / 255.0, 1.0],
         }
     }
 

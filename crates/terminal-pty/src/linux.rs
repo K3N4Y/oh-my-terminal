@@ -5,13 +5,14 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use nix::pty::{Winsize, openpty};
 use nix::sys::signal::{Signal, kill};
-use nix::sys::wait::{WaitStatus, waitpid};
-use nix::unistd::{
-    ForkResult, Pid, dup, dup2_stderr, dup2_stdin, dup2_stdout, execvp, fork, setsid,
-};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+use nix::unistd::{ForkResult, Pid, dup, dup2_stderr, dup2_stdin, dup2_stdout, fork, setsid};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PtySize {
@@ -48,24 +49,70 @@ pub enum PtyError {
     Spawn(String),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct PtyChild(Pid);
+#[derive(Debug)]
+struct ChildState {
+    pid: Pid,
+    alive: AtomicBool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PtyChild {
+    state: Arc<ChildState>,
+}
 
 impl PtyChild {
     pub fn terminate(&self) -> Result<(), PtyError> {
-        kill(self.0, Signal::SIGTERM)?;
+        if self.state.alive.load(Ordering::SeqCst) {
+            kill(self.state.pid, Signal::SIGTERM)?;
+        }
         Ok(())
     }
 }
 
 pub struct PtySession {
     master: OwnedFd,
-    child: Pid,
-    child_reaped: bool,
+    child: Arc<ChildState>,
 }
 
 fn os_to_cstr(s: &OsStr) -> Result<CString, PtyError> {
     CString::new(s.as_bytes()).map_err(|e| PtyError::Spawn(e.to_string()))
+}
+
+fn build_child_env() -> Result<Vec<CString>, PtyError> {
+    let mut env = Vec::new();
+    let mut has_term = false;
+
+    for (key, value) in std::env::vars_os() {
+        if key.as_os_str().as_bytes().contains(&b'=') {
+            continue;
+        }
+        if key == "TERM" {
+            has_term = true;
+            env.push(
+                CString::new("TERM=xterm-256color").map_err(|e| PtyError::Spawn(e.to_string()))?,
+            );
+            continue;
+        }
+
+        let mut item = Vec::new();
+        item.extend_from_slice(key.as_os_str().as_bytes());
+        item.push(b'=');
+        item.extend_from_slice(value.as_os_str().as_bytes());
+        env.push(CString::new(item).map_err(|e| PtyError::Spawn(e.to_string()))?);
+    }
+
+    if !has_term {
+        env.push(CString::new("TERM=xterm-256color").map_err(|e| PtyError::Spawn(e.to_string()))?);
+    }
+
+    Ok(env)
+}
+
+fn exit_if_err<T>(result: Result<T, nix::errno::Errno>, code: i32) -> T {
+    match result {
+        Ok(value) => value,
+        Err(_) => unsafe { libc::_exit(code) },
+    }
 }
 
 impl PtySession {
@@ -88,33 +135,36 @@ impl PtySession {
             args_cstr.push(os_to_cstr(arg)?);
         }
 
-        unsafe { std::env::set_var("TERM", "xterm-256color") };
+        let args_ref: Vec<&CStr> = args_cstr.iter().map(|s| s.as_c_str()).collect();
+        let child_env = build_child_env()?;
+        let env_ref: Vec<&CStr> = child_env.iter().map(|s| s.as_c_str()).collect();
 
         match unsafe { fork()? } {
             ForkResult::Parent { child } => {
                 drop(slave);
                 Ok(PtySession {
                     master,
-                    child,
-                    child_reaped: false,
+                    child: Arc::new(ChildState {
+                        pid: child,
+                        alive: AtomicBool::new(true),
+                    }),
                 })
             }
             ForkResult::Child => {
                 drop(master);
 
-                let _ = setsid();
+                exit_if_err(setsid(), 126);
 
                 if unsafe { libc::ioctl(slave.as_fd().as_raw_fd(), libc::TIOCSCTTY, 0) } < 0 {
                     unsafe { libc::_exit(126) };
                 }
 
-                let _ = dup2_stdin(&slave);
-                let _ = dup2_stdout(&slave);
-                let _ = dup2_stderr(&slave);
+                exit_if_err(dup2_stdin(&slave), 125);
+                exit_if_err(dup2_stdout(&slave), 125);
+                exit_if_err(dup2_stderr(&slave), 125);
                 drop(slave);
 
-                let args_ref: Vec<&CStr> = args_cstr.iter().map(|s| s.as_c_str()).collect();
-                let _ = execvp(&program_cstr, &args_ref);
+                let _ = nix::unistd::execvpe(&program_cstr, &args_ref, &env_ref);
 
                 unsafe { libc::_exit(127) };
             }
@@ -122,7 +172,9 @@ impl PtySession {
     }
 
     pub fn child(&self) -> PtyChild {
-        PtyChild(self.child)
+        PtyChild {
+            state: Arc::clone(&self.child),
+        }
     }
 
     pub fn try_clone_reader(&self) -> Result<File, PtyError> {
@@ -151,40 +203,79 @@ impl PtySession {
     }
 
     pub fn terminate(&mut self) -> Result<(), PtyError> {
-        kill(self.child, Signal::SIGTERM)?;
+        if self.child.alive.load(Ordering::SeqCst) {
+            kill(self.child.pid, Signal::SIGTERM)?;
+        }
         Ok(())
     }
 
     pub fn wait(&mut self) -> Result<ExitStatus, PtyError> {
-        let status = match waitpid(self.child, None)? {
-            WaitStatus::Exited(_, code) => ExitStatus::from_raw(code << 8),
-            WaitStatus::Signaled(_, sig, _) => ExitStatus::from_raw(sig as i32),
-            _ => return Err(PtyError::Spawn("unexpected wait status".into())),
-        };
-        self.child_reaped = true;
+        let status = wait_for_child(self.child.pid, None)?;
+        self.child.alive.store(false, Ordering::SeqCst);
         Ok(status)
+    }
+}
+
+fn wait_for_child(pid: Pid, flags: Option<WaitPidFlag>) -> Result<ExitStatus, PtyError> {
+    match waitpid(pid, flags)? {
+        WaitStatus::Exited(_, code) => Ok(ExitStatus::from_raw(code << 8)),
+        WaitStatus::Signaled(_, sig, _) => Ok(ExitStatus::from_raw(sig as i32)),
+        WaitStatus::StillAlive => Err(PtyError::Spawn("child still alive".into())),
+        _ => Err(PtyError::Spawn("unexpected wait status".into())),
     }
 }
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        if self.child_reaped {
+        if !self.child.alive.load(Ordering::SeqCst) {
             return;
         }
-        let _ = self.terminate();
-        let _ = self.wait();
+
+        let _ = kill(self.child.pid, Signal::SIGTERM);
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < deadline {
+            match wait_for_child(self.child.pid, Some(WaitPidFlag::WNOHANG)) {
+                Ok(_) => {
+                    self.child.alive.store(false, Ordering::SeqCst);
+                    return;
+                }
+                Err(PtyError::Spawn(message)) if message == "child still alive" => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    self.child.alive.store(false, Ordering::SeqCst);
+                    return;
+                }
+            }
+        }
+
+        let _ = kill(self.child.pid, Signal::SIGKILL);
+        let _ = wait_for_child(self.child.pid, None);
+        self.child.alive.store(false, Ordering::SeqCst);
     }
 }
 
 impl Read for PtySession {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        nix::unistd::read(&self.master, buf).map_err(io::Error::from)
+        loop {
+            match nix::unistd::read(&self.master, buf) {
+                Ok(n) => return Ok(n),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(err) => return Err(io::Error::from(err)),
+            }
+        }
     }
 }
 
 impl Write for PtySession {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        nix::unistd::write(&self.master, buf).map_err(io::Error::from)
+        loop {
+            match nix::unistd::write(&self.master, buf) {
+                Ok(n) => return Ok(n),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(err) => return Err(io::Error::from(err)),
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {

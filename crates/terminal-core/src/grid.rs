@@ -176,8 +176,7 @@ impl Grid {
             self.viewport_offset =
                 (self.viewport_offset + delta as usize).min(self.max_viewport_offset);
         } else {
-            self.viewport_offset =
-                self.viewport_offset.saturating_sub((-delta) as usize);
+            self.viewport_offset = self.viewport_offset.saturating_sub((-delta) as usize);
         }
         for d in &mut self.dirty {
             *d = true;

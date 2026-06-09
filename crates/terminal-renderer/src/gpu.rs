@@ -1,4 +1,5 @@
 use crate::{BackgroundInstance, GlyphInstance, PreparedFrame};
+use terminal_font::DirtyAtlasRegion;
 use wgpu::util::DeviceExt;
 
 #[derive(Debug, thiserror::Error)]
@@ -431,6 +432,39 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
+    }
+
+    pub fn upload_atlas_regions(&mut self, regions: &[DirtyAtlasRegion]) {
+        for region in regions {
+            let atlas = region.atlas;
+            if region.pixels.is_empty() || atlas.width == 0 || atlas.height == 0 {
+                continue;
+            }
+
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.atlas_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: atlas.x,
+                        y: atlas.y,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &region.pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(atlas.width),
+                    rows_per_image: Some(atlas.height),
+                },
+                wgpu::Extent3d {
+                    width: atlas.width,
+                    height: atlas.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 
     pub fn render(&mut self, frame: &PreparedFrame) -> Result<(), RenderError> {

@@ -322,10 +322,8 @@ impl Terminal {
                     if top < bottom && bottom < rows {
                         self.scroll_top = top;
                         self.scroll_bottom = bottom;
-                        if self.origin_mode {
-                            self.cursor.row = top;
-                            self.cursor.col = 0;
-                        }
+                        self.cursor.row = if self.origin_mode { top } else { 0 };
+                        self.cursor.col = 0;
                     }
                 }
                 true
@@ -776,8 +774,15 @@ fn sgr_apply_impl(current_style: &mut Style, params: &[u16]) {
             3 => current_style.attributes |= Attributes::ITALIC,
             4 => current_style.attributes |= Attributes::UNDERLINE,
             7 => current_style.attributes |= Attributes::INVERSE,
+            22 => current_style.attributes.remove(Attributes::BOLD),
+            23 => current_style.attributes.remove(Attributes::ITALIC),
+            24 => current_style.attributes.remove(Attributes::UNDERLINE),
+            27 => current_style.attributes.remove(Attributes::INVERSE),
             30..=37 => {
                 current_style.foreground = Color::Indexed((params[i] - 30) as u8);
+            }
+            90..=97 => {
+                current_style.foreground = Color::Indexed((params[i] - 90 + 8) as u8);
             }
             38 if i + 1 < params.len() => match params[i + 1] {
                 5 if i + 2 < params.len() => {
@@ -797,6 +802,9 @@ fn sgr_apply_impl(current_style: &mut Style, params: &[u16]) {
             39 => current_style.foreground = Color::Default,
             40..=47 => {
                 current_style.background = Color::Indexed((params[i] - 40) as u8);
+            }
+            100..=107 => {
+                current_style.background = Color::Indexed((params[i] - 100 + 8) as u8);
             }
             48 if i + 1 < params.len() => match params[i + 1] {
                 5 if i + 2 < params.len() => {
@@ -939,7 +947,8 @@ impl Performer<'_> {
         *self.alt_application_cursor_mode = Some(*self.application_cursor_mode);
         let rows = self.screen.grid.rows();
         let cols = self.screen.grid.cols();
-        let fresh = Screen::new(rows, cols);
+        let mut fresh = Screen::new(rows, cols);
+        fresh.disable_scrollback();
         let old_screen = std::mem::replace(self.screen, fresh);
         *self.current_style_id = self
             .screen
@@ -1284,10 +1293,8 @@ impl vte::Perform for Performer<'_> {
                     if top < bottom && bottom < rows {
                         *self.scroll_top = top;
                         *self.scroll_bottom = bottom;
-                        if *self.origin_mode {
-                            self.cursor.row = top;
-                            self.cursor.col = 0;
-                        }
+                        self.cursor.row = if *self.origin_mode { top } else { 0 };
+                        self.cursor.col = 0;
                     }
                 }
             }
@@ -1382,8 +1389,7 @@ impl vte::Perform for Performer<'_> {
             52 => {
                 if let Some(&data) = params.get(2)
                     && data != b"?"
-                    && let Some(text) =
-                        decode_base64(data).and_then(|b| String::from_utf8(b).ok())
+                    && let Some(text) = decode_base64(data).and_then(|b| String::from_utf8(b).ok())
                 {
                     // params[1] is the selection target: `p`/`s` = primary, anything else
                     // (commonly `c` or empty) = clipboard.

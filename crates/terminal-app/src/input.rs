@@ -1,3 +1,4 @@
+use terminal_core::MouseMode;
 use winit::keyboard::{ModifiersState, NamedKey};
 
 pub fn encode_text(text: &str) -> Vec<u8> {
@@ -132,9 +133,13 @@ fn encode_named_unmodified(key: NamedKey, application_cursor: bool) -> Option<Ve
         &[u8],
         &[u8],
     ) = if application_cursor {
-        (b"\x1bOA", b"\x1bOB", b"\x1bOC", b"\x1bOD", b"\x1bOH", b"\x1bOF")
+        (
+            b"\x1bOA", b"\x1bOB", b"\x1bOC", b"\x1bOD", b"\x1bOH", b"\x1bOF",
+        )
     } else {
-        (b"\x1b[A", b"\x1b[B", b"\x1b[C", b"\x1b[D", b"\x1b[H", b"\x1b[F")
+        (
+            b"\x1b[A", b"\x1b[B", b"\x1b[C", b"\x1b[D", b"\x1b[H", b"\x1b[F",
+        )
     };
     match key {
         NamedKey::Enter => Some(b"\r".to_vec()),
@@ -218,6 +223,68 @@ pub fn encode_sgr_mouse(button: u8, col: u16, row: u16, release: bool) -> Vec<u8
     .into_bytes()
 }
 
+pub fn encode_x10_mouse(button: u8, col: u16, row: u16) -> Vec<u8> {
+    vec![
+        0x1b,
+        b'[',
+        b'M',
+        button.saturating_add(32).min(223),
+        col.saturating_add(33).min(255) as u8,
+        row.saturating_add(33).min(255) as u8,
+    ]
+}
+
+pub fn encode_mouse_report(
+    sgr_mouse: bool,
+    button: u8,
+    col: u16,
+    row: u16,
+    release: bool,
+) -> Vec<u8> {
+    if sgr_mouse {
+        encode_sgr_mouse(button, col, row, release)
+    } else {
+        let button = if release {
+            (button & !0x03) | 0x03
+        } else {
+            button
+        };
+        encode_x10_mouse(button, col, row)
+    }
+}
+
+pub fn should_report_mouse_input(mouse_mode: MouseMode) -> bool {
+    mouse_mode != MouseMode::None
+}
+
+pub fn motion_report_button(mouse_mode: MouseMode, pressed_button: Option<u8>) -> Option<u8> {
+    match mouse_mode {
+        MouseMode::AnyEvent => Some(pressed_button.unwrap_or(3)),
+        MouseMode::ButtonEvent => pressed_button,
+        MouseMode::None | MouseMode::Normal => None,
+    }
+}
+
+pub fn mouse_cell_position(
+    x: f64,
+    y: f64,
+    cell_width: f32,
+    cell_height: f32,
+    grid_cols: usize,
+    grid_rows: usize,
+) -> Option<(u16, u16)> {
+    if cell_width <= 0.0 || cell_height <= 0.0 || grid_cols == 0 || grid_rows == 0 {
+        return None;
+    }
+
+    let col = (x / cell_width as f64).floor().max(0.0) as usize;
+    let row = (y / cell_height as f64).floor().max(0.0) as usize;
+    Some((
+        col.min(grid_cols.saturating_sub(1)) as u16,
+        row.min(grid_rows.saturating_sub(1)) as u16,
+    ))
+}
+
 pub fn mouse_button_with_mods(button: u8, modifiers: ModifiersState, motion: bool) -> u8 {
     let mut bits = button & 0x03;
     if modifiers.contains(ModifiersState::SHIFT) {
@@ -234,7 +301,6 @@ pub fn mouse_button_with_mods(button: u8, modifiers: ModifiersState, motion: boo
     }
     bits
 }
-
 
 #[cfg(test)]
 mod tests {

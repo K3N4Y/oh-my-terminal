@@ -41,10 +41,8 @@ impl AtlasAllocator {
             return None;
         }
 
-        if let Some(shelf) = self.shelves.last_mut()
-            && shelf.cursor_x + width <= self.width
-            && shelf.height >= height
-        {
+        if let Some(index) = self.best_fit_shelf(width, height) {
+            let shelf = &mut self.shelves[index];
             let entry = AtlasEntry {
                 x: shelf.cursor_x,
                 y: shelf.y,
@@ -76,5 +74,16 @@ impl AtlasAllocator {
 
         self.shelves.push(new_shelf);
         Some(entry)
+    }
+
+    fn best_fit_shelf(&self, width: u32, height: u32) -> Option<usize> {
+        self.shelves
+            .iter()
+            .enumerate()
+            .filter(|(_, shelf)| {
+                shelf.height >= height && shelf.cursor_x <= self.width.saturating_sub(width)
+            })
+            .min_by_key(|(_, shelf)| (shelf.height - height, self.width - shelf.cursor_x - width))
+            .map(|(index, _)| index)
     }
 }

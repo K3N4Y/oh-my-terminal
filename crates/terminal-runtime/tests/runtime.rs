@@ -152,6 +152,39 @@ fn input_queue_returns_queue_full_when_capacity_exceeded() {
 }
 
 #[test]
+fn terminal_side_effect_event_waits_for_event_queue_capacity() {
+    // Split the printable byte from the OSC sequence so the first read produces
+    // OutputProcessed and fills the bounded event queue before the side-effect event.
+    let transport = ScriptedTransport::new(vec![b"x".to_vec(), b"\x1b]2;hello\x07".to_vec()]);
+    let terminal = Arc::new(Mutex::new(Terminal::new(24, 80)));
+    let runtime = Runtime::start_for_test(
+        transport,
+        Arc::clone(&terminal),
+        RuntimeConfig {
+            output_capacity: 1,
+            input_capacity: 1,
+            read_buffer_size: 4096,
+        },
+    );
+
+    assert_eq!(
+        runtime.recv_timeout(Duration::from_secs(2)).unwrap(),
+        RuntimeEvent::OutputProcessed
+    );
+    for _ in 0..200 {
+        if terminal.lock().unwrap().title() == Some("hello") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(terminal.lock().unwrap().title(), Some("hello"));
+    assert_eq!(
+        runtime.recv_timeout(Duration::from_secs(2)).unwrap(),
+        RuntimeEvent::Terminal(terminal_core::TerminalEvent::SetTitle("hello".to_string()))
+    );
+}
+
+#[test]
 fn reader_survives_event_queue_backpressure() {
     // When the event channel is full, the reader must NOT exit.
     // It should coalesce/discard OutputProcessed events and keep reading.

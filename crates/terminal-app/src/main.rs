@@ -5,8 +5,9 @@ use std::time::Duration;
 use terminal_app::config::Config;
 use terminal_app::geometry::terminal_size;
 use terminal_app::input::{
-    encode_bracketed_paste, encode_named, encode_sgr_mouse, encode_text_with_modifiers,
-    mouse_button_with_mods, read_clipboard, write_clipboard,
+    encode_bracketed_paste, encode_mouse_report, encode_named, encode_text_with_modifiers,
+    motion_report_button, mouse_button_with_mods, mouse_cell_position, read_clipboard,
+    should_report_mouse_input, write_clipboard,
 };
 use terminal_core::{MouseMode, Terminal, TerminalEvent};
 use terminal_font::FontSystem;
@@ -32,6 +33,7 @@ struct App {
     resize_fd: Option<std::fs::File>,
     font_metrics: Option<terminal_font::FontMetrics>,
     last_cursor_position: Option<PhysicalPosition<f64>>,
+    pressed_mouse_button: Option<u8>,
     config: Option<Config>,
 }
 
@@ -48,6 +50,7 @@ impl App {
             resize_fd: None,
             font_metrics: None,
             last_cursor_position: None,
+            pressed_mouse_button: None,
             config: None,
         }
     }
@@ -217,14 +220,15 @@ impl ApplicationHandler for App {
         };
 
         let size = window.inner_size();
-        let renderer = match pollster::block_on(Renderer::new(Arc::clone(&window), size, background)) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!("failed to create renderer: {}", e);
-                event_loop.exit();
-                return;
-            }
-        };
+        let renderer =
+            match pollster::block_on(Renderer::new(Arc::clone(&window), size, background)) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!("failed to create renderer: {}", e);
+                    event_loop.exit();
+                    return;
+                }
+            };
 
         let initial_size = PtySize { rows: 24, cols: 80 };
         let command = Self::default_shell();
@@ -293,12 +297,20 @@ impl ApplicationHandler for App {
                     let half_page = (viewport_rows / 2).max(1) as isize;
                     match &event.logical_key {
                         Key::Named(NamedKey::PageUp) => {
-                            self.terminal.lock().unwrap().grid_mut().scroll_viewport(half_page);
+                            self.terminal
+                                .lock()
+                                .unwrap()
+                                .grid_mut()
+                                .scroll_viewport(half_page);
                             self.redraw_pending = true;
                             return;
                         }
                         Key::Named(NamedKey::PageDown) => {
-                            self.terminal.lock().unwrap().grid_mut().scroll_viewport(-half_page);
+                            self.terminal
+                                .lock()
+                                .unwrap()
+                                .grid_mut()
+                                .scroll_viewport(-half_page);
                             self.redraw_pending = true;
                             return;
                         }
@@ -327,7 +339,8 @@ impl ApplicationHandler for App {
                     Key::Named(named) => {
                         let application_cursor =
                             self.terminal.lock().unwrap().application_cursor_mode();
-                        if let Some(bytes) = encode_named(*named, self.modifiers, application_cursor)
+                        if let Some(bytes) =
+                            encode_named(*named, self.modifiers, application_cursor)
                         {
                             let _ = runtime.send_input(bytes);
                         }
@@ -381,8 +394,9 @@ impl ApplicationHandler for App {
                     frame_builder.prepare_full(&term)
                 };
 
-                if frame_builder.take_atlas_dirty() {
-                    renderer.upload_atlas(&frame_builder.atlas_pixels());
+                let atlas_regions = frame_builder.take_atlas_dirty_regions();
+                if !atlas_regions.is_empty() {
+                    renderer.upload_atlas_regions(&atlas_regions);
                 }
 
                 match renderer.render(&frame) {
@@ -430,15 +444,32 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_cursor_position = Some(position);
-                let mouse_mode = self.terminal.lock().unwrap().mouse_mode();
-                if mouse_mode != MouseMode::AnyEvent {
+                let (mouse_mode, sgr_mouse, cols, rows) = {
+                    let term = self.terminal.lock().unwrap();
+                    (
+                        term.mouse_mode(),
+                        term.sgr_mouse(),
+                        term.grid().cols(),
+                        term.grid().rows(),
+                    )
+                };
+                let Some(button) = motion_report_button(mouse_mode, self.pressed_mouse_button)
+                else {
                     return;
-                }
+                };
                 if let Some(metrics) = self.font_metrics {
-                    let col = (position.x / metrics.cell_width as f64) as u16;
-                    let row = (position.y / metrics.cell_height as f64) as u16;
-                    let encoded = mouse_button_with_mods(3, self.modifiers, true);
-                    let seq = encode_sgr_mouse(encoded, col, row, false);
+                    let Some((col, row)) = mouse_cell_position(
+                        position.x,
+                        position.y,
+                        metrics.cell_width,
+                        metrics.cell_height,
+                        cols,
+                        rows,
+                    ) else {
+                        return;
+                    };
+                    let encoded = mouse_button_with_mods(button, self.modifiers, true);
+                    let seq = encode_mouse_report(sgr_mouse, encoded, col, row, false);
                     if let Some(runtime) = &self.runtime {
                         let _ = runtime.send_input(seq);
                     }
@@ -451,31 +482,47 @@ impl ApplicationHandler for App {
                     MouseButton::Right => 2,
                     _ => return,
                 };
-                let mouse_mode = self.terminal.lock().unwrap().mouse_mode();
-                if mouse_mode == MouseMode::None {
+                if state == ElementState::Pressed {
+                    self.pressed_mouse_button = Some(btn_num);
+                }
+
+                let (mouse_mode, sgr_mouse, cols, rows) = {
+                    let term = self.terminal.lock().unwrap();
+                    (
+                        term.mouse_mode(),
+                        term.sgr_mouse(),
+                        term.grid().cols(),
+                        term.grid().rows(),
+                    )
+                };
+                if !should_report_mouse_input(mouse_mode) {
+                    if state == ElementState::Released && self.pressed_mouse_button == Some(btn_num)
+                    {
+                        self.pressed_mouse_button = None;
+                    }
                     return;
                 }
                 if let Some(position) = self.last_cursor_position {
                     if let Some(metrics) = self.font_metrics {
-                        let col = (position.x / metrics.cell_width as f64) as u16;
-                        let row = (position.y / metrics.cell_height as f64) as u16;
-                        if state == ElementState::Released {
-                            if mouse_mode == MouseMode::Normal {
-                                return;
-                            }
+                        if let Some((col, row)) = mouse_cell_position(
+                            position.x,
+                            position.y,
+                            metrics.cell_width,
+                            metrics.cell_height,
+                            cols,
+                            rows,
+                        ) {
+                            let release = state == ElementState::Released;
                             let encoded = mouse_button_with_mods(btn_num, self.modifiers, false);
-                            let seq = encode_sgr_mouse(encoded, col, row, true);
-                            if let Some(runtime) = &self.runtime {
-                                let _ = runtime.send_input(seq);
-                            }
-                        } else {
-                            let encoded = mouse_button_with_mods(btn_num, self.modifiers, false);
-                            let seq = encode_sgr_mouse(encoded, col, row, false);
+                            let seq = encode_mouse_report(sgr_mouse, encoded, col, row, release);
                             if let Some(runtime) = &self.runtime {
                                 let _ = runtime.send_input(seq);
                             }
                         }
                     }
+                }
+                if state == ElementState::Released && self.pressed_mouse_button == Some(btn_num) {
+                    self.pressed_mouse_button = None;
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -492,7 +539,11 @@ impl ApplicationHandler for App {
                         }
                     };
                     if lines != 0 {
-                        self.terminal.lock().unwrap().grid_mut().scroll_viewport(lines);
+                        self.terminal
+                            .lock()
+                            .unwrap()
+                            .grid_mut()
+                            .scroll_viewport(lines);
                         self.redraw_pending = true;
                     }
                     return;
@@ -515,9 +566,21 @@ impl ApplicationHandler for App {
                 };
                 if let Some(position) = self.last_cursor_position {
                     if let Some(metrics) = self.font_metrics {
-                        let col = (position.x / metrics.cell_width as f64) as u16;
-                        let row = (position.y / metrics.cell_height as f64) as u16;
-                        let seq = encode_sgr_mouse(button, col, row, false);
+                        let (sgr_mouse, cols, rows) = {
+                            let term = self.terminal.lock().unwrap();
+                            (term.sgr_mouse(), term.grid().cols(), term.grid().rows())
+                        };
+                        let Some((col, row)) = mouse_cell_position(
+                            position.x,
+                            position.y,
+                            metrics.cell_width,
+                            metrics.cell_height,
+                            cols,
+                            rows,
+                        ) else {
+                            return;
+                        };
+                        let seq = encode_mouse_report(sgr_mouse, button, col, row, false);
                         if let Some(runtime) = &self.runtime {
                             let _ = runtime.send_input(seq);
                         }

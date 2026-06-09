@@ -330,6 +330,93 @@ fn encodes_sgr_mouse_wheel_down() {
 }
 
 #[test]
+fn encodes_x10_mouse_left_press() {
+    let result = encode_x10_mouse(0, 10, 5);
+    assert_eq!(result, b"\x1b[M +&");
+}
+
+#[test]
+fn encodes_x10_mouse_release_code() {
+    let result = encode_x10_mouse(3, 0, 0);
+    assert_eq!(result, b"\x1b[M#!!");
+}
+
+#[test]
+fn encodes_x10_mouse_clamps_button_and_coordinates_to_protocol_byte_limit() {
+    let result = encode_x10_mouse(250, 500, 500);
+    assert_eq!(result, vec![0x1b, b'[', b'M', 223, 255, 255]);
+}
+
+#[test]
+fn encodes_x10_mouse_reports_cells_up_to_222() {
+    let result = encode_x10_mouse(0, 222, 222);
+    assert_eq!(result, vec![0x1b, b'[', b'M', 32, 255, 255]);
+}
+
+#[test]
+fn chooses_sgr_mouse_encoding_when_enabled() {
+    let result = encode_mouse_report(true, 0, 10, 5, false);
+    assert_eq!(result, b"\x1b[<0;11;6M");
+}
+
+#[test]
+fn chooses_x10_mouse_encoding_when_sgr_disabled() {
+    let result = encode_mouse_report(false, 0, 10, 5, false);
+    assert_eq!(result, b"\x1b[M +&");
+}
+
+#[test]
+fn x10_mouse_release_uses_release_button_code() {
+    let result = encode_mouse_report(false, 0, 0, 0, true);
+    assert_eq!(result, b"\x1b[M#!!");
+}
+
+#[test]
+fn normal_mouse_reports_releases() {
+    assert!(should_report_mouse_input(terminal_core::MouseMode::Normal));
+}
+
+#[test]
+fn button_event_motion_requires_pressed_button() {
+    assert_eq!(
+        motion_report_button(terminal_core::MouseMode::ButtonEvent, None),
+        None
+    );
+    assert_eq!(
+        motion_report_button(terminal_core::MouseMode::ButtonEvent, Some(2)),
+        Some(2)
+    );
+}
+
+#[test]
+fn any_event_motion_uses_pressed_button_or_no_button_code() {
+    assert_eq!(
+        motion_report_button(terminal_core::MouseMode::AnyEvent, None),
+        Some(3)
+    );
+    assert_eq!(
+        motion_report_button(terminal_core::MouseMode::AnyEvent, Some(1)),
+        Some(1)
+    );
+}
+
+#[test]
+fn mouse_cell_position_clamps_to_grid_bounds() {
+    assert_eq!(
+        mouse_cell_position(999.0, 999.0, 8.0, 16.0, 80, 24),
+        Some((79, 23))
+    );
+}
+
+#[test]
+fn mouse_cell_position_clamps_negative_to_origin() {
+    assert_eq!(
+        mouse_cell_position(-5.0, -7.0, 8.0, 16.0, 80, 24),
+        Some((0, 0))
+    );
+}
+
+#[test]
 fn mouse_button_no_mods_left() {
     assert_eq!(mouse_button_with_mods(0, ModifiersState::empty(), false), 0);
 }

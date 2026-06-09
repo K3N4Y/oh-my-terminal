@@ -7,6 +7,7 @@ pub struct Screen {
     pub grid: Grid,
     pub styles: StyleTable,
     pub scrollback: ScrollbackBuffer,
+    scrollback_enabled: bool,
 }
 
 impl Screen {
@@ -15,7 +16,12 @@ impl Screen {
             grid: Grid::new(rows, cols),
             styles: StyleTable::new(64),
             scrollback: ScrollbackBuffer::new(10000, cols),
+            scrollback_enabled: true,
         }
+    }
+
+    pub(crate) fn disable_scrollback(&mut self) {
+        self.scrollback_enabled = false;
     }
 
     /// Set character and style_id on a cell at (row, col), managing ref counts.
@@ -106,7 +112,7 @@ impl Screen {
         let copy_cols = old_cols.min(new_cols);
 
         // 2. Move excess visible rows to scrollback if shrinking
-        if new_rows < old_rows {
+        if new_rows < old_rows && self.scrollback_enabled {
             for r in new_rows..old_rows {
                 if let Some(row) = self.grid.row(r) {
                     let mut cloned = Row::new(new_cols);
@@ -159,31 +165,34 @@ impl Screen {
         if n == 0 {
             return;
         }
-        // Capture the rows that will scroll off before the rotate
-        for r in top..top + n {
-            if let Some(row) = self.grid.row(r) {
-                let mut cloned = Row::new(self.grid.cols());
-                cloned.cells.clone_from(&row.cells);
-                cloned.styled = row.styled;
-                // Acquire style refs for the cloned row
-                if cloned.styled {
-                    for c in 0..self.grid.cols() {
-                        let sid = cloned.cells[c].style_id;
-                        if sid != 0 {
-                            self.styles.use_(sid);
+        if top == 0 && self.scrollback_enabled {
+            // Capture only rows that leave the top of the main screen. Rows
+            // discarded from a partial scroll region are not terminal history.
+            for r in top..top + n {
+                if let Some(row) = self.grid.row(r) {
+                    let mut cloned = Row::new(self.grid.cols());
+                    cloned.cells.clone_from(&row.cells);
+                    cloned.styled = row.styled;
+                    // Acquire style refs for the cloned row
+                    if cloned.styled {
+                        for c in 0..self.grid.cols() {
+                            let sid = cloned.cells[c].style_id;
+                            if sid != 0 {
+                                self.styles.use_(sid);
+                            }
                         }
                     }
+                    self.scrollback.push_row(cloned);
                 }
-                self.scrollback.push_row(cloned);
             }
+            self.scrollback.prune(&mut self.styles);
+            self.grid.set_max_viewport(self.scrollback.total_rows());
         }
-        self.scrollback.prune(&mut self.styles);
         self.grid.scroll_region_up(top, bottom, n);
         let clear_start = bottom + 1 - n;
         for r in clear_start..=bottom {
             self.clear_row(r);
         }
-        self.grid.set_max_viewport(self.scrollback.total_rows());
     }
 
     pub fn scroll_region_down(&mut self, top: usize, bottom: usize, n: usize) {
@@ -195,29 +204,10 @@ impl Screen {
         if n == 0 {
             return;
         }
-        // Capture rows from the bottom of region before rotate
-        for r in (bottom + 1 - n)..=bottom {
-            if let Some(row) = self.grid.row(r) {
-                let mut cloned = Row::new(self.grid.cols());
-                cloned.cells.clone_from(&row.cells);
-                cloned.styled = row.styled;
-                if cloned.styled {
-                    for c in 0..self.grid.cols() {
-                        let sid = cloned.cells[c].style_id;
-                        if sid != 0 {
-                            self.styles.use_(sid);
-                        }
-                    }
-                }
-                self.scrollback.push_row(cloned);
-            }
-        }
-        self.scrollback.prune(&mut self.styles);
         self.grid.scroll_region_down(top, bottom, n);
         for r in top..top + n {
             self.clear_row(r);
         }
-        self.grid.set_max_viewport(self.scrollback.total_rows());
     }
 
     pub fn insert_chars(&mut self, row: usize, col: usize, n: usize) {
@@ -264,5 +254,97 @@ impl Screen {
             return;
         }
         self.erase_range(row, row + 1, col, col + n);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_row(screen: &mut Screen, row: usize, text: &str) {
+        for (col, ch) in text.chars().enumerate() {
+            screen.set_cell_style(row, col, ch, 0);
+        }
+    }
+
+    fn screen_text(screen: &Screen) -> Vec<String> {
+        (0..screen.grid.rows())
+            .map(|row| {
+                (0..screen.grid.cols())
+                    .map(|col| screen.grid.cell(row, col).unwrap().character)
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn resize_with_scrollback_disabled_does_not_add_scrollback() {
+        let mut screen = Screen::new(4, 3);
+        screen.disable_scrollback();
+        write_row(&mut screen, 0, "111");
+        write_row(&mut screen, 1, "222");
+        write_row(&mut screen, 2, "333");
+        write_row(&mut screen, 3, "444");
+
+        screen.resize(2, 3);
+
+        assert_eq!(screen.scrollback.total_rows(), 0);
+        assert_eq!(screen_text(&screen), ["111", "222"]);
+    }
+
+    #[test]
+    fn scroll_region_up_from_nonzero_top_does_not_add_scrollback() {
+        let mut screen = Screen::new(4, 3);
+        write_row(&mut screen, 0, "111");
+        write_row(&mut screen, 1, "222");
+        write_row(&mut screen, 2, "333");
+        write_row(&mut screen, 3, "444");
+
+        screen.scroll_region_up(1, 2, 1);
+
+        assert_eq!(screen.scrollback.total_rows(), 0);
+        assert_eq!(screen_text(&screen), ["111", "333", "   ", "444"]);
+    }
+
+    #[test]
+    fn scroll_region_up_from_top_adds_scrollback() {
+        let mut screen = Screen::new(3, 3);
+        write_row(&mut screen, 0, "111");
+        write_row(&mut screen, 1, "222");
+        write_row(&mut screen, 2, "333");
+
+        screen.scroll_region_up(0, 2, 1);
+
+        assert_eq!(screen.scrollback.total_rows(), 1);
+        assert_eq!(screen.scrollback.cell(0, 0).unwrap().character, '1');
+        assert_eq!(screen_text(&screen), ["222", "333", "   "]);
+    }
+
+    #[test]
+    fn scroll_region_down_does_not_add_scrollback() {
+        let mut screen = Screen::new(4, 3);
+        write_row(&mut screen, 0, "111");
+        write_row(&mut screen, 1, "222");
+        write_row(&mut screen, 2, "333");
+        write_row(&mut screen, 3, "444");
+
+        screen.scroll_region_down(1, 2, 1);
+
+        assert_eq!(screen.scrollback.total_rows(), 0);
+        assert_eq!(screen_text(&screen), ["111", "   ", "222", "444"]);
+    }
+
+    #[test]
+    fn insert_line_semantics_do_not_add_scrollback() {
+        let mut screen = Screen::new(4, 3);
+        write_row(&mut screen, 0, "111");
+        write_row(&mut screen, 1, "222");
+        write_row(&mut screen, 2, "333");
+        write_row(&mut screen, 3, "444");
+
+        screen.scroll_region_down(0, 2, 1);
+
+        assert_eq!(screen.scrollback.total_rows(), 0);
+        assert_eq!(screen_text(&screen), ["   ", "111", "222", "444"]);
     }
 }

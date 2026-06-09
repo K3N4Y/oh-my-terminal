@@ -48,6 +48,13 @@ pub struct RasterizedGlyph {
     pub alpha: Vec<u8>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DirtyAtlasRegion {
+    pub atlas: AtlasEntry,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 struct CachedGlyph {
     atlas: AtlasEntry,
     width: u32,
@@ -70,11 +77,24 @@ pub struct FontSystem {
     metrics: FontMetrics,
     glyph_cache: HashMap<GlyphCacheKey, CachedGlyph>,
     atlas: AtlasAllocator,
+    atlas_width: u32,
+    atlas_height: u32,
     atlas_dirty: bool,
+    dirty_regions: Vec<DirtyAtlasRegion>,
+    replacement_key: GlyphCacheKey,
 }
 
 impl FontSystem {
     pub fn load_default(family: &str, pixel_size: f32) -> Result<Self, FontError> {
+        Self::load_default_with_atlas_size(family, pixel_size, 1024, 1024)
+    }
+
+    pub fn load_default_with_atlas_size(
+        family: &str,
+        pixel_size: f32,
+        atlas_width: u32,
+        atlas_height: u32,
+    ) -> Result<Self, FontError> {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
 
@@ -180,15 +200,29 @@ impl FontSystem {
             baseline,
         };
 
-        Ok(Self {
+        let replacement_key = GlyphCacheKey {
+            ch: '\u{fffd}',
+            style: GlyphStyle {
+                bold: false,
+                italic: false,
+            },
+        };
+
+        let mut fonts = Self {
             faces: [normal_face, bold_face, italic_face, bold_italic_face],
             scale_context,
             font_size: pixel_size,
             metrics,
             glyph_cache: HashMap::new(),
-            atlas: AtlasAllocator::new(1024, 1024),
+            atlas: AtlasAllocator::new(atlas_width, atlas_height),
+            atlas_width,
+            atlas_height,
             atlas_dirty: false,
-        })
+            dirty_regions: Vec::new(),
+            replacement_key,
+        };
+        fonts.ensure_replacement_glyph()?;
+        Ok(fonts)
     }
 
     pub fn metrics(&self) -> &FontMetrics {
@@ -196,13 +230,22 @@ impl FontSystem {
     }
 
     pub fn atlas_size(&self) -> (u32, u32) {
-        (1024, 1024)
+        (self.atlas_width, self.atlas_height)
     }
 
     pub fn take_atlas_dirty(&mut self) -> bool {
         let dirty = self.atlas_dirty;
         self.atlas_dirty = false;
+        // Legacy full-atlas callers rebuild from the glyph cache, so they do not need
+        // retained incremental regions. Drop them here to avoid unbounded growth when
+        // a caller has not migrated to `take_atlas_dirty_regions` yet.
+        self.dirty_regions.clear();
         dirty
+    }
+
+    pub fn take_atlas_dirty_regions(&mut self) -> Vec<DirtyAtlasRegion> {
+        self.atlas_dirty = false;
+        std::mem::take(&mut self.dirty_regions)
     }
 
     pub fn atlas_pixels(&self) -> Vec<u8> {
@@ -247,6 +290,40 @@ impl FontSystem {
             });
         }
 
+        match self.rasterize_uncached(ch, style, key) {
+            Ok(glyph) => Ok(glyph),
+            Err(FontError::AtlasFull) => self.cache_and_return_replacement(key),
+            Err(FontError::RasterizationFailed) => self.cache_and_return_replacement(key),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn ensure_replacement_glyph(&mut self) -> Result<(), FontError> {
+        if self.glyph_cache.contains_key(&self.replacement_key) {
+            return Ok(());
+        }
+
+        match self.rasterize_uncached('\u{fffd}', self.replacement_key.style, self.replacement_key)
+        {
+            Ok(_) => Ok(()),
+            Err(FontError::RasterizationFailed) => {
+                self.replacement_key = GlyphCacheKey {
+                    ch: '?',
+                    style: self.replacement_key.style,
+                };
+                self.rasterize_uncached('?', self.replacement_key.style, self.replacement_key)
+                    .map(|_| ())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn rasterize_uncached(
+        &mut self,
+        ch: char,
+        style: GlyphStyle,
+        key: GlyphCacheKey,
+    ) -> Result<RasterizedGlyph, FontError> {
         let face = self.face_for_style(style).clone();
         let font_ref =
             FontRef::from_index(&face.data, face.index).ok_or(FontError::FontReadError)?;
@@ -278,19 +355,20 @@ impl FontSystem {
             .ok_or(FontError::AtlasFull)?;
 
         let alpha = image.data;
-
-        self.glyph_cache.insert(
-            key,
-            CachedGlyph {
-                atlas,
-                width,
-                height,
-                left,
-                top,
-                alpha: alpha.clone(),
-            },
-        );
+        let cached = CachedGlyph {
+            atlas,
+            width,
+            height,
+            left,
+            top,
+            alpha: alpha.clone(),
+        };
+        self.glyph_cache.insert(key, cached);
         self.atlas_dirty = true;
+        self.dirty_regions.push(DirtyAtlasRegion {
+            atlas,
+            pixels: alpha.clone(),
+        });
 
         Ok(RasterizedGlyph {
             atlas,
@@ -299,6 +377,29 @@ impl FontSystem {
             left,
             top,
             alpha,
+        })
+    }
+
+    fn cache_and_return_replacement(
+        &mut self,
+        requested_key: GlyphCacheKey,
+    ) -> Result<RasterizedGlyph, FontError> {
+        self.ensure_replacement_glyph()?;
+        let replacement = self
+            .glyph_cache
+            .get(&self.replacement_key)
+            .cloned()
+            .ok_or(FontError::RasterizationFailed)?;
+
+        self.glyph_cache.insert(requested_key, replacement.clone());
+
+        Ok(RasterizedGlyph {
+            atlas: replacement.atlas,
+            width: replacement.width,
+            height: replacement.height,
+            left: replacement.left,
+            top: replacement.top,
+            alpha: replacement.alpha,
         })
     }
 

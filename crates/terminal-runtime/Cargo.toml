@@ -11,4 +11,3 @@ libc = "0.2.186"
 terminal-core = { version = "0.1.0", path = "../terminal-core" }
 terminal-pty = { version = "0.1.0", path = "../terminal-pty" }
 thiserror = "2.0.18"
-tracing = "0.1.44"

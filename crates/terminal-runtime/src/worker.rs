@@ -32,10 +32,6 @@ impl<T: PtyTransport> PtyTransport for SharedTransport<T> {
         self.0.lock().unwrap().try_read(buf)
     }
 
-    fn is_readable(&self) -> std::io::Result<bool> {
-        self.0.lock().unwrap().is_readable()
-    }
-
     fn mark_shutdown(&self) {
         self.0.lock().unwrap().mark_shutdown()
     }
@@ -145,14 +141,8 @@ fn reader_loop<T: PtyTransport>(
                     }
                     // Enqueue the redraw signal before the host events so a burst of OSC
                     // events can't starve it out of the bounded channel and freeze the view.
-                    if should_redraw {
-                        match event_tx.try_send(RuntimeEvent::OutputProcessed) {
-                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => break,
-                            _ => {}
-                        }
-                    }
-                    for event in events {
-                        let _ = event_tx.try_send(RuntimeEvent::Terminal(event));
+                    if !send_runtime_events(&event_tx, &shutdown_rx, should_redraw, events) {
+                        break;
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -195,20 +185,55 @@ fn reader_loop<T: PtyTransport>(
                 }
                 // Enqueue the redraw signal before the host events so a burst of OSC
                 // events can't starve it out of the bounded channel and freeze the view.
-                if should_redraw {
-                    match event_tx.try_send(RuntimeEvent::OutputProcessed) {
-                        Err(crossbeam_channel::TrySendError::Disconnected(_)) => break,
-                        _ => {}
-                    }
-                }
-                for event in events {
-                    let _ = event_tx.try_send(RuntimeEvent::Terminal(event));
+                if !send_runtime_events(&event_tx, &shutdown_rx, should_redraw, events) {
+                    break;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(_) => break,
+        }
+    }
+}
+
+fn send_runtime_events(
+    event_tx: &Sender<RuntimeEvent>,
+    shutdown_rx: &Receiver<()>,
+    should_redraw: bool,
+    events: Vec<terminal_core::TerminalEvent>,
+) -> bool {
+    if should_redraw {
+        match event_tx.try_send(RuntimeEvent::OutputProcessed) {
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => return false,
+            _ => {}
+        }
+    }
+
+    for event in events {
+        if !send_runtime_event(event_tx, shutdown_rx, RuntimeEvent::Terminal(event)) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn send_runtime_event(
+    event_tx: &Sender<RuntimeEvent>,
+    shutdown_rx: &Receiver<()>,
+    mut event: RuntimeEvent,
+) -> bool {
+    loop {
+        match event_tx.send_timeout(event, Duration::from_millis(50)) {
+            Ok(()) => return true,
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+            Err(crossbeam_channel::SendTimeoutError::Timeout(returned_event)) => {
+                if shutdown_rx.try_recv().is_ok() {
+                    return false;
+                }
+                event = returned_event;
+            }
         }
     }
 }

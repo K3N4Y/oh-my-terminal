@@ -149,6 +149,83 @@ fn sgr_background_and_reset() {
 }
 
 #[test]
+fn sgr_reset_codes_clear_only_targeted_attributes() {
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process(b"[1;3;4;7mA[22mB[23mC[24;27mD");
+
+    let style_a = terminal.style(terminal.grid().cell(0, 0).unwrap().style_id);
+    assert!(style_a.attributes.contains(terminal_core::Attributes::BOLD));
+    assert!(
+        style_a
+            .attributes
+            .contains(terminal_core::Attributes::ITALIC)
+    );
+    assert!(
+        style_a
+            .attributes
+            .contains(terminal_core::Attributes::UNDERLINE)
+    );
+    assert!(
+        style_a
+            .attributes
+            .contains(terminal_core::Attributes::INVERSE)
+    );
+
+    let style_b = terminal.style(terminal.grid().cell(0, 1).unwrap().style_id);
+    assert!(!style_b.attributes.contains(terminal_core::Attributes::BOLD));
+    assert!(
+        style_b
+            .attributes
+            .contains(terminal_core::Attributes::ITALIC)
+    );
+    assert!(
+        style_b
+            .attributes
+            .contains(terminal_core::Attributes::UNDERLINE)
+    );
+    assert!(
+        style_b
+            .attributes
+            .contains(terminal_core::Attributes::INVERSE)
+    );
+
+    let style_c = terminal.style(terminal.grid().cell(0, 2).unwrap().style_id);
+    assert!(!style_c.attributes.contains(terminal_core::Attributes::BOLD));
+    assert!(
+        !style_c
+            .attributes
+            .contains(terminal_core::Attributes::ITALIC)
+    );
+    assert!(
+        style_c
+            .attributes
+            .contains(terminal_core::Attributes::UNDERLINE)
+    );
+    assert!(
+        style_c
+            .attributes
+            .contains(terminal_core::Attributes::INVERSE)
+    );
+
+    let style_d = terminal.style(terminal.grid().cell(0, 3).unwrap().style_id);
+    assert!(style_d.attributes.is_empty());
+}
+
+#[test]
+fn sgr_bright_foreground_and_background_colors_are_preserved() {
+    let mut terminal = Terminal::new(1, 2);
+    terminal.process(b"[90;100mA[97;107mB");
+
+    let style_a = terminal.style(terminal.grid().cell(0, 0).unwrap().style_id);
+    assert_eq!(style_a.foreground, Color::Indexed(8));
+    assert_eq!(style_a.background, Color::Indexed(8));
+
+    let style_b = terminal.style(terminal.grid().cell(0, 1).unwrap().style_id);
+    assert_eq!(style_b.foreground, Color::Indexed(15));
+    assert_eq!(style_b.background, Color::Indexed(15));
+}
+
+#[test]
 fn save_and_restore_cursor() {
     let mut terminal = Terminal::new(3, 3);
     terminal.process(b"ab\x1b[s\x1b[2;2Hcd\x1b[uX");
@@ -255,6 +332,25 @@ fn resize_while_in_alt_screen_preserves_both_grids() {
     terminal.process(b"\x1b[?1049l");
     assert_eq!(terminal.grid().rows(), 3);
     assert_eq!(terminal.grid().cols(), 4);
+}
+
+#[test]
+fn scroll_margins_home_cursor_when_origin_mode_is_off() {
+    let mut terminal = Terminal::new(5, 3);
+    terminal.process(b"[5;3HX");
+    terminal.process(b"[2;4rY");
+
+    assert_eq!(terminal.text(), ["Y  ", "   ", "   ", "   ", "  X"]);
+}
+
+#[test]
+fn scroll_margins_home_cursor_to_scroll_top_when_origin_mode_is_on() {
+    let mut terminal = Terminal::new(5, 3);
+    terminal.process(b"[5;3HX");
+    terminal.process(b"[?6h");
+    terminal.process(b"[2;4rY");
+
+    assert_eq!(terminal.text(), ["   ", "Y  ", "   ", "   ", "  X"]);
 }
 
 #[test]
@@ -475,7 +571,9 @@ fn margins_reset_on_resize() {
     terminal.process(b"111\n222\n333\n444\n555\n666\n777\n888\n999\naaa\nbbb");
     assert_eq!(
         terminal.text(),
-        ["222", "333", "444", "555", "666", "777", "888", "999", "aaa", "bbb"]
+        [
+            "222", "333", "444", "555", "666", "777", "888", "999", "aaa", "bbb"
+        ]
     );
 }
 
@@ -785,16 +883,18 @@ fn emoji_wide_character_occupies_two_cells() {
     terminal.process("\u{1f600}".as_bytes()); // 😀 has width 2
     terminal.process(b"ab");
     let grid = terminal.grid();
-    assert!(grid
-        .cell(0, 0)
-        .unwrap()
-        .flags
-        .contains(terminal_core::cell::CellFlags::WIDE));
-    assert!(grid
-        .cell(0, 1)
-        .unwrap()
-        .flags
-        .contains(terminal_core::cell::CellFlags::WIDE_SPACER_TAIL));
+    assert!(
+        grid.cell(0, 0)
+            .unwrap()
+            .flags
+            .contains(terminal_core::cell::CellFlags::WIDE)
+    );
+    assert!(
+        grid.cell(0, 1)
+            .unwrap()
+            .flags
+            .contains(terminal_core::cell::CellFlags::WIDE_SPACER_TAIL)
+    );
     assert_eq!(grid.cell(0, 2).unwrap().character, 'a');
 }
 
@@ -828,16 +928,18 @@ fn grapheme_cluster_treated_as_single_unit() {
     terminal.process("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}".as_bytes());
     terminal.process(b"ab");
     let grid = terminal.grid();
-    assert!(grid
-        .cell(0, 0)
-        .unwrap()
-        .flags
-        .contains(terminal_core::cell::CellFlags::WIDE));
-    assert!(grid
-        .cell(0, 1)
-        .unwrap()
-        .flags
-        .contains(terminal_core::cell::CellFlags::WIDE_SPACER_TAIL));
+    assert!(
+        grid.cell(0, 0)
+            .unwrap()
+            .flags
+            .contains(terminal_core::cell::CellFlags::WIDE)
+    );
+    assert!(
+        grid.cell(0, 1)
+            .unwrap()
+            .flags
+            .contains(terminal_core::cell::CellFlags::WIDE_SPACER_TAIL)
+    );
     assert_eq!(grid.cell(0, 2).unwrap().character, 'a');
 }
 
@@ -972,6 +1074,19 @@ fn dcs_payload_is_consumed_until_st_bel_and_not_printed() {
 }
 
 #[test]
+fn all_string_control_payloads_are_consumed_until_bel_or_st() {
+    for introducer in [b'P', b'X', b'^', b'_'] {
+        let mut terminal = Terminal::new(1, 12);
+        terminal.process(&[b'A', 0x1b, introducer]);
+        terminal.process(b"ignored\x07B");
+        terminal.process(&[0x1b, introducer]);
+        terminal.process(b"ignored\x1b\\C");
+
+        assert_eq!(terminal.text(), ["ABC         "]);
+    }
+}
+
+#[test]
 fn string_controls_split_across_process_calls_are_reassembled() {
     for introducer in [b'P', b'X', b'^', b'_'] {
         let mut terminal = Terminal::new(1, 12);
@@ -991,8 +1106,6 @@ fn string_controls_split_across_process_calls_are_reassembled() {
         );
     }
 }
-
-
 #[test]
 fn oversized_unterminated_string_control_discards_until_terminator_without_leaking() {
     let mut terminal = Terminal::new(1, 12);
@@ -1016,4 +1129,17 @@ fn ris_clears_title_and_working_directory() {
     terminal.process(b"\x1bc"); // RIS
     assert_eq!(terminal.title(), None);
     assert_eq!(terminal.working_directory(), None);
+}
+
+#[test]
+fn alternate_screen_scroll_does_not_add_scrollback() {
+    let mut terminal = Terminal::new(2, 3);
+    terminal.process(b"main");
+    assert_eq!(terminal.scrollback().total_rows(), 0);
+
+    terminal.process(b"\x1b[?1049h");
+    terminal.process(b"111\n222\n333");
+
+    assert_eq!(terminal.scrollback().total_rows(), 0);
+    assert_eq!(terminal.text(), ["222", "333"]);
 }

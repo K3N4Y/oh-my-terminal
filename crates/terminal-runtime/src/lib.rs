@@ -15,7 +15,6 @@ use terminal_pty::{PtyChild, PtySession};
 
 pub trait PtyTransport: Read + Write + Send {
     fn try_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
-    fn is_readable(&self) -> std::io::Result<bool>;
     fn mark_shutdown(&self);
     #[cfg(target_os = "linux")]
     fn as_raw_fd(&self) -> RawFd;
@@ -39,22 +38,6 @@ impl PtyTransport for std::fs::File {
             return Err(std::io::Error::last_os_error());
         }
         self.read(buf)
-    }
-
-    fn is_readable(&self) -> std::io::Result<bool> {
-        let mut pollfd = libc::pollfd {
-            fd: AsRawFd::as_raw_fd(self),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ret = unsafe { libc::poll(&mut pollfd, 1, 0) };
-        if ret == 0 {
-            Ok(false)
-        } else if ret > 0 {
-            Ok(true)
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
     }
 
     fn mark_shutdown(&self) {}
@@ -180,25 +163,6 @@ impl PtyTransport for ShutdownFile {
         self.file.read(buf)
     }
 
-    fn is_readable(&self) -> std::io::Result<bool> {
-        if self.shutdown.load(Ordering::SeqCst) {
-            return Ok(false);
-        }
-        let mut pollfd = libc::pollfd {
-            fd: AsRawFd::as_raw_fd(&self.file),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ret = unsafe { libc::poll(&mut pollfd, 1, 0) };
-        if ret == 0 {
-            Ok(false)
-        } else if ret > 0 {
-            Ok(true)
-        } else {
-            Err(std::io::Error::last_os_error())
-        }
-    }
-
     fn mark_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
     }
@@ -239,10 +203,6 @@ impl<T: Read + Write + Send> PtyTransport for TestAdapter<T> {
             return Ok(0);
         }
         self.inner.read(buf)
-    }
-
-    fn is_readable(&self) -> std::io::Result<bool> {
-        Ok(!self.shutdown.load(Ordering::SeqCst))
     }
 
     fn mark_shutdown(&self) {
@@ -396,28 +356,7 @@ impl Runtime {
     }
 
     pub fn signal_shutdown(&mut self) {
-        if let Some(f) = self.transport_shutdown.take() {
-            f();
-        }
-
-        #[cfg(target_os = "linux")]
-        if let Some(child) = self.pty_child.take() {
-            let _ = child.terminate();
-        }
-
-        #[cfg(target_os = "linux")]
-        if let Some(fd) = self.shutdown_fd.take() {
-            let val: u64 = 1;
-            unsafe {
-                libc::write(fd, &val as *const _ as *const libc::c_void, 8);
-            }
-            unsafe {
-                libc::close(fd);
-            }
-        }
-
-        let _ = self.shutdown_tx.try_send(());
-        self.input_tx.take();
+        self.signal_workers();
     }
 
     pub fn shutdown(&mut self) -> Result<(), RuntimeError> {
@@ -425,6 +364,16 @@ impl Runtime {
             return Ok(());
         }
 
+        self.signal_workers();
+
+        for handle in self.joins.drain(..) {
+            let _ = handle.join();
+        }
+
+        Ok(())
+    }
+
+    fn signal_workers(&mut self) {
         if let Some(f) = self.transport_shutdown.take() {
             f();
         }
@@ -447,12 +396,6 @@ impl Runtime {
 
         let _ = self.shutdown_tx.try_send(());
         self.input_tx.take();
-
-        for handle in self.joins.drain(..) {
-            let _ = handle.join();
-        }
-
-        Ok(())
     }
 }
 

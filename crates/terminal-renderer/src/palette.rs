@@ -58,9 +58,9 @@ impl TerminalPalette {
     /// Nord theme defaults. Returns the full TerminalPalette.
     pub fn nord() -> Self {
         Self::new(
-            hex_to_rgba("#D8DEE9"),  // foreground
-            hex_to_rgba("#2E3440"),  // background
-            hex_to_rgba("#81A1C1"),   // cursor
+            hex_to_rgba("#D8DEE9"), // foreground
+            hex_to_rgba("#2E3440"), // background
+            hex_to_rgba("#81A1C1"), // cursor
             &[
                 "#3B4252", // black
                 "#BF616A", // red

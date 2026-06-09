@@ -10,7 +10,8 @@ fn renderer_api_is_stable(
     window: std::sync::Arc<winit::window::Window>,
     size: winit::dpi::PhysicalSize<u32>,
 ) {
-    let mut renderer = pollster::block_on(Renderer::new(window, size, [0.0, 0.0, 0.0, 1.0])).unwrap();
+    let mut renderer =
+        pollster::block_on(Renderer::new(window, size, [0.0, 0.0, 0.0, 1.0])).unwrap();
     renderer.resize(size);
     renderer.upload_atlas(&[]);
     renderer.render(&PreparedFrame::default()).unwrap();
