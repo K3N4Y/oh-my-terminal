@@ -1,3 +1,4 @@
+use crate::cell::Cell;
 use crate::grid::Row;
 
 const PAGE_ROWS: usize = 256;
@@ -69,6 +70,43 @@ impl ScrollbackBuffer {
                 }
                 drop(Box::from_raw(old_head));
                 self.total_rows = self.total_rows.saturating_sub(removed);
+            }
+        }
+    }
+
+    pub fn cell(&self, row_idx: usize, col: usize) -> Option<&Cell> {
+        if row_idx >= self.total_rows || col >= self.cols {
+            return None;
+        }
+        unsafe {
+            let mut page = self.head;
+            let mut offset = row_idx;
+            while !page.is_null() {
+                let p = &*page;
+                if offset < p.rows.len() {
+                    return Some(&p.rows[offset].cells[col]);
+                }
+                offset -= p.rows.len();
+                page = p.next;
+            }
+        }
+        None
+    }
+
+    pub fn resize_cols(&mut self, new_cols: usize, old_cols: usize) {
+        self.cols = new_cols;
+        let copy_cols = old_cols.min(new_cols);
+        unsafe {
+            let mut page = self.head;
+            while !page.is_null() {
+                let p = &mut *page;
+                for row in &mut p.rows {
+                    let mut new_row = Row::new(new_cols);
+                    new_row.cells[..copy_cols].clone_from_slice(&row.cells[..copy_cols]);
+                    new_row.styled = row.styled;
+                    *row = new_row;
+                }
+                page = p.next;
             }
         }
     }
@@ -187,5 +225,47 @@ mod tests {
             let head = &*sb.head;
             assert!(head.prev.is_null());
         }
+    }
+
+    #[test]
+    fn cell_returns_correct_row() {
+        let mut sb = ScrollbackBuffer::new(10000, 80);
+        let mut row = Row::new(80);
+        row.cells[3].character = 'A';
+        row.cells[79].character = 'Z';
+        sb.push_row(row);
+        assert_eq!(sb.cell(0, 3).unwrap().character, 'A');
+        assert_eq!(sb.cell(0, 79).unwrap().character, 'Z');
+    }
+
+    #[test]
+    fn cell_returns_none_for_out_of_bounds() {
+        let mut sb = ScrollbackBuffer::new(10000, 80);
+        sb.push_row(Row::new(80));
+        assert!(sb.cell(1, 0).is_none());
+        assert!(sb.cell(0, 80).is_none());
+    }
+
+    #[test]
+    fn resize_cols_truncates() {
+        let mut sb = ScrollbackBuffer::new(10000, 80);
+        let mut row = Row::new(80);
+        row.cells[5].character = 'X';
+        row.cells[79].character = 'Z';
+        sb.push_row(row);
+        sb.resize_cols(40, 80);
+        assert_eq!(sb.cell(0, 5).unwrap().character, 'X');
+        assert!(sb.cell(0, 40).is_none()); // truncated
+    }
+
+    #[test]
+    fn resize_cols_expands() {
+        let mut sb = ScrollbackBuffer::new(10000, 40);
+        let mut row = Row::new(40);
+        row.cells[10].character = 'Y';
+        sb.push_row(row);
+        sb.resize_cols(80, 40);
+        assert_eq!(sb.cell(0, 10).unwrap().character, 'Y');
+        assert_eq!(sb.cell(0, 79).unwrap().character, ' '); // expanded with spaces
     }
 }
