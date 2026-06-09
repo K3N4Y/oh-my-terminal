@@ -94,14 +94,21 @@ fn reader_loop<T: PtyTransport>(
                     if pollfds[1].revents & libc::POLLIN != 0 {
                         break;
                     }
-                    if pollfds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                    if pollfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLRDHUP) != 0 {
                         break;
                     }
                     if pollfds[0].revents & libc::POLLIN == 0 {
                         continue;
                     }
                 }
-                _ => break,
+                0 => continue,
+                _ => {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                }
             }
 
             match transport.try_read(&mut buf) {
