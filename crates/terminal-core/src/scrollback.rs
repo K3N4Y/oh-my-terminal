@@ -1,5 +1,6 @@
 use crate::cell::Cell;
 use crate::grid::Row;
+use crate::style::StyleTable;
 
 const PAGE_ROWS: usize = 256;
 
@@ -50,18 +51,25 @@ impl ScrollbackBuffer {
             }
             (*self.tail).rows.push(row);
             self.total_rows += 1;
-            if self.total_rows > self.max_rows {
-                self.prune();
-            }
         }
     }
 
-    pub fn prune(&mut self) {
+    pub fn prune(&mut self, styles: &mut StyleTable) {
         unsafe {
             while self.total_rows > self.max_rows && !self.head.is_null() {
                 let old_head = self.head;
                 let page = &mut *old_head;
                 let removed = page.rows.len();
+                // Release style refs
+                for row in &page.rows {
+                    if row.styled {
+                        for cell in &row.cells {
+                            if cell.style_id != 0 {
+                                styles.release(cell.style_id);
+                            }
+                        }
+                    }
+                }
                 self.head = page.next;
                 if !self.head.is_null() {
                     (*self.head).prev = std::ptr::null_mut();
@@ -197,29 +205,31 @@ mod tests {
 
     #[test]
     fn prune_removes_oldest_page_when_over_max() {
-        let mut sb = ScrollbackBuffer::new(2, 80); // max 2 rows
+        let mut sb = ScrollbackBuffer::new(2, 80);
         for _ in 0..3 {
             sb.push_row(Row::new(80));
         }
-        // After 3 pushes with max=2, oldest page should be pruned
+        let mut styles = StyleTable::new(64);
+        sb.prune(&mut styles);
         assert!(sb.total_rows() <= 2);
     }
 
     #[test]
     fn prune_handles_empty_buffer() {
         let mut sb = ScrollbackBuffer::new(10000, 80);
-        sb.prune();
+        let mut styles = StyleTable::new(64);
+        sb.prune(&mut styles);
         assert_eq!(sb.total_rows(), 0);
     }
 
     #[test]
     fn prune_drops_entire_head_page() {
-        let mut sb = ScrollbackBuffer::new(PAGE_ROWS - 1, 80); // max < 1 page
-        // Push enough rows to create 2 pages so pruning leaves at least one page
+        let mut sb = ScrollbackBuffer::new(PAGE_ROWS - 1, 80);
         for _ in 0..PAGE_ROWS + 1 {
             sb.push_row(Row::new(80));
         }
-        // After filling beyond max, pruning should drop the head page entirely
+        let mut styles = StyleTable::new(64);
+        sb.prune(&mut styles);
         assert!(sb.total_rows() < PAGE_ROWS);
         unsafe {
             let head = &*sb.head;

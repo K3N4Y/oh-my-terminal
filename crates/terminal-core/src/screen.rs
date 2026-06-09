@@ -89,17 +89,44 @@ impl Screen {
         }
     }
 
-    /// Resize the grid, balancing ref-counts via use_/release pairs.
+    /// Resize the grid, preserving scrollback and balancing style ref-counts.
     /// Overlapping cells: use_ on new + release on old = net zero.
     /// Truncated cells: release only.
+    /// Excess visible rows on shrink: moved to scrollback with style refs acquired.
     pub fn resize(&mut self, new_rows: usize, new_cols: usize) {
         let old_rows = self.grid.rows();
         let old_cols = self.grid.cols();
 
+        // 1. Resize scrollback columns
+        if new_cols != old_cols {
+            self.scrollback.resize_cols(new_cols, old_cols);
+        }
+
         let copy_rows = old_rows.min(new_rows);
         let copy_cols = old_cols.min(new_cols);
 
-        // use_ for all cells being copied to the new grid
+        // 2. Move excess visible rows to scrollback if shrinking
+        if new_rows < old_rows {
+            for r in new_rows..old_rows {
+                if let Some(row) = self.grid.row(r) {
+                    let mut cloned = Row::new(new_cols);
+                    cloned.cells[..copy_cols].clone_from_slice(&row.cells[..copy_cols]);
+                    cloned.styled = row.styled;
+                    if cloned.styled {
+                        for c in 0..copy_cols {
+                            let sid = cloned.cells[c].style_id;
+                            if sid != 0 {
+                                self.styles.use_(sid);
+                            }
+                        }
+                    }
+                    self.scrollback.push_row(cloned);
+                }
+            }
+            self.scrollback.prune(&mut self.styles);
+        }
+
+        // 3. use_ for all cells being copied to the new grid
         for r in 0..copy_rows {
             if let Some(row) = self.grid.row(r) {
                 for c in 0..copy_cols {
@@ -108,7 +135,7 @@ impl Screen {
             }
         }
 
-        // Release old cells (balances use_ for overlap, releases truncated)
+        // 4. Release old cells
         for r in 0..old_rows {
             if let Some(row) = self.grid.row(r)
                 && row.styled
@@ -120,6 +147,7 @@ impl Screen {
         }
 
         self.grid.resize(new_rows, new_cols);
+        self.grid.set_max_viewport(self.scrollback.total_rows());
     }
 
     pub fn scroll_region_up(&mut self, top: usize, bottom: usize, n: usize) {
@@ -149,6 +177,7 @@ impl Screen {
                 self.scrollback.push_row(cloned);
             }
         }
+        self.scrollback.prune(&mut self.styles);
         self.grid.scroll_region_up(top, bottom, n);
         let clear_start = bottom + 1 - n;
         for r in clear_start..=bottom {
@@ -183,6 +212,7 @@ impl Screen {
                 self.scrollback.push_row(cloned);
             }
         }
+        self.scrollback.prune(&mut self.styles);
         self.grid.scroll_region_down(top, bottom, n);
         for r in top..top + n {
             self.clear_row(r);
