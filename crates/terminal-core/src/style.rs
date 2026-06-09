@@ -44,7 +44,7 @@ fn hash_color<H: Hasher>(color: &Color, state: &mut H) {
 
 struct StyleEntry {
     style: Style,
-    ref_count: u16,
+    ref_count: u32,
     bucket: usize,
     psl: u8,
 }

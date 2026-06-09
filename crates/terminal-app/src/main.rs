@@ -422,7 +422,7 @@ impl ApplicationHandler for App {
                         }
                     };
                     if lines != 0 {
-                        self.terminal.lock().unwrap().grid_mut().scroll_viewport(-lines);
+                        self.terminal.lock().unwrap().grid_mut().scroll_viewport(lines);
                         self.redraw_pending = true;
                     }
                     return;
