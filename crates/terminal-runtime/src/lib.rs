@@ -260,6 +260,8 @@ pub struct Runtime {
     transport_shutdown: Option<Box<dyn Fn() + Send>>,
     #[cfg(target_os = "linux")]
     pty_child: Option<PtyChild>,
+    #[cfg(target_os = "linux")]
+    shutdown_fd: Option<std::os::fd::RawFd>,
 }
 
 impl Runtime {
@@ -276,9 +278,13 @@ impl Runtime {
         let (input_tx, input_rx) = bounded(config.input_capacity);
         let (shutdown_tx, shutdown_rx) = bounded(1);
 
+        #[cfg(target_os = "linux")]
+        let eventfd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK) };
+
         let pty_child = pty.child();
 
         let (reader_transport, reader_shutdown) = ShutdownFile::new(reader_file);
+        #[cfg(target_os = "linux")]
         let reader_handle = worker::spawn_reader(
             reader_transport,
             terminal,
@@ -286,7 +292,16 @@ impl Runtime {
             input_tx.clone(),
             shutdown_rx.clone(),
             &config,
-            None,
+            Some(eventfd),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let reader_handle = worker::spawn_reader(
+            reader_transport,
+            terminal,
+            event_tx.clone(),
+            input_tx.clone(),
+            shutdown_rx.clone(),
+            &config,
         );
         let writer_handle = worker::spawn_writer(writer_file, input_rx);
 
@@ -313,6 +328,8 @@ impl Runtime {
             joins: vec![reader_handle, writer_handle, monitor_handle],
             transport_shutdown: Some(transport_shutdown),
             pty_child: Some(pty_child),
+            #[cfg(target_os = "linux")]
+            shutdown_fd: Some(eventfd),
         })
     }
 
@@ -340,6 +357,7 @@ impl Runtime {
         let (input_tx, input_rx) = bounded(config.input_capacity);
         let (shutdown_tx, shutdown_rx) = bounded(1);
 
+        #[cfg(target_os = "linux")]
         let reader_handle = worker::spawn_reader(
             reader_transport,
             terminal,
@@ -348,6 +366,15 @@ impl Runtime {
             shutdown_rx.clone(),
             &config,
             None,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let reader_handle = worker::spawn_reader(
+            reader_transport,
+            terminal,
+            event_tx,
+            input_tx.clone(),
+            shutdown_rx.clone(),
+            &config,
         );
         let writer_handle = worker::spawn_writer(writer_transport, input_rx);
 
@@ -359,6 +386,8 @@ impl Runtime {
             transport_shutdown: Some(transport_shutdown),
             #[cfg(target_os = "linux")]
             pty_child: None,
+            #[cfg(target_os = "linux")]
+            shutdown_fd: None,
         }
     }
 
@@ -387,6 +416,13 @@ impl Runtime {
             let _ = child.terminate();
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = self.shutdown_fd.take() {
+            let val: u64 = 1;
+            unsafe { libc::write(fd, &val as *const _ as *const libc::c_void, 8); }
+            unsafe { libc::close(fd); }
+        }
+
         let _ = self.shutdown_tx.try_send(());
         self.input_tx.take();
     }
@@ -403,6 +439,13 @@ impl Runtime {
         #[cfg(target_os = "linux")]
         if let Some(child) = self.pty_child.take() {
             let _ = child.terminate();
+        }
+
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = self.shutdown_fd.take() {
+            let val: u64 = 1;
+            unsafe { libc::write(fd, &val as *const _ as *const libc::c_void, 8); }
+            unsafe { libc::close(fd); }
         }
 
         let _ = self.shutdown_tx.try_send(());
