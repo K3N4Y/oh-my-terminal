@@ -1,6 +1,8 @@
 use terminal_core::{Color, Terminal};
 use terminal_font::FontSystem;
 
+use crate::palette::TerminalPalette;
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct BackgroundInstance {
@@ -29,14 +31,16 @@ pub struct PreparedFrame {
 
 pub struct FrameBuilder {
     fonts: FontSystem,
+    palette: TerminalPalette,
     backgrounds: Vec<BackgroundInstance>,
     glyphs: Vec<GlyphInstance>,
 }
 
 impl FrameBuilder {
-    pub fn new(fonts: FontSystem) -> Self {
+    pub fn new(fonts: FontSystem, palette: TerminalPalette) -> Self {
         Self {
             fonts,
+            palette,
             backgrounds: Vec::new(),
             glyphs: Vec::new(),
         }
@@ -85,7 +89,7 @@ impl FrameBuilder {
         let cell_h = metrics.cell_height;
         let baseline = metrics.baseline;
 
-        let default_bg = resolve_color(&Color::Default, false);
+        let default_bg = self.resolve_color(&Color::Default, false);
         let (atlas_w, atlas_h) = self.fonts.atlas_size();
         let atlas_w = atlas_w as f32;
         let atlas_h = atlas_h as f32;
@@ -105,7 +109,7 @@ impl FrameBuilder {
                     None => continue,
                 };
                 let style = terminal.style(cell.style_id);
-                let (fg_color, bg_color) = resolve_cell_colors(style);
+                let (fg_color, bg_color) = self.resolve_cell_colors(style);
                 let cell_x = col as f32 * cell_w;
                 let cell_y = row as f32 * cell_h;
 
@@ -160,7 +164,7 @@ impl FrameBuilder {
         let cursor = terminal.cursor();
         let cursor_visible_row = cursor.row;
         let cursor_instance = if cursor.visible && cursor_visible_row < total_rows {
-            let cursor_color = [0.9, 0.9, 0.9, 1.0];
+            let cursor_color = self.palette.cursor;
             Some(BackgroundInstance {
                 position: [cursor.col as f32 * cell_w, cursor_visible_row as f32 * cell_h],
                 size: [cell_w, cell_h],
@@ -182,24 +186,48 @@ impl FrameBuilder {
             dirty_rows: rows_to_process.to_vec(),
         }
     }
-}
 
-fn resolve_cell_colors(style: &terminal_core::Style) -> ([f32; 4], [f32; 4]) {
-    let mut fg = resolve_color(&style.foreground, true);
-    let mut bg = resolve_color(&style.background, false);
-
-    if style
-        .attributes
-        .contains(terminal_core::Attributes::INVERSE)
-    {
-        std::mem::swap(&mut fg, &mut bg);
+    fn resolve_color(&self, color: &Color, is_fg: bool) -> [f32; 4] {
+        match color {
+            Color::Default => {
+                if is_fg {
+                    self.palette.foreground
+                } else {
+                    self.palette.background
+                }
+            }
+            Color::Indexed(idx) => self.indexed_to_rgba(*idx),
+            Color::Rgb(r, g, b) => {
+                [*r as f32 / 255.0, *g as f32 / 255.0, *b as f32 / 255.0, 1.0]
+            }
+        }
     }
 
-    if style.attributes.contains(terminal_core::Attributes::BOLD) {
-        fg = brighten_rgba(fg);
+    fn indexed_to_rgba(&self, idx: u8) -> [f32; 4] {
+        match idx {
+            0..=15 => self.palette.ansi_colors[idx as usize],
+            16..=231 => self.palette.cube_colors[(idx - 16) as usize],
+            232..=255 => self.palette.gray_colors[(idx - 232) as usize],
+        }
     }
 
-    (fg, bg)
+    fn resolve_cell_colors(&self, style: &terminal_core::Style) -> ([f32; 4], [f32; 4]) {
+        let mut fg = self.resolve_color(&style.foreground, true);
+        let mut bg = self.resolve_color(&style.background, false);
+
+        if style
+            .attributes
+            .contains(terminal_core::Attributes::INVERSE)
+        {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+
+        if style.attributes.contains(terminal_core::Attributes::BOLD) {
+            fg = brighten_rgba(fg);
+        }
+
+        (fg, bg)
+    }
 }
 
 fn brighten_rgba(color: [f32; 4]) -> [f32; 4] {
@@ -209,52 +237,4 @@ fn brighten_rgba(color: [f32; 4]) -> [f32; 4] {
         (color[2] * 1.2 + 0.1).min(1.0),
         color[3],
     ]
-}
-
-fn resolve_color(color: &Color, is_fg: bool) -> [f32; 4] {
-    match color {
-        Color::Default => {
-            if is_fg {
-                [0.9, 0.9, 0.9, 1.0]
-            } else {
-                [0.0, 0.0, 0.0, 1.0]
-            }
-        }
-        Color::Indexed(idx) => indexed_to_rgba(*idx),
-        Color::Rgb(r, g, b) => [*r as f32 / 255.0, *g as f32 / 255.0, *b as f32 / 255.0, 1.0],
-    }
-}
-
-fn indexed_to_rgba(idx: u8) -> [f32; 4] {
-    let (r, g, b) = match idx {
-        0 => (0, 0, 0),
-        1 => (205, 0, 0),
-        2 => (0, 205, 0),
-        3 => (205, 205, 0),
-        4 => (0, 0, 238),
-        5 => (205, 0, 205),
-        6 => (0, 205, 205),
-        7 => (229, 229, 229),
-        8 => (127, 127, 127),
-        9 => (255, 0, 0),
-        10 => (0, 255, 0),
-        11 => (255, 255, 0),
-        12 => (92, 92, 255),
-        13 => (255, 0, 255),
-        14 => (0, 255, 255),
-        15 => (255, 255, 255),
-        16..=231 => {
-            let n = idx - 16;
-            let r_idx = n / 36;
-            let g_idx = (n % 36) / 6;
-            let b_idx = n % 6;
-            let to_val = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
-            (to_val(r_idx), to_val(g_idx), to_val(b_idx))
-        }
-        232..=255 => {
-            let v = 8 + 10 * (idx - 232);
-            (v, v, v)
-        }
-    };
-    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
 }
