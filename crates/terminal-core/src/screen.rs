@@ -1,0 +1,112 @@
+use crate::cell::Cell;
+use crate::grid::Grid;
+use crate::style::StyleTable;
+
+pub struct Screen {
+    pub grid: Grid,
+    pub styles: StyleTable,
+}
+
+impl Screen {
+    pub fn new(rows: usize, cols: usize) -> Self {
+        Screen {
+            grid: Grid::new(rows, cols),
+            styles: StyleTable::new(64),
+        }
+    }
+
+    /// Set character and style_id on a cell at (row, col), managing ref counts.
+    /// Increments ref for new_style_id, decrements for old style_id.
+    /// Also sets Row.styled = true if the style_id is non-zero.
+    pub fn set_cell_style(
+        &mut self,
+        row: usize,
+        col: usize,
+        character: char,
+        new_style_id: u16,
+    ) {
+        if let Some(r) = self.grid.row_mut(row) {
+            let cell = &mut r.cells[col];
+            let old_id = cell.style_id;
+            cell.character = character;
+            if old_id != new_style_id {
+                self.styles.release(old_id);
+                self.styles.use_(new_style_id);
+                cell.style_id = new_style_id;
+                r.styled = true;
+            }
+        }
+    }
+
+    /// Write Cell::default() to all cells in the given range, releasing old style refs.
+    /// Uses Row.styled for fast-path on rows that never had non-zero styles.
+    pub fn erase_range(
+        &mut self,
+        start_row: usize,
+        end_row: usize,
+        start_col: usize,
+        end_col: usize,
+    ) {
+        for r in start_row..end_row {
+            if let Some(row) = self.grid.row_mut(r) {
+                if row.styled {
+                    for c in start_col..end_col {
+                        self.styles.release(row.cells[c].style_id);
+                        row.cells[c] = Cell::default();
+                    }
+                } else {
+                    for c in start_col..end_col {
+                        row.cells[c] = Cell::default();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Release refs for all cells in the screen. Used before discarding a screen
+    /// (e.g., alternate screen swap) to avoid leaking style references.
+    pub fn release_all_cells(&mut self) {
+        for r in 0..self.grid.rows() {
+            if let Some(row) = self.grid.row(r) {
+                if row.styled {
+                    for c in 0..self.grid.cols() {
+                        self.styles.release(row.cells[c].style_id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resize the grid, balancing ref-counts via use_/release pairs.
+    /// Overlapping cells: use_ on new + release on old = net zero.
+    /// Truncated cells: release only.
+    pub fn resize(&mut self, new_rows: usize, new_cols: usize) {
+        let old_rows = self.grid.rows();
+        let old_cols = self.grid.cols();
+
+        let copy_rows = old_rows.min(new_rows);
+        let copy_cols = old_cols.min(new_cols);
+
+        // use_ for all cells being copied to the new grid
+        for r in 0..copy_rows {
+            if let Some(row) = self.grid.row(r) {
+                for c in 0..copy_cols {
+                    self.styles.use_(row.cells[c].style_id);
+                }
+            }
+        }
+
+        // Release old cells (balances use_ for overlap, releases truncated)
+        for r in 0..old_rows {
+            if let Some(row) = self.grid.row(r) {
+                if row.styled {
+                    for c in 0..old_cols {
+                        self.styles.release(row.cells[c].style_id);
+                    }
+                }
+            }
+        }
+
+        self.grid.resize(new_rows, new_cols);
+    }
+}
