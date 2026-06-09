@@ -18,7 +18,7 @@ fn encodes_printable_text_multi() {
 #[test]
 fn encodes_enter() {
     assert_eq!(
-        encode_named(NamedKey::Enter, ModifiersState::empty()),
+        encode_named(NamedKey::Enter, ModifiersState::empty(), false),
         Some(b"\r".to_vec())
     );
 }
@@ -26,7 +26,7 @@ fn encodes_enter() {
 #[test]
 fn encodes_backspace() {
     assert_eq!(
-        encode_named(NamedKey::Backspace, ModifiersState::empty()),
+        encode_named(NamedKey::Backspace, ModifiersState::empty(), false),
         Some(b"\x7f".to_vec())
     );
 }
@@ -34,7 +34,7 @@ fn encodes_backspace() {
 #[test]
 fn encodes_tab() {
     assert_eq!(
-        encode_named(NamedKey::Tab, ModifiersState::empty()),
+        encode_named(NamedKey::Tab, ModifiersState::empty(), false),
         Some(b"\t".to_vec())
     );
 }
@@ -42,7 +42,7 @@ fn encodes_tab() {
 #[test]
 fn encodes_space() {
     assert_eq!(
-        encode_named(NamedKey::Space, ModifiersState::empty()),
+        encode_named(NamedKey::Space, ModifiersState::empty(), false),
         Some(b" ".to_vec())
     );
 }
@@ -50,7 +50,7 @@ fn encodes_space() {
 #[test]
 fn encodes_escape() {
     assert_eq!(
-        encode_named(NamedKey::Escape, ModifiersState::empty()),
+        encode_named(NamedKey::Escape, ModifiersState::empty(), false),
         Some(b"\x1b".to_vec())
     );
 }
@@ -58,7 +58,7 @@ fn encodes_escape() {
 #[test]
 fn encodes_arrow_up() {
     assert_eq!(
-        encode_named(NamedKey::ArrowUp, ModifiersState::empty()),
+        encode_named(NamedKey::ArrowUp, ModifiersState::empty(), false),
         Some(b"\x1b[A".to_vec())
     );
 }
@@ -66,7 +66,7 @@ fn encodes_arrow_up() {
 #[test]
 fn encodes_arrow_down() {
     assert_eq!(
-        encode_named(NamedKey::ArrowDown, ModifiersState::empty()),
+        encode_named(NamedKey::ArrowDown, ModifiersState::empty(), false),
         Some(b"\x1b[B".to_vec())
     );
 }
@@ -74,7 +74,7 @@ fn encodes_arrow_down() {
 #[test]
 fn encodes_arrow_right() {
     assert_eq!(
-        encode_named(NamedKey::ArrowRight, ModifiersState::empty()),
+        encode_named(NamedKey::ArrowRight, ModifiersState::empty(), false),
         Some(b"\x1b[C".to_vec())
     );
 }
@@ -82,15 +82,52 @@ fn encodes_arrow_right() {
 #[test]
 fn encodes_arrow_left() {
     assert_eq!(
-        encode_named(NamedKey::ArrowLeft, ModifiersState::empty()),
+        encode_named(NamedKey::ArrowLeft, ModifiersState::empty(), false),
         Some(b"\x1b[D".to_vec())
+    );
+}
+
+#[test]
+fn encodes_arrows_in_application_cursor_mode() {
+    assert_eq!(
+        encode_named(NamedKey::ArrowUp, ModifiersState::empty(), true),
+        Some(b"\x1bOA".to_vec())
+    );
+    assert_eq!(
+        encode_named(NamedKey::ArrowDown, ModifiersState::empty(), true),
+        Some(b"\x1bOB".to_vec())
+    );
+    assert_eq!(
+        encode_named(NamedKey::ArrowRight, ModifiersState::empty(), true),
+        Some(b"\x1bOC".to_vec())
+    );
+    assert_eq!(
+        encode_named(NamedKey::ArrowLeft, ModifiersState::empty(), true),
+        Some(b"\x1bOD".to_vec())
+    );
+    assert_eq!(
+        encode_named(NamedKey::Home, ModifiersState::empty(), true),
+        Some(b"\x1bOH".to_vec())
+    );
+    assert_eq!(
+        encode_named(NamedKey::End, ModifiersState::empty(), true),
+        Some(b"\x1bOF".to_vec())
+    );
+}
+
+#[test]
+fn application_cursor_mode_does_not_affect_modified_arrows() {
+    // Modifiers always force the CSI `1 ; <mod> <letter>` form, regardless of mode.
+    assert_eq!(
+        encode_named(NamedKey::ArrowLeft, ModifiersState::CONTROL, true),
+        Some(b"\x1b[1;5D".to_vec())
     );
 }
 
 #[test]
 fn encodes_home() {
     assert_eq!(
-        encode_named(NamedKey::Home, ModifiersState::empty()),
+        encode_named(NamedKey::Home, ModifiersState::empty(), false),
         Some(b"\x1b[H".to_vec())
     );
 }
@@ -98,7 +135,7 @@ fn encodes_home() {
 #[test]
 fn encodes_end() {
     assert_eq!(
-        encode_named(NamedKey::End, ModifiersState::empty()),
+        encode_named(NamedKey::End, ModifiersState::empty(), false),
         Some(b"\x1b[F".to_vec())
     );
 }
@@ -106,7 +143,7 @@ fn encodes_end() {
 #[test]
 fn encodes_page_up() {
     assert_eq!(
-        encode_named(NamedKey::PageUp, ModifiersState::empty()),
+        encode_named(NamedKey::PageUp, ModifiersState::empty(), false),
         Some(b"\x1b[5~".to_vec())
     );
 }
@@ -114,7 +151,7 @@ fn encodes_page_up() {
 #[test]
 fn encodes_page_down() {
     assert_eq!(
-        encode_named(NamedKey::PageDown, ModifiersState::empty()),
+        encode_named(NamedKey::PageDown, ModifiersState::empty(), false),
         Some(b"\x1b[6~".to_vec())
     );
 }
@@ -122,7 +159,7 @@ fn encodes_page_down() {
 #[test]
 fn encodes_delete() {
     assert_eq!(
-        encode_named(NamedKey::Delete, ModifiersState::empty()),
+        encode_named(NamedKey::Delete, ModifiersState::empty(), false),
         Some(b"\x1b[3~".to_vec())
     );
 }
@@ -130,7 +167,7 @@ fn encodes_delete() {
 #[test]
 fn encodes_insert() {
     assert_eq!(
-        encode_named(NamedKey::Insert, ModifiersState::empty()),
+        encode_named(NamedKey::Insert, ModifiersState::empty(), false),
         Some(b"\x1b[2~".to_vec())
     );
 }
@@ -177,13 +214,16 @@ fn encodes_alt_printable() {
 
 #[test]
 fn encodes_nothing_for_unsupported_key() {
-    assert_eq!(encode_named(NamedKey::F13, ModifiersState::empty()), None);
+    assert_eq!(
+        encode_named(NamedKey::F13, ModifiersState::empty(), false),
+        None
+    );
 }
 
 #[test]
 fn encodes_shift_enter() {
     assert_eq!(
-        encode_named(NamedKey::Enter, ModifiersState::SHIFT),
+        encode_named(NamedKey::Enter, ModifiersState::SHIFT, false),
         Some(b"\x1b[13;2u".to_vec())
     );
 }
@@ -191,7 +231,7 @@ fn encodes_shift_enter() {
 #[test]
 fn encodes_ctrl_backspace() {
     assert_eq!(
-        encode_named(NamedKey::Backspace, ModifiersState::CONTROL),
+        encode_named(NamedKey::Backspace, ModifiersState::CONTROL, false),
         Some(b"\x1b[127;5u".to_vec())
     );
 }
@@ -199,7 +239,7 @@ fn encodes_ctrl_backspace() {
 #[test]
 fn encodes_ctrl_left_arrow() {
     assert_eq!(
-        encode_named(NamedKey::ArrowLeft, ModifiersState::CONTROL),
+        encode_named(NamedKey::ArrowLeft, ModifiersState::CONTROL, false),
         Some(b"\x1b[1;5D".to_vec())
     );
 }
@@ -207,7 +247,7 @@ fn encodes_ctrl_left_arrow() {
 #[test]
 fn encodes_alt_delete() {
     assert_eq!(
-        encode_named(NamedKey::Delete, ModifiersState::ALT),
+        encode_named(NamedKey::Delete, ModifiersState::ALT, false),
         Some(b"\x1b[3;3~".to_vec())
     );
 }
@@ -215,7 +255,7 @@ fn encodes_alt_delete() {
 #[test]
 fn encodes_ctrl_space() {
     assert_eq!(
-        encode_named(NamedKey::Space, ModifiersState::CONTROL),
+        encode_named(NamedKey::Space, ModifiersState::CONTROL, false),
         Some(b"\x00".to_vec())
     );
 }

@@ -98,7 +98,12 @@ impl FrameBuilder {
 
         for &row in rows_to_process {
             for col in 0..cols {
-                let logical_row = sb_len + row - viewport_offset;
+                // `viewport_offset` is how many rows the viewport is scrolled up into
+                // history (0 = pinned to the bottom). Subtracting it first keeps the
+                // arithmetic in range: the invariant `viewport_offset <= sb_len` means
+                // `sb_len - viewport_offset` never underflows, and `saturating_sub`
+                // guards against the degenerate case where it briefly exceeds `sb_len`.
+                let logical_row = sb_len.saturating_sub(viewport_offset) + row;
                 let cell = if logical_row < sb_len {
                     scrollback.cell(logical_row, col)
                 } else {

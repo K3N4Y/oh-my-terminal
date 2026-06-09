@@ -66,19 +66,34 @@ fn csi_modified_u(code: u8, modifiers: ModifiersState) -> Vec<u8> {
     format!("\x1b[{code};{}u", modifier_param(modifiers)).into_bytes()
 }
 
-fn encode_named_unmodified(key: NamedKey) -> Option<Vec<u8>> {
+fn encode_named_unmodified(key: NamedKey, application_cursor: bool) -> Option<Vec<u8>> {
+    // In DEC application cursor mode (DECCKM, `?1`) the cursor and Home/End keys
+    // emit SS3-prefixed sequences (`ESC O <letter>`) instead of the normal CSI
+    // sequences (`ESC [ <letter>`). This only applies to unmodified presses.
+    let (arrow_up, arrow_down, arrow_right, arrow_left, home, end): (
+        &[u8],
+        &[u8],
+        &[u8],
+        &[u8],
+        &[u8],
+        &[u8],
+    ) = if application_cursor {
+        (b"\x1bOA", b"\x1bOB", b"\x1bOC", b"\x1bOD", b"\x1bOH", b"\x1bOF")
+    } else {
+        (b"\x1b[A", b"\x1b[B", b"\x1b[C", b"\x1b[D", b"\x1b[H", b"\x1b[F")
+    };
     match key {
         NamedKey::Enter => Some(b"\r".to_vec()),
         NamedKey::Backspace => Some(b"\x7f".to_vec()),
         NamedKey::Tab => Some(b"\t".to_vec()),
         NamedKey::Space => Some(b" ".to_vec()),
         NamedKey::Escape => Some(b"\x1b".to_vec()),
-        NamedKey::ArrowUp => Some(b"\x1b[A".to_vec()),
-        NamedKey::ArrowDown => Some(b"\x1b[B".to_vec()),
-        NamedKey::ArrowRight => Some(b"\x1b[C".to_vec()),
-        NamedKey::ArrowLeft => Some(b"\x1b[D".to_vec()),
-        NamedKey::Home => Some(b"\x1b[H".to_vec()),
-        NamedKey::End => Some(b"\x1b[F".to_vec()),
+        NamedKey::ArrowUp => Some(arrow_up.to_vec()),
+        NamedKey::ArrowDown => Some(arrow_down.to_vec()),
+        NamedKey::ArrowRight => Some(arrow_right.to_vec()),
+        NamedKey::ArrowLeft => Some(arrow_left.to_vec()),
+        NamedKey::Home => Some(home.to_vec()),
+        NamedKey::End => Some(end.to_vec()),
         NamedKey::PageUp => Some(b"\x1b[5~".to_vec()),
         NamedKey::PageDown => Some(b"\x1b[6~".to_vec()),
         NamedKey::Delete => Some(b"\x1b[3~".to_vec()),
@@ -87,10 +102,14 @@ fn encode_named_unmodified(key: NamedKey) -> Option<Vec<u8>> {
     }
 }
 
-pub fn encode_named(key: NamedKey, modifiers: ModifiersState) -> Option<Vec<u8>> {
+pub fn encode_named(
+    key: NamedKey,
+    modifiers: ModifiersState,
+    application_cursor: bool,
+) -> Option<Vec<u8>> {
     let mods = encoding_modifiers(modifiers);
     if mods.is_empty() {
-        return encode_named_unmodified(key);
+        return encode_named_unmodified(key, application_cursor);
     }
 
     match key {

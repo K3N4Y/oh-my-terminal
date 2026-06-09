@@ -160,6 +160,15 @@ impl Grid {
 
     pub fn set_max_viewport(&mut self, max: usize) {
         self.max_viewport_offset = max;
+        // Re-clamp the current offset: when scrollback is pruned the new max can drop
+        // below where the viewport was scrolled to. Without this the renderer would map
+        // visible rows past the end of history (silently showing the wrong rows).
+        if self.viewport_offset > max {
+            self.viewport_offset = max;
+            for d in &mut self.dirty {
+                *d = true;
+            }
+        }
     }
 
     pub fn scroll_viewport(&mut self, delta: isize) {
@@ -305,6 +314,17 @@ mod tests {
         assert_eq!(grid.viewport_offset(), 40);
         grid.scroll_viewport(-100);
         assert_eq!(grid.viewport_offset(), 0);
+    }
+
+    #[test]
+    fn shrinking_max_viewport_clamps_current_offset() {
+        let mut grid = Grid::new(24, 80);
+        grid.set_max_viewport(100);
+        grid.scroll_viewport(50);
+        assert_eq!(grid.viewport_offset(), 50);
+        // Scrollback pruned: new max drops below the current offset.
+        grid.set_max_viewport(30);
+        assert_eq!(grid.viewport_offset(), 30);
     }
 
     #[test]

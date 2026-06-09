@@ -32,6 +32,7 @@ struct App {
     resize_fd: Option<std::fs::File>,
     font_metrics: Option<terminal_font::FontMetrics>,
     last_cursor_position: Option<PhysicalPosition<f64>>,
+    config: Option<Config>,
 }
 
 impl App {
@@ -47,6 +48,48 @@ impl App {
             resize_fd: None,
             font_metrics: None,
             last_cursor_position: None,
+            config: None,
+        }
+    }
+
+    /// Rebuild the font system (and therefore the frame builder) for the given DPI scale
+    /// factor. The font is rasterized in physical pixels (`font_size * scale`) so the
+    /// resulting `FontMetrics` are consistent with the physical-pixel surface and shader.
+    /// Returns the new metrics on success.
+    fn rebuild_fonts(&mut self, scale: f64) -> Option<terminal_font::FontMetrics> {
+        let config = self.config.as_ref()?;
+        let physical_size = config.font_size * scale as f32;
+        let fonts = match FontSystem::load_default(&config.font_family, physical_size) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::error!("failed to reload fonts at scale {}: {}", scale, e);
+                return None;
+            }
+        };
+        let metrics = *fonts.metrics();
+        self.font_metrics = Some(metrics);
+        self.frame_builder = Some(FrameBuilder::new(fonts, config.palette.clone()));
+        Some(metrics)
+    }
+
+    /// Resize the GPU surface, terminal grid and PTY to match the given physical window
+    /// size and the current font metrics. Idempotent — safe to call from both the
+    /// `Resized` and `ScaleFactorChanged` handlers.
+    fn apply_resize(&mut self, size: winit::dpi::PhysicalSize<u32>) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.resize(size);
+        }
+        if let Some(metrics) = self.font_metrics {
+            let pty_size = terminal_size(size, metrics);
+            self.terminal
+                .lock()
+                .unwrap()
+                .resize(pty_size.rows as usize, pty_size.cols as usize);
+            self.resize_pty(pty_size.rows, pty_size.cols);
+        }
+        self.redraw_pending = true;
+        if let Some(window) = &self.window {
+            window.request_redraw();
         }
     }
 
@@ -135,20 +178,24 @@ impl ApplicationHandler for App {
 
         let config = Config::load();
 
-        let fonts = match FontSystem::load_default(&config.font_family, config.font_size) {
-            Ok(f) => f,
-            Err(e) => {
-                print_error_chain(&e);
+        // Rasterize the font in physical pixels so glyph size, spacing and cursor placement
+        // stay consistent with the physical-pixel wgpu surface on HiDPI / scaled displays.
+        // `rebuild_fonts` reads `self.config`, so stash it (and the clear color) first.
+        let scale = window.scale_factor();
+        let background = config.palette.background;
+        self.config = Some(config);
+
+        // Sets `self.font_metrics` and `self.frame_builder` for the initial scale factor.
+        let metrics = match self.rebuild_fonts(scale) {
+            Some(m) => m,
+            None => {
                 event_loop.exit();
                 return;
             }
         };
 
-        let metrics = *fonts.metrics();
-        self.font_metrics = Some(metrics);
-
         let size = window.inner_size();
-        let renderer = match pollster::block_on(Renderer::new(Arc::clone(&window), size, config.palette.background)) {
+        let renderer = match pollster::block_on(Renderer::new(Arc::clone(&window), size, background)) {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("failed to create renderer: {}", e);
@@ -156,8 +203,6 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-
-        let frame_builder = FrameBuilder::new(fonts, config.palette.clone());
 
         let initial_size = PtySize { rows: 24, cols: 80 };
         let command = Self::default_shell();
@@ -189,7 +234,6 @@ impl ApplicationHandler for App {
 
         self.window = Some(window);
         self.renderer = Some(renderer);
-        self.frame_builder = Some(frame_builder);
         self.runtime = Some(runtime);
         self.resize_fd = resize_fd;
 
@@ -259,7 +303,10 @@ impl ApplicationHandler for App {
                 }
                 match &event.logical_key {
                     Key::Named(named) => {
-                        if let Some(bytes) = encode_named(*named, self.modifiers) {
+                        let application_cursor =
+                            self.terminal.lock().unwrap().application_cursor_mode();
+                        if let Some(bytes) = encode_named(*named, self.modifiers, application_cursor)
+                        {
                             let _ = runtime.send_input(bytes);
                         }
                     }
@@ -273,22 +320,20 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                // Re-rasterize the font at the new physical size (the frame builder is
+                // replaced; its atlas is repopulated on the next redraw), then resize the
+                // surface, grid and PTY. winit normally follows up with a `Resized` carrying
+                // the authoritative size, which re-runs `apply_resize` idempotently; we also
+                // do it here for platforms/compositors that may not emit that follow-up.
+                if self.rebuild_fonts(scale_factor).is_some() {
+                    if let Some(size) = self.window.as_ref().map(|w| w.inner_size()) {
+                        self.apply_resize(size);
+                    }
+                }
+            }
             WindowEvent::Resized(size) => {
-                if let Some(renderer) = &mut self.renderer {
-                    renderer.resize(size);
-                }
-                if let Some(metrics) = &self.font_metrics {
-                    let pty_size = terminal_size(size, *metrics);
-                    self.terminal
-                        .lock()
-                        .unwrap()
-                        .resize(pty_size.rows as usize, pty_size.cols as usize);
-                    self.resize_pty(pty_size.rows, pty_size.cols);
-                }
-                self.redraw_pending = true;
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
+                self.apply_resize(size);
             }
             WindowEvent::RedrawRequested => {
                 let renderer = match &mut self.renderer {

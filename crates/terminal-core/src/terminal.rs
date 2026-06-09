@@ -379,6 +379,10 @@ impl Terminal {
         self.bracketed_paste
     }
 
+    pub fn application_cursor_mode(&self) -> bool {
+        self.application_cursor_mode
+    }
+
     pub fn text(&self) -> Vec<String> {
         let mut result = Vec::with_capacity(self.screen.grid.rows());
         for r in 0..self.screen.grid.rows() {

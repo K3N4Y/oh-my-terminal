@@ -66,6 +66,7 @@ struct FontFace {
 pub struct FontSystem {
     faces: [FontFace; 4],
     scale_context: ScaleContext,
+    font_size: f32,
     metrics: FontMetrics,
     glyph_cache: HashMap<GlyphCacheKey, CachedGlyph>,
     atlas: AtlasAllocator,
@@ -95,6 +96,10 @@ impl FontSystem {
                 };
                 db.query(&fallback)
             })
+            // fontdb does not read fontconfig aliases, so the generic "monospace" family
+            // often fails to resolve and we must not blindly grab the first installed face
+            // (which may be a proportional display font). Prefer any face flagged monospaced.
+            .or_else(|| db.faces().find(|face| face.monospaced).map(|face| face.id))
             .or_else(|| db.faces().next().map(|face| face.id))
             .ok_or(FontError::NoMonospaceFont)?;
 
@@ -127,9 +132,47 @@ impl FontSystem {
 
         let scale_context = ScaleContext::new();
         let swash_metrics = font_ref.metrics(&[]).scale(pixel_size);
-        let cell_width = swash_metrics.average_width;
-        let cell_height = swash_metrics.ascent - swash_metrics.descent + swash_metrics.leading;
-        let baseline = swash_metrics.ascent;
+        let glyph_metrics = font_ref.glyph_metrics(&[]).scale(pixel_size);
+        let charmap = font_ref.charmap();
+
+        // Ghostty approach (src/font/Metrics.zig): cell_width is the maximum advance over all
+        // printable ASCII glyphs (not the statistical average_width), rounded to an integer
+        // pixel to avoid sub-pixel drift accumulating across columns.
+        let mut max_advance = 0.0f32;
+        for c in '\u{20}'..='\u{7e}' {
+            let gid = charmap.map(c);
+            if gid != 0 {
+                max_advance = max_advance.max(glyph_metrics.advance_width(gid));
+            }
+        }
+        let cell_width = if max_advance > 0.0 {
+            max_advance.round()
+        } else {
+            swash_metrics.average_width.round()
+        }
+        // Floor at 1px: a font with no ASCII coverage (e.g. a CJK-only fallback) or a
+        // near-zero pixel size can yield 0, which would divide-by-zero in the grid/mouse
+        // coordinate math downstream.
+        .max(1.0);
+
+        // cell_height = round(ascent + descent + line_gap). NOTE: swash reports `descent` and
+        // `leading` (line gap) as POSITIVE magnitudes, so the full line height is the sum of
+        // all three. (Ghostty's formula uses a negative descent; swash's convention is the
+        // opposite.) Rounding to an integer pixel keeps rows crisp and avoids sub-pixel drift.
+        let ascent = swash_metrics.ascent;
+        let descent = swash_metrics.descent;
+        let line_gap = swash_metrics.leading;
+        let face_height = ascent + descent + line_gap;
+        // Floor at 1px for the same reason as cell_width: a zero height would divide-by-zero
+        // when computing the row count from the surface height.
+        let cell_height = face_height.round().max(1.0);
+
+        // Centered baseline (Ghostty): split the line gap half on top, half on bottom, and
+        // center the face box within the rounded cell. `baseline` is the distance from the TOP
+        // of the cell to the baseline (what the renderer expects): top gap + ascent, plus half
+        // of the rounding adjustment so the glyph box stays vertically centered.
+        let half_line_gap = line_gap / 2.0;
+        let baseline = (half_line_gap + ascent + (cell_height - face_height) / 2.0).round();
 
         let metrics = FontMetrics {
             cell_width,
@@ -140,6 +183,7 @@ impl FontSystem {
         Ok(Self {
             faces: [normal_face, bold_face, italic_face, bold_italic_face],
             scale_context,
+            font_size: pixel_size,
             metrics,
             glyph_cache: HashMap::new(),
             atlas: AtlasAllocator::new(1024, 1024),
@@ -210,7 +254,7 @@ impl FontSystem {
         let mut scaler = self
             .scale_context
             .builder(font_ref)
-            .size(self.metrics.cell_height)
+            .size(self.font_size)
             .build();
 
         let glyph_id = font_ref.charmap().map(ch);
