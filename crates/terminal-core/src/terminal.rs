@@ -1,5 +1,6 @@
-use crate::cell::{Attributes, Cell, Color};
-use crate::grid::Grid;
+use crate::cell::{Attributes, Color};
+use crate::screen::Screen;
+use crate::style::Style;
 use memchr::memchr_iter;
 
 #[derive(Clone, Debug)]
@@ -21,13 +22,14 @@ impl Default for Cursor {
 
 pub struct Terminal {
     parser: vte::Parser,
-    grid: Grid,
+    screen: Screen,
     cursor: Cursor,
     saved_cursor: Cursor,
-    current_cell: Cell,
+    current_style: Style,
+    current_style_id: u16,
     pending_responses: Vec<u8>,
     pending_wrap: bool,
-    alt_grid: Option<Grid>,
+    alt_screen: Option<Screen>,
     alt_saved_cursor: Option<Cursor>,
     bracketed_paste: bool,
 }
@@ -36,13 +38,14 @@ impl Terminal {
     pub fn new(rows: usize, cols: usize) -> Self {
         Terminal {
             parser: vte::Parser::new(),
-            grid: Grid::new(rows, cols),
+            screen: Screen::new(rows, cols),
             cursor: Cursor::default(),
             saved_cursor: Cursor::default(),
-            current_cell: Cell::default(),
+            current_style: Style::default(),
+            current_style_id: 0,
             pending_responses: Vec::new(),
             pending_wrap: false,
-            alt_grid: None,
+            alt_screen: None,
             alt_saved_cursor: None,
             bracketed_paste: false,
         }
@@ -123,12 +126,12 @@ impl Terminal {
             }
             b'B' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
-                self.cursor.row = (self.cursor.row + n).min(self.grid.rows() - 1);
+                self.cursor.row = (self.cursor.row + n).min(self.screen.grid.rows() - 1);
                 true
             }
             b'C' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
-                self.cursor.col = (self.cursor.col + n).min(self.grid.cols() - 1);
+                self.cursor.col = (self.cursor.col + n).min(self.screen.grid.cols() - 1);
                 true
             }
             b'D' => {
@@ -139,22 +142,23 @@ impl Terminal {
             b'H' => {
                 let row = params.first().copied().unwrap_or(1).max(1) as usize;
                 let col = params.get(1).copied().unwrap_or(1).max(1) as usize;
-                self.cursor.row = (row.saturating_sub(1)).min(self.grid.rows() - 1);
-                self.cursor.col = (col.saturating_sub(1)).min(self.grid.cols() - 1);
+                self.cursor.row = (row.saturating_sub(1)).min(self.screen.grid.rows() - 1);
+                self.cursor.col = (col.saturating_sub(1)).min(self.screen.grid.cols() - 1);
                 true
             }
             b'J' => {
                 let mode = params.first().copied().unwrap_or(0);
-                erase_display_impl(&mut self.grid, &self.cursor, mode);
+                erase_display_impl(&mut self.screen, &self.cursor, mode);
                 true
             }
             b'K' => {
                 let mode = params.first().copied().unwrap_or(0);
-                erase_line_impl(&mut self.grid, &self.cursor, mode);
+                erase_line_impl(&mut self.screen, &self.cursor, mode);
                 true
             }
             b'm' => {
-                sgr_apply_impl(&mut self.current_cell, params);
+                sgr_apply_impl(&mut self.current_style, params);
+                self.current_style_id = self.screen.styles.lookup_or_insert(self.current_style.clone());
                 true
             }
             b's' => {
@@ -162,8 +166,8 @@ impl Terminal {
                 true
             }
             b'u' => {
-                self.cursor.row = self.saved_cursor.row.min(self.grid.rows() - 1);
-                self.cursor.col = self.saved_cursor.col.min(self.grid.cols() - 1);
+                self.cursor.row = self.saved_cursor.row.min(self.screen.grid.rows() - 1);
+                self.cursor.col = self.saved_cursor.col.min(self.screen.grid.cols() - 1);
                 self.cursor.visible = self.saved_cursor.visible;
                 true
             }
@@ -172,8 +176,8 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, rows: usize, cols: usize) {
-        self.grid.resize(rows, cols);
-        if let Some(ref mut alt) = self.alt_grid {
+        self.screen.resize(rows, cols);
+        if let Some(ref mut alt) = self.alt_screen {
             alt.resize(rows, cols);
         }
         if self.cursor.row >= rows {
@@ -185,16 +189,20 @@ impl Terminal {
         self.pending_wrap = false;
     }
 
-    pub fn grid(&self) -> &Grid {
-        &self.grid
+    pub fn grid(&self) -> &crate::grid::Grid {
+        &self.screen.grid
     }
 
-    pub fn grid_mut(&mut self) -> &mut Grid {
-        &mut self.grid
+    pub fn grid_mut(&mut self) -> &mut crate::grid::Grid {
+        &mut self.screen.grid
     }
 
     pub fn cursor(&self) -> &Cursor {
         &self.cursor
+    }
+
+    pub fn style(&self, style_id: u16) -> &Style {
+        self.screen.styles.get(style_id)
     }
 
     pub fn take_responses(&mut self) -> Vec<u8> {
@@ -202,13 +210,13 @@ impl Terminal {
     }
 
     pub fn text(&self) -> Vec<String> {
-        let mut result = Vec::with_capacity(self.grid.rows());
-        for r in 0..self.grid.rows() {
-            let mut row = String::with_capacity(self.grid.cols());
-            for c in 0..self.grid.cols() {
-                row.push(self.grid.cell(r, c).unwrap().character);
+        let mut result = Vec::with_capacity(self.screen.grid.rows());
+        for r in 0..self.screen.grid.rows() {
+            let mut row_str = String::with_capacity(self.screen.grid.cols());
+            for c in 0..self.screen.grid.cols() {
+                row_str.push(self.screen.grid.cell(r, c).unwrap().character);
             }
-            result.push(row);
+            result.push(row_str);
         }
         result
     }
@@ -218,8 +226,8 @@ impl Terminal {
             self.pending_wrap = false;
             self.cursor.col = 0;
             self.cursor.row += 1;
-            if self.cursor.row >= self.grid.rows() {
-                self.cursor.row = self.grid.rows() - 1;
+            if self.cursor.row >= self.screen.grid.rows() {
+                self.cursor.row = self.screen.grid.rows() - 1;
                 self.scroll_up_fast();
             }
         }
@@ -229,13 +237,8 @@ impl Terminal {
         self.wrap_if_needed();
         let row = self.cursor.row;
         let col = self.cursor.col;
-        if let Some(cell) = self.grid.cell_mut(row, col) {
-            cell.character = c;
-            cell.foreground = self.current_cell.foreground.clone();
-            cell.background = self.current_cell.background.clone();
-            cell.attributes = self.current_cell.attributes;
-        }
-        if self.cursor.col + 1 < self.grid.cols() {
+        self.screen.set_cell_style(row, col, c, self.current_style_id);
+        if self.cursor.col + 1 < self.screen.grid.cols() {
             self.cursor.col += 1;
         } else {
             self.pending_wrap = true;
@@ -244,7 +247,7 @@ impl Terminal {
 
     fn line_feed_fast(&mut self) {
         self.pending_wrap = false;
-        if self.cursor.row + 1 >= self.grid.rows() {
+        if self.cursor.row + 1 >= self.screen.grid.rows() {
             self.scroll_up_fast();
         } else {
             self.cursor.row += 1;
@@ -252,16 +255,28 @@ impl Terminal {
     }
 
     fn scroll_up_fast(&mut self) {
-        let rows = self.grid.rows();
-        let cols = self.grid.cols();
+        let rows = self.screen.grid.rows();
+        let cols = self.screen.grid.cols();
         for r in 0..rows - 1 {
             for c in 0..cols {
-                let cell = self.grid.cell(r + 1, c).unwrap().clone();
-                *self.grid.cell_mut(r, c).unwrap() = cell;
+                let cell = self.screen.grid.cell(r + 1, c).unwrap().clone();
+                let old_id = self.screen.grid.cell(r, c).unwrap().style_id;
+                self.screen.styles.release(old_id);
+                self.screen.styles.use_(cell.style_id);
+                *self.screen.grid.cell_mut(r, c).unwrap() = cell;
             }
         }
-        for c in 0..cols {
-            *self.grid.cell_mut(rows - 1, c).unwrap() = Cell::default();
+        let bottom = rows - 1;
+        if let Some(row_ref) = self.screen.grid.row_mut(bottom) {
+            if row_ref.styled {
+                for c in 0..cols {
+                    self.screen.styles.release(row_ref.cells[c].style_id);
+                }
+            }
+            for c in 0..cols {
+                row_ref.cells[c].character = ' ';
+                row_ref.cells[c].style_id = 0;
+            }
         }
     }
 
@@ -291,7 +306,7 @@ impl Terminal {
                 0x09 => {
                     self.pending_wrap = false;
                     let next_tab = ((self.cursor.col / 8) + 1) * 8;
-                    self.cursor.col = next_tab.min(self.grid.cols() - 1);
+                    self.cursor.col = next_tab.min(self.screen.grid.cols() - 1);
                     i += 1;
                 }
                 0x00..=0x07 | 0x0E..=0x1F => {
@@ -313,12 +328,13 @@ impl Terminal {
 
     fn advance_vte(&mut self, bytes: &[u8]) {
         let mut performer = Performer {
-            grid: &mut self.grid,
+            screen: &mut self.screen,
             cursor: &mut self.cursor,
             saved_cursor: &mut self.saved_cursor,
-            current_cell: &mut self.current_cell,
+            current_style: &mut self.current_style,
+            current_style_id: &mut self.current_style_id,
             pending_wrap: &mut self.pending_wrap,
-            alt_grid: &mut self.alt_grid,
+            alt_screen: &mut self.alt_screen,
             alt_saved_cursor: &mut self.alt_saved_cursor,
             bracketed_paste: &mut self.bracketed_paste,
             pending_responses: &mut self.pending_responses,
@@ -368,105 +384,85 @@ fn escape_seq_len(bytes: &[u8]) -> usize {
     }
 }
 
-fn erase_display_impl(grid: &mut Grid, cursor: &Cursor, mode: u16) {
+fn erase_display_impl(screen: &mut Screen, cursor: &Cursor, mode: u16) {
     let row = cursor.row;
     let col = cursor.col;
+    let cols = screen.grid.cols();
+    let rows = screen.grid.rows();
     match mode {
         0 => {
-            for c in col..grid.cols() {
-                *grid.cell_mut(row, c).unwrap() = Cell::default();
-            }
-            for r in (row + 1)..grid.rows() {
-                for c in 0..grid.cols() {
-                    *grid.cell_mut(r, c).unwrap() = Cell::default();
-                }
+            screen.erase_range(row, row + 1, col, cols);
+            for r in (row + 1)..rows {
+                screen.erase_range(r, r + 1, 0, cols);
             }
         }
         1 => {
             for r in 0..row {
-                for c in 0..grid.cols() {
-                    *grid.cell_mut(r, c).unwrap() = Cell::default();
-                }
+                screen.erase_range(r, r + 1, 0, cols);
             }
-            for c in 0..=col {
-                *grid.cell_mut(row, c).unwrap() = Cell::default();
-            }
+            screen.erase_range(row, row + 1, 0, col + 1);
         }
         2 => {
-            for r in 0..grid.rows() {
-                for c in 0..grid.cols() {
-                    *grid.cell_mut(r, c).unwrap() = Cell::default();
-                }
+            for r in 0..rows {
+                screen.erase_range(r, r + 1, 0, cols);
             }
         }
         _ => {}
     }
 }
 
-fn erase_line_impl(grid: &mut Grid, cursor: &Cursor, mode: u16) {
+fn erase_line_impl(screen: &mut Screen, cursor: &Cursor, mode: u16) {
     let row = cursor.row;
     let col = cursor.col;
     match mode {
-        0 => {
-            for c in col..grid.cols() {
-                *grid.cell_mut(row, c).unwrap() = Cell::default();
-            }
-        }
-        1 => {
-            for c in 0..=col {
-                *grid.cell_mut(row, c).unwrap() = Cell::default();
-            }
-        }
-        2 => {
-            for c in 0..grid.cols() {
-                *grid.cell_mut(row, c).unwrap() = Cell::default();
-            }
-        }
+        0 => screen.erase_range(row, row + 1, col, screen.grid.cols()),
+        1 => screen.erase_range(row, row + 1, 0, col + 1),
+        2 => screen.erase_range(row, row + 1, 0, screen.grid.cols()),
         _ => {}
     }
 }
 
-fn sgr_apply_impl(current_cell: &mut Cell, params: &[u16]) {
+fn sgr_apply_impl(current_style: &mut Style, params: &[u16]) {
     let mut i = 0;
     while i < params.len() {
         match params[i] {
-            0 => *current_cell = Cell::default(),
-            1 => current_cell.attributes |= Attributes::BOLD,
-            3 => current_cell.attributes |= Attributes::ITALIC,
-            4 => current_cell.attributes |= Attributes::UNDERLINE,
-            7 => current_cell.attributes |= Attributes::INVERSE,
+            0 => *current_style = Style::default(),
+            1 => current_style.attributes |= Attributes::BOLD,
+            3 => current_style.attributes |= Attributes::ITALIC,
+            4 => current_style.attributes |= Attributes::UNDERLINE,
+            7 => current_style.attributes |= Attributes::INVERSE,
             30..=37 => {
-                current_cell.foreground = Color::Indexed((params[i] - 30) as u8);
+                current_style.foreground = Color::Indexed((params[i] - 30) as u8);
             }
             38 if i + 1 < params.len() => match params[i + 1] {
                 5 if i + 2 < params.len() => {
-                    current_cell.foreground = Color::Indexed(params[i + 2] as u8);
+                    current_style.foreground = Color::Indexed(params[i + 2] as u8);
                     i += 2;
                 }
                 2 if i + 4 < params.len() => {
-                    current_cell.foreground =
+                    current_style.foreground =
                         Color::Rgb(params[i + 2] as u8, params[i + 3] as u8, params[i + 4] as u8);
                     i += 4;
                 }
                 _ => {}
             },
-            39 => current_cell.foreground = Color::Default,
+            39 => current_style.foreground = Color::Default,
             40..=47 => {
-                current_cell.background = Color::Indexed((params[i] - 40) as u8);
+                current_style.background = Color::Indexed((params[i] - 40) as u8);
             }
             48 if i + 1 < params.len() => match params[i + 1] {
                 5 if i + 2 < params.len() => {
-                    current_cell.background = Color::Indexed(params[i + 2] as u8);
+                    current_style.background = Color::Indexed(params[i + 2] as u8);
                     i += 2;
                 }
                 2 if i + 4 < params.len() => {
-                    current_cell.background =
+                    current_style.background =
                         Color::Rgb(params[i + 2] as u8, params[i + 3] as u8, params[i + 4] as u8);
                     i += 4;
                 }
                 _ => {}
             },
-            49 => current_cell.background = Color::Default,
+            49 => current_style.background = Color::Default,
             _ => {}
         }
         i += 1;
@@ -474,12 +470,13 @@ fn sgr_apply_impl(current_cell: &mut Cell, params: &[u16]) {
 }
 
 struct Performer<'a> {
-    grid: &'a mut Grid,
+    screen: &'a mut Screen,
     cursor: &'a mut Cursor,
     saved_cursor: &'a mut Cursor,
-    current_cell: &'a mut Cell,
+    current_style: &'a mut Style,
+    current_style_id: &'a mut u16,
     pending_wrap: &'a mut bool,
-    alt_grid: &'a mut Option<Grid>,
+    alt_screen: &'a mut Option<Screen>,
     alt_saved_cursor: &'a mut Option<Cursor>,
     bracketed_paste: &'a mut bool,
     pending_responses: &'a mut Vec<u8>,
@@ -495,8 +492,8 @@ impl Performer<'_> {
             *self.pending_wrap = false;
             self.cursor.col = 0;
             self.cursor.row += 1;
-            if self.cursor.row >= self.grid.rows() {
-                self.cursor.row = self.grid.rows() - 1;
+            if self.cursor.row >= self.screen.grid.rows() {
+                self.cursor.row = self.screen.grid.rows() - 1;
                 self.scroll_up();
             }
         }
@@ -506,13 +503,8 @@ impl Performer<'_> {
         self.wrap_if_needed();
         let row = self.cursor.row;
         let col = self.cursor.col;
-        if let Some(cell) = self.grid.cell_mut(row, col) {
-            cell.character = c;
-            cell.foreground = self.current_cell.foreground.clone();
-            cell.background = self.current_cell.background.clone();
-            cell.attributes = self.current_cell.attributes;
-        }
-        if self.cursor.col + 1 < self.grid.cols() {
+        self.screen.set_cell_style(row, col, c, *self.current_style_id);
+        if self.cursor.col + 1 < self.screen.grid.cols() {
             self.cursor.col += 1;
         } else {
             *self.pending_wrap = true;
@@ -521,7 +513,7 @@ impl Performer<'_> {
 
     fn line_feed(&mut self) {
         *self.pending_wrap = false;
-        if self.cursor.row + 1 >= self.grid.rows() {
+        if self.cursor.row + 1 >= self.screen.grid.rows() {
             self.scroll_up();
         } else {
             self.cursor.row += 1;
@@ -529,49 +521,66 @@ impl Performer<'_> {
     }
 
     fn scroll_up(&mut self) {
-        let rows = self.grid.rows();
-        let cols = self.grid.cols();
+        let rows = self.screen.grid.rows();
+        let cols = self.screen.grid.cols();
         for r in 0..rows - 1 {
             for c in 0..cols {
-                let cell = self.grid.cell(r + 1, c).unwrap().clone();
-                *self.grid.cell_mut(r, c).unwrap() = cell;
+                let cell = self.screen.grid.cell(r + 1, c).unwrap().clone();
+                let old_id = self.screen.grid.cell(r, c).unwrap().style_id;
+                self.screen.styles.release(old_id);
+                self.screen.styles.use_(cell.style_id);
+                *self.screen.grid.cell_mut(r, c).unwrap() = cell;
             }
         }
-        for c in 0..cols {
-            *self.grid.cell_mut(rows - 1, c).unwrap() = Cell::default();
+        let bottom = rows - 1;
+        if let Some(row_ref) = self.screen.grid.row_mut(bottom) {
+            if row_ref.styled {
+                for c in 0..cols {
+                    self.screen.styles.release(row_ref.cells[c].style_id);
+                }
+            }
+            for c in 0..cols {
+                row_ref.cells[c].character = ' ';
+                row_ref.cells[c].style_id = 0;
+            }
         }
     }
 
     fn reset_state(&mut self) {
-        let rows = self.grid.rows();
-        let cols = self.grid.cols();
-        *self.grid = Grid::new(rows, cols);
+        let rows = self.screen.grid.rows();
+        let cols = self.screen.grid.cols();
+        self.screen.release_all_cells();
+        *self.screen = Screen::new(rows, cols);
         *self.cursor = Cursor::default();
         *self.saved_cursor = Cursor::default();
-        *self.current_cell = Cell::default();
+        *self.current_style = Style::default();
+        *self.current_style_id = 0;
         *self.pending_wrap = false;
-        *self.alt_grid = None;
+        *self.alt_screen = None;
         *self.alt_saved_cursor = None;
         *self.bracketed_paste = false;
     }
 
     fn enter_alternate_screen(&mut self) {
-        if self.alt_grid.is_some() {
+        if self.alt_screen.is_some() {
             return;
         }
         *self.alt_saved_cursor = Some(self.cursor.clone());
-        let rows = self.grid.rows();
-        let cols = self.grid.cols();
-        let fresh = Grid::new(rows, cols);
-        let old_grid = std::mem::replace(self.grid, fresh);
-        *self.alt_grid = Some(old_grid);
+        let rows = self.screen.grid.rows();
+        let cols = self.screen.grid.cols();
+        let fresh = Screen::new(rows, cols);
+        let old_screen = std::mem::replace(self.screen, fresh);
+        *self.current_style_id = self.screen.styles.lookup_or_insert(self.current_style.clone());
+        *self.alt_screen = Some(old_screen);
         *self.cursor = Cursor::default();
         *self.pending_wrap = false;
     }
 
     fn leave_alternate_screen(&mut self) {
-        if let Some(alt) = self.alt_grid.take() {
-            let _ = std::mem::replace(self.grid, alt);
+        if let Some(alt) = self.alt_screen.take() {
+            self.screen.release_all_cells();
+            *self.screen = alt;
+            *self.current_style_id = self.screen.styles.lookup_or_insert(self.current_style.clone());
             if let Some(saved) = self.alt_saved_cursor.take() {
                 *self.cursor = saved;
             }
@@ -598,7 +607,7 @@ impl Performer<'_> {
                 }
             }
             1049 => {
-                if self.alt_grid.is_some() {
+                if self.alt_screen.is_some() {
                     1
                 } else {
                     2
@@ -611,7 +620,7 @@ impl Performer<'_> {
                     2
                 }
             }
-        _ => 2,
+            _ => 2,
         };
         push_response(
             self.pending_responses,
@@ -645,8 +654,8 @@ impl Performer<'_> {
                 _ => {}
             },
             't' if intermediates.is_empty() && params.first() == Some(&18) => {
-                let rows = self.grid.rows();
-                let cols = self.grid.cols();
+                let rows = self.screen.grid.rows();
+                let cols = self.screen.grid.cols();
                 push_response(
                     self.pending_responses,
                     format!("\x1b[8;{rows};{cols}t").as_bytes(),
@@ -680,7 +689,7 @@ impl vte::Perform for Performer<'_> {
             0x09 => {
                 *self.pending_wrap = false;
                 let next_tab = ((self.cursor.col / 8) + 1) * 8;
-                self.cursor.col = next_tab.min(self.grid.cols() - 1);
+                self.cursor.col = next_tab.min(self.screen.grid.cols() - 1);
             }
             _ => {}
         }
@@ -728,11 +737,11 @@ impl vte::Perform for Performer<'_> {
             }
             'B' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
-                self.cursor.row = (self.cursor.row + n).min(self.grid.rows() - 1);
+                self.cursor.row = (self.cursor.row + n).min(self.screen.grid.rows() - 1);
             }
             'C' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
-                self.cursor.col = (self.cursor.col + n).min(self.grid.cols() - 1);
+                self.cursor.col = (self.cursor.col + n).min(self.screen.grid.cols() - 1);
             }
             'D' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
@@ -741,26 +750,27 @@ impl vte::Perform for Performer<'_> {
             'H' => {
                 let row = params.first().copied().unwrap_or(1).max(1) as usize;
                 let col = params.get(1).copied().unwrap_or(1).max(1) as usize;
-                self.cursor.row = (row.saturating_sub(1)).min(self.grid.rows() - 1);
-                self.cursor.col = (col.saturating_sub(1)).min(self.grid.cols() - 1);
+                self.cursor.row = (row.saturating_sub(1)).min(self.screen.grid.rows() - 1);
+                self.cursor.col = (col.saturating_sub(1)).min(self.screen.grid.cols() - 1);
             }
             'J' => {
                 let mode = params.first().copied().unwrap_or(0);
-                erase_display_impl(self.grid, self.cursor, mode);
+                erase_display_impl(self.screen, self.cursor, mode);
             }
             'K' => {
                 let mode = params.first().copied().unwrap_or(0);
-                erase_line_impl(self.grid, self.cursor, mode);
+                erase_line_impl(self.screen, self.cursor, mode);
             }
             'm' => {
-                sgr_apply_impl(self.current_cell, &params);
+                sgr_apply_impl(self.current_style, &params);
+                *self.current_style_id = self.screen.styles.lookup_or_insert(self.current_style.clone());
             }
             's' => {
                 *self.saved_cursor = self.cursor.clone();
             }
             'u' => {
-                self.cursor.row = self.saved_cursor.row.min(self.grid.rows() - 1);
-                self.cursor.col = self.saved_cursor.col.min(self.grid.cols() - 1);
+                self.cursor.row = self.saved_cursor.row.min(self.screen.grid.rows() - 1);
+                self.cursor.col = self.saved_cursor.col.min(self.screen.grid.cols() - 1);
                 self.cursor.visible = self.saved_cursor.visible;
             }
             _ => {}
