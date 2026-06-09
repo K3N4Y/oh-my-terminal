@@ -15,4 +15,6 @@ terminal-renderer = { version = "0.1.0", path = "../terminal-renderer" }
 terminal-runtime = { version = "0.1.0", path = "../terminal-runtime" }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+toml = "0.8"
+dirs = "5"
 winit = "0.30.13"
