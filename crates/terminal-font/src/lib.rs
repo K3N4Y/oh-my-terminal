@@ -73,12 +73,12 @@ pub struct FontSystem {
 }
 
 impl FontSystem {
-    pub fn load_default(pixel_size: f32) -> Result<Self, FontError> {
+    pub fn load_default(family: &str, pixel_size: f32) -> Result<Self, FontError> {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
 
         let normal_query = fontdb::Query {
-            families: &[fontdb::Family::Monospace],
+            families: &[fontdb::Family::Name(family), fontdb::Family::Monospace],
             weight: fontdb::Weight::NORMAL,
             stretch: fontdb::Stretch::Normal,
             style: fontdb::Style::Normal,
@@ -86,18 +86,33 @@ impl FontSystem {
 
         let normal_id = db
             .query(&normal_query)
+            .or_else(|| {
+                let fallback = fontdb::Query {
+                    families: &[fontdb::Family::Monospace],
+                    weight: fontdb::Weight::NORMAL,
+                    stretch: fontdb::Stretch::Normal,
+                    style: fontdb::Style::Normal,
+                };
+                db.query(&fallback)
+            })
             .or_else(|| db.faces().next().map(|face| face.id))
             .ok_or(FontError::NoMonospaceFont)?;
 
         let normal_face = load_face(&db, normal_id)?;
-        let family_name = db
-            .face(normal_id)
-            .and_then(|face| face.families.first().map(|(name, _)| name.clone()));
 
-        let family = family_name
-            .as_deref()
-            .map(fontdb::Family::Name)
-            .unwrap_or(fontdb::Family::Monospace);
+        let actual_family = db
+            .face(normal_id)
+            .and_then(|face| face.families.first().map(|(name, _)| name.clone()))
+            .unwrap_or_default();
+
+        if !actual_family.to_lowercase().contains(&family.to_lowercase()) {
+            eprintln!(
+                "warning: font '{}' not found, using '{}' instead",
+                family, actual_family
+            );
+        }
+
+        let family = fontdb::Family::Name(actual_family.as_str());
 
         let bold_face = query_face(&db, &family, fontdb::Weight::BOLD, fontdb::Style::Normal)
             .unwrap_or_else(|| normal_face.clone());
