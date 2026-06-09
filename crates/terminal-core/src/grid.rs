@@ -1,43 +1,64 @@
 use crate::cell::Cell;
 
+pub struct Row {
+    pub cells: Vec<Cell>,
+    pub styled: bool,
+}
+
+impl Row {
+    pub fn new(cols: usize) -> Self {
+        Row {
+            cells: vec![Cell::default(); cols],
+            styled: false,
+        }
+    }
+}
+
 pub struct Grid {
-    cells: Vec<Cell>,
-    rows: usize,
+    rows: Vec<Row>,
     cols: usize,
     dirty: Vec<bool>,
 }
 
 impl Grid {
     pub fn new(rows: usize, cols: usize) -> Self {
-        let mut cells = Vec::with_capacity(rows * cols);
-        cells.resize_with(rows * cols, Cell::default);
         Grid {
-            cells,
-            rows,
+            rows: (0..rows).map(|_| Row::new(cols)).collect(),
             cols,
             dirty: vec![true; rows],
         }
     }
 
     pub fn cell(&self, row: usize, col: usize) -> Option<&Cell> {
-        if row < self.rows && col < self.cols {
-            Some(&self.cells[row * self.cols + col])
+        if row < self.rows.len() && col < self.cols {
+            Some(&self.rows[row].cells[col])
         } else {
             None
         }
     }
 
     pub fn cell_mut(&mut self, row: usize, col: usize) -> Option<&mut Cell> {
-        if row < self.rows && col < self.cols {
+        if row < self.rows.len() && col < self.cols {
             self.dirty[row] = true;
-            Some(&mut self.cells[row * self.cols + col])
+            Some(&mut self.rows[row].cells[col])
         } else {
             None
         }
     }
 
+    pub fn row(&self, row: usize) -> Option<&Row> {
+        self.rows.get(row)
+    }
+
+    pub fn row_mut(&mut self, row: usize) -> Option<&mut Row> {
+        self.rows.get_mut(row).map(|r| {
+            self.dirty[row] = true;
+            r
+        })
+    }
+
     pub fn rows(&self) -> usize {
-        self.rows
+        self.rows.len()
     }
 
     pub fn cols(&self) -> usize {
@@ -45,20 +66,25 @@ impl Grid {
     }
 
     pub fn resize(&mut self, new_rows: usize, new_cols: usize) {
-        let mut new_cells = Vec::with_capacity(new_rows * new_cols);
-        new_cells.resize_with(new_rows * new_cols, Cell::default);
+        let old_rows = self.rows.len();
+        let old_cols = self.cols;
+        let copy_rows = old_rows.min(new_rows);
+        let copy_cols = old_cols.min(new_cols);
 
-        let copy_rows = self.rows.min(new_rows);
-        let copy_cols = self.cols.min(new_cols);
-
+        let mut new_rows_vec = Vec::with_capacity(new_rows);
         for r in 0..copy_rows {
+            let mut new_row = Row::new(new_cols);
             for c in 0..copy_cols {
-                new_cells[r * new_cols + c] = self.cells[r * self.cols + c].clone();
+                new_row.cells[c] = self.rows[r].cells[c].clone();
             }
+            new_row.styled = self.rows[r].styled;
+            new_rows_vec.push(new_row);
+        }
+        for _ in copy_rows..new_rows {
+            new_rows_vec.push(Row::new(new_cols));
         }
 
-        self.cells = new_cells;
-        self.rows = new_rows;
+        self.rows = new_rows_vec;
         self.cols = new_cols;
         self.dirty = vec![true; new_rows];
     }
@@ -74,6 +100,14 @@ impl Grid {
             .iter()
             .enumerate()
             .filter_map(|(i, &dirty)| if dirty { Some(i) } else { None })
+    }
+
+    pub fn swap_rows(&mut self, a: usize, b: usize) {
+        if a < self.rows.len() && b < self.rows.len() {
+            self.rows.swap(a, b);
+            self.dirty[a] = true;
+            self.dirty[b] = true;
+        }
     }
 }
 
@@ -113,6 +147,22 @@ mod tests {
         assert!(grid.cell_mut(3, 0).is_none());
         assert!(grid.cell_mut(0, 4).is_none());
         assert!(grid.cell_mut(usize::MAX, usize::MAX).is_none());
+    }
+
+    #[test]
+    fn row_starts_with_styled_false() {
+        let grid = Grid::new(1, 1);
+        assert!(!grid.row(0).unwrap().styled);
+    }
+
+    #[test]
+    fn swap_rows_exchanges_cells() {
+        let mut grid = Grid::new(2, 1);
+        grid.cell_mut(0, 0).unwrap().character = 'A';
+        grid.cell_mut(1, 0).unwrap().character = 'B';
+        grid.swap_rows(0, 1);
+        assert_eq!(grid.cell(0, 0).unwrap().character, 'B');
+        assert_eq!(grid.cell(1, 0).unwrap().character, 'A');
     }
 
     proptest::proptest! {
