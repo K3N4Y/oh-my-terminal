@@ -280,11 +280,14 @@ impl Runtime {
 
         #[cfg(target_os = "linux")]
         let eventfd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK) };
+        #[cfg(target_os = "linux")]
+        if eventfd < 0 {
+            return Err(RuntimeError::Io(std::io::Error::last_os_error()));
+        }
 
         let pty_child = pty.child();
 
         let (reader_transport, reader_shutdown) = ShutdownFile::new(reader_file);
-        #[cfg(target_os = "linux")]
         let reader_handle = worker::spawn_reader(
             reader_transport,
             terminal,
@@ -292,16 +295,8 @@ impl Runtime {
             input_tx.clone(),
             shutdown_rx.clone(),
             &config,
+            #[cfg(target_os = "linux")]
             Some(eventfd),
-        );
-        #[cfg(not(target_os = "linux"))]
-        let reader_handle = worker::spawn_reader(
-            reader_transport,
-            terminal,
-            event_tx.clone(),
-            input_tx.clone(),
-            shutdown_rx.clone(),
-            &config,
         );
         let writer_handle = worker::spawn_writer(writer_file, input_rx);
 
@@ -357,7 +352,6 @@ impl Runtime {
         let (input_tx, input_rx) = bounded(config.input_capacity);
         let (shutdown_tx, shutdown_rx) = bounded(1);
 
-        #[cfg(target_os = "linux")]
         let reader_handle = worker::spawn_reader(
             reader_transport,
             terminal,
@@ -365,16 +359,8 @@ impl Runtime {
             input_tx.clone(),
             shutdown_rx.clone(),
             &config,
+            #[cfg(target_os = "linux")]
             None,
-        );
-        #[cfg(not(target_os = "linux"))]
-        let reader_handle = worker::spawn_reader(
-            reader_transport,
-            terminal,
-            event_tx,
-            input_tx.clone(),
-            shutdown_rx.clone(),
-            &config,
         );
         let writer_handle = worker::spawn_writer(writer_transport, input_rx);
 
