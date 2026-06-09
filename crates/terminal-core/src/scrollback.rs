@@ -18,6 +18,10 @@ pub struct ScrollbackBuffer {
     cols: usize,
 }
 
+// SAFETY: ScrollbackBuffer's raw pointer operations are confined to &mut self methods.
+// The type is only accessed through Arc<Mutex<Terminal>> which provides exclusive access.
+unsafe impl Send for ScrollbackBuffer {}
+
 impl ScrollbackBuffer {
     pub fn new(max_rows: usize, cols: usize) -> Self {
         ScrollbackBuffer {
