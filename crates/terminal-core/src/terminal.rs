@@ -341,6 +341,22 @@ impl Terminal {
         std::mem::take(&mut self.pending_responses)
     }
 
+    pub fn viewport_offset(&self) -> usize {
+        self.screen.grid.viewport_offset()
+    }
+
+    pub fn needs_auto_scroll(&self) -> bool {
+        self.screen.grid.needs_auto_scroll()
+    }
+
+    pub fn clear_auto_scroll(&mut self) {
+        self.screen.grid.clear_auto_scroll();
+    }
+
+    pub fn scrollback(&self) -> &crate::scrollback::ScrollbackBuffer {
+        &self.screen.scrollback
+    }
+
     pub fn mouse_mode(&self) -> MouseMode {
         self.mouse_mode
     }
@@ -402,6 +418,9 @@ impl Terminal {
         let rows = self.screen.grid.rows();
         if self.cursor.row == self.scroll_bottom {
             self.scroll_up_fast();
+            if self.screen.grid.viewport_offset() > 0 {
+                self.screen.grid.set_needs_auto_scroll();
+            }
         } else if self.cursor.row + 1 >= rows {
             self.cursor.row = rows.saturating_sub(1);
         } else {
@@ -412,6 +431,9 @@ impl Terminal {
     fn scroll_up_fast(&mut self) {
         self.screen
             .scroll_region_up(self.scroll_top, self.scroll_bottom, 1);
+        if self.screen.grid.viewport_offset() > 0 {
+            self.screen.grid.set_needs_auto_scroll();
+        }
     }
 
     fn process_plain_text(&mut self, bytes: &[u8]) {
@@ -691,6 +713,9 @@ impl Performer<'_> {
         let top = *self.scroll_top;
         let bottom = *self.scroll_bottom;
         self.screen.scroll_region_up(top, bottom, 1);
+        if self.screen.grid.viewport_offset() > 0 {
+            self.screen.grid.set_needs_auto_scroll();
+        }
     }
 
     fn reset_state(&mut self) {
