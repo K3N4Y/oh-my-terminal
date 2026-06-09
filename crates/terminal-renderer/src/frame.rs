@@ -1,4 +1,4 @@
-use terminal_core::{Attributes, Cell, Color, Terminal};
+use terminal_core::{Color, Terminal};
 use terminal_font::FontSystem;
 
 #[repr(C)]
@@ -92,12 +92,13 @@ impl FrameBuilder {
         for &row in rows_to_process {
             for col in 0..cols {
                 let cell = grid.cell(row, col).unwrap();
-                let (fg_color, bg_color) = resolve_cell_colors(cell);
+                let style = terminal.style(cell.style_id);
+                let (fg_color, bg_color) = resolve_cell_colors(style);
                 let cell_x = col as f32 * cell_w;
                 let cell_y = row as f32 * cell_h;
 
                 if bg_color != default_bg
-                    || cell.attributes.contains(Attributes::INVERSE)
+                    || style.attributes.contains(terminal_core::Attributes::INVERSE)
                 {
                     self.backgrounds.push(BackgroundInstance {
                         position: [cell_x, cell_y],
@@ -107,8 +108,8 @@ impl FrameBuilder {
                 }
 
                 if cell.character != ' ' && !cell.character.is_control() {
-                    let bold = cell.attributes.contains(Attributes::BOLD);
-                    let italic = cell.attributes.contains(Attributes::ITALIC);
+                    let bold = style.attributes.contains(terminal_core::Attributes::BOLD);
+                    let italic = style.attributes.contains(terminal_core::Attributes::ITALIC);
                     if let Ok(glyph) = self.fonts.rasterize_styled(cell.character, bold, italic) {
                         let atlas = glyph.atlas;
                         let x = cell_x + glyph.left as f32;
@@ -129,7 +130,7 @@ impl FrameBuilder {
                     }
                 }
 
-                if cell.attributes.contains(Attributes::UNDERLINE) {
+                if style.attributes.contains(terminal_core::Attributes::UNDERLINE) {
                     self.backgrounds.push(BackgroundInstance {
                         position: [cell_x, cell_y + cell_h - underline_height],
                         size: [cell_w, underline_height],
@@ -165,15 +166,15 @@ impl FrameBuilder {
     }
 }
 
-fn resolve_cell_colors(cell: &Cell) -> ([f32; 4], [f32; 4]) {
-    let mut fg = resolve_color(&cell.foreground, true);
-    let mut bg = resolve_color(&cell.background, false);
+fn resolve_cell_colors(style: &terminal_core::Style) -> ([f32; 4], [f32; 4]) {
+    let mut fg = resolve_color(&style.foreground, true);
+    let mut bg = resolve_color(&style.background, false);
 
-    if cell.attributes.contains(Attributes::INVERSE) {
+    if style.attributes.contains(terminal_core::Attributes::INVERSE) {
         std::mem::swap(&mut fg, &mut bg);
     }
 
-    if cell.attributes.contains(Attributes::BOLD) {
+    if style.attributes.contains(terminal_core::Attributes::BOLD) {
         fg = brighten_rgba(fg);
     }
 
