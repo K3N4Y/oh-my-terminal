@@ -53,6 +53,7 @@ pub(crate) fn spawn_reader<T: PtyTransport + 'static>(
     input_tx: Sender<Vec<u8>>,
     shutdown_rx: Receiver<()>,
     config: &RuntimeConfig,
+    #[cfg(target_os = "linux")] shutdown_fd: Option<RawFd>,
 ) -> JoinHandle<()> {
     let read_buffer_size = config.read_buffer_size;
     std::thread::spawn(move || {
@@ -63,6 +64,8 @@ pub(crate) fn spawn_reader<T: PtyTransport + 'static>(
             input_tx,
             shutdown_rx,
             read_buffer_size,
+            #[cfg(target_os = "linux")]
+            shutdown_fd,
         );
     })
 }
@@ -74,13 +77,73 @@ fn reader_loop<T: PtyTransport>(
     input_tx: Sender<Vec<u8>>,
     shutdown_rx: Receiver<()>,
     read_buffer_size: usize,
+    #[cfg(target_os = "linux")] shutdown_fd: Option<std::os::fd::RawFd>,
 ) {
     let mut buf = vec![0u8; read_buffer_size];
+
+    #[cfg(target_os = "linux")]
+    if let Some(shutdown_fd) = shutdown_fd {
+        let pty_fd = transport.as_raw_fd();
+        loop {
+            let mut pollfds = [
+                libc::pollfd { fd: pty_fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: shutdown_fd, events: libc::POLLIN, revents: 0 },
+            ];
+            match unsafe { libc::poll(pollfds.as_mut_ptr(), 2, -1) } {
+                n if n > 0 => {
+                    if pollfds[1].revents & libc::POLLIN != 0 {
+                        break;
+                    }
+                    if pollfds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                        break;
+                    }
+                    if pollfds[0].revents & libc::POLLIN == 0 {
+                        continue;
+                    }
+                }
+                _ => break,
+            }
+
+            match transport.try_read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut total = n;
+                    loop {
+                        if total >= read_buffer_size {
+                            break;
+                        }
+                        match transport.try_read(&mut buf[total..]) {
+                            Ok(0) => break,
+                            Ok(m) => total += m,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => break,
+                        }
+                    }
+                    let mut term = terminal.lock().unwrap();
+                    term.process(&buf[..total]);
+                    let responses = term.take_responses();
+                    drop(term);
+                    if !responses.is_empty() {
+                        let _ = input_tx.try_send(responses);
+                    }
+                    if event_tx.try_send(RuntimeEvent::OutputProcessed).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+        return;
+    }
+
+    // Non-Linux path (unchanged busy-poll — falls through when shutdown_fd is None)
     loop {
         if shutdown_rx.try_recv().is_ok() {
             break;
         }
-
         match transport.try_read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -96,16 +159,13 @@ fn reader_loop<T: PtyTransport>(
                         Err(_) => break,
                     }
                 }
-
                 let mut term = terminal.lock().unwrap();
                 term.process(&buf[..total]);
                 let responses = term.take_responses();
                 drop(term);
-
                 if !responses.is_empty() {
                     let _ = input_tx.try_send(responses);
                 }
-
                 if event_tx.try_send(RuntimeEvent::OutputProcessed).is_err() {
                     break;
                 }

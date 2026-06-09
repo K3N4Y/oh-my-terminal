@@ -286,6 +286,7 @@ impl Runtime {
             input_tx.clone(),
             shutdown_rx.clone(),
             &config,
+            None,
         );
         let writer_handle = worker::spawn_writer(writer_file, input_rx);
 
@@ -346,6 +347,7 @@ impl Runtime {
             input_tx.clone(),
             shutdown_rx.clone(),
             &config,
+            None,
         );
         let writer_handle = worker::spawn_writer(writer_transport, input_rx);
 
