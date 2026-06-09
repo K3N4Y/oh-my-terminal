@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -37,6 +38,11 @@ impl<T: PtyTransport> PtyTransport for SharedTransport<T> {
 
     fn mark_shutdown(&self) {
         self.0.lock().unwrap().mark_shutdown()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.lock().unwrap().as_raw_fd()
     }
 }
 

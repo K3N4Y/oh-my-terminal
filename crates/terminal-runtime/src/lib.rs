@@ -1,7 +1,7 @@
 mod worker;
 
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,12 +17,14 @@ pub trait PtyTransport: Read + Write + Send {
     fn try_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
     fn is_readable(&self) -> std::io::Result<bool>;
     fn mark_shutdown(&self);
+    #[cfg(target_os = "linux")]
+    fn as_raw_fd(&self) -> RawFd;
 }
 
 impl PtyTransport for std::fs::File {
     fn try_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let mut pollfd = libc::pollfd {
-            fd: self.as_raw_fd(),
+            fd: AsRawFd::as_raw_fd(self),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -41,7 +43,7 @@ impl PtyTransport for std::fs::File {
 
     fn is_readable(&self) -> std::io::Result<bool> {
         let mut pollfd = libc::pollfd {
-            fd: self.as_raw_fd(),
+            fd: AsRawFd::as_raw_fd(self),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -56,6 +58,11 @@ impl PtyTransport for std::fs::File {
     }
 
     fn mark_shutdown(&self) {}
+
+    #[cfg(target_os = "linux")]
+    fn as_raw_fd(&self) -> RawFd {
+        AsRawFd::as_raw_fd(self)
+    }
 }
 
 #[derive(Debug)]
@@ -153,7 +160,7 @@ impl PtyTransport for ShutdownFile {
             return Ok(0);
         }
         let mut pollfd = libc::pollfd {
-            fd: self.file.as_raw_fd(),
+            fd: AsRawFd::as_raw_fd(&self.file),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -175,7 +182,7 @@ impl PtyTransport for ShutdownFile {
             return Ok(false);
         }
         let mut pollfd = libc::pollfd {
-            fd: self.file.as_raw_fd(),
+            fd: AsRawFd::as_raw_fd(&self.file),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -191,6 +198,11 @@ impl PtyTransport for ShutdownFile {
 
     fn mark_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn as_raw_fd(&self) -> RawFd {
+        AsRawFd::as_raw_fd(&self.file)
     }
 }
 
@@ -232,6 +244,11 @@ impl<T: Read + Write + Send> PtyTransport for TestAdapter<T> {
 
     fn mark_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn as_raw_fd(&self) -> RawFd {
+        -1
     }
 }
 
