@@ -98,4 +98,41 @@ mod tests {
             assert_eq!(page.rows[0].cells[5].character, 'X');
         }
     }
+
+    #[test]
+    fn push_row_creates_second_page_when_first_fills() {
+        let mut sb = ScrollbackBuffer::new(10000, 80);
+        for _ in 0..PAGE_ROWS + 1 {
+            sb.push_row(Row::new(80));
+        }
+        assert_eq!(sb.total_rows(), PAGE_ROWS + 1);
+        unsafe {
+            let head = &*sb.head;
+            assert!(!head.next.is_null());
+            let second = &*head.next;
+            assert_eq!(head.rows.len(), PAGE_ROWS);
+            assert_eq!(second.rows.len(), 1);
+            assert_eq!(second.prev, sb.head);
+            assert_eq!(head.next, sb.tail);
+        }
+    }
+
+    #[test]
+    fn push_row_three_pages_links_correctly() {
+        let mut sb = ScrollbackBuffer::new(10000, 80);
+        for _ in 0..(PAGE_ROWS * 2 + 5) {
+            sb.push_row(Row::new(80));
+        }
+        assert_eq!(sb.total_rows(), PAGE_ROWS * 2 + 5);
+        unsafe {
+            let first = &*sb.head;
+            let second = &*first.next;
+            let third = &*second.next;
+            assert_eq!(first.rows.len(), PAGE_ROWS);
+            assert_eq!(second.rows.len(), PAGE_ROWS);
+            assert_eq!(third.rows.len(), 5);
+            assert!(third.next.is_null());
+            assert_eq!(sb.tail as *const Page, third as *const Page);
+        }
+    }
 }
