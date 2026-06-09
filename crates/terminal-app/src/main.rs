@@ -148,7 +148,7 @@ impl ApplicationHandler for App {
         self.font_metrics = Some(metrics);
 
         let size = window.inner_size();
-        let renderer = match pollster::block_on(Renderer::new(Arc::clone(&window), size)) {
+        let renderer = match pollster::block_on(Renderer::new(Arc::clone(&window), size, config.palette.background)) {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("failed to create renderer: {}", e);

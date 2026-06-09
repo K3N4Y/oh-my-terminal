@@ -49,6 +49,7 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     size: winit::dpi::PhysicalSize<u32>,
+    clear_color: wgpu::Color,
     bg_pipeline: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
     vertex_buffer: wgpu::Buffer,
@@ -67,6 +68,7 @@ impl Renderer {
     pub async fn new(
         window: std::sync::Arc<winit::window::Window>,
         size: winit::dpi::PhysicalSize<u32>,
+        clear_color: [f32; 4],
     ) -> Result<Self, RenderError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
@@ -368,6 +370,12 @@ impl Renderer {
             queue,
             config,
             size,
+            clear_color: wgpu::Color {
+                r: clear_color[0] as f64,
+                g: clear_color[1] as f64,
+                b: clear_color[2] as f64,
+                a: clear_color[3] as f64,
+            },
             bg_pipeline,
             glyph_pipeline,
             vertex_buffer,
@@ -481,7 +489,7 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load: wgpu::LoadOp::Clear(self.clear_color),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
