@@ -55,6 +55,9 @@ pub struct StyleTable {
     mask: usize,
     free_ids: Vec<u16>,
     dead_count: usize,
+    /// Number of non-empty table slots (live entries + tombstones). Drives
+    /// load-factor based growth so probe sequences stay short.
+    occupied: usize,
 }
 
 const TOMBSTONE: u16 = u16::MAX;
@@ -79,6 +82,7 @@ impl StyleTable {
             mask: cap - 1,
             free_ids: Vec::new(),
             dead_count: 0,
+            occupied: 0,
         }
     }
 
@@ -130,7 +134,7 @@ impl StyleTable {
 
     fn find(&self, hash: u64, style: &Style) -> Option<u16> {
         let mut bucket = hash as usize & self.mask;
-        let mut psl: u8 = 0;
+        let mut psl: usize = 0;
         loop {
             let id = self.table[bucket];
             if id == 0 {
@@ -145,19 +149,31 @@ impl StyleTable {
             if entry.style == *style {
                 return Some(id);
             }
-            if psl > entry.psl {
+            if psl > entry.psl as usize {
                 return None;
             }
             bucket = (bucket + 1) & self.mask;
             psl += 1;
-            if psl as usize > self.mask {
+            if psl > self.mask {
                 return None;
             }
         }
     }
 
     fn insert(&mut self, hash: u64, style: Style) -> u16 {
-        let id = self.allocate_id();
+        // Grow before the table gets too full (>= 7/8 load). High-cardinality
+        // styles (e.g. truecolor) would otherwise produce long probe sequences.
+        if (self.occupied + 1) * 8 >= self.table.len() * 7 {
+            self.grow();
+        }
+
+        let id = match self.allocate_id() {
+            Some(id) => id,
+            // Id space exhausted: fall back to the default style rather than
+            // corrupting the table. Cells render with default styling, which is
+            // graceful degradation under pathological style cardinality.
+            None => return 0,
+        };
         if id as usize >= self.entries.len() {
             self.entries.push(StyleEntry {
                 style: style.clone(),
@@ -177,22 +193,26 @@ impl StyleTable {
 
         let mut bucket = hash as usize & self.mask;
         let mut current_id = id;
-        let mut current_psl: u8 = 0;
+        let mut current_psl: usize = 0;
 
         loop {
             let occupant = self.table[bucket];
             if occupant == 0 || occupant == TOMBSTONE {
+                // A 0 slot was empty; a TOMBSTONE slot was already counted.
+                if occupant == 0 {
+                    self.occupied += 1;
+                }
                 self.table[bucket] = current_id;
                 self.entries[current_id as usize].bucket = bucket;
-                self.entries[current_id as usize].psl = current_psl;
+                self.entries[current_id as usize].psl = current_psl.min(u8::MAX as usize) as u8;
                 break;
             }
 
-            let occ_psl = self.entries[occupant as usize].psl;
+            let occ_psl = self.entries[occupant as usize].psl as usize;
             if current_psl > occ_psl {
                 self.table[bucket] = current_id;
                 self.entries[current_id as usize].bucket = bucket;
-                self.entries[current_id as usize].psl = current_psl;
+                self.entries[current_id as usize].psl = current_psl.min(u8::MAX as usize) as u8;
 
                 current_id = occupant;
                 current_psl = occ_psl;
@@ -201,7 +221,7 @@ impl StyleTable {
             bucket = (bucket + 1) & self.mask;
             current_psl += 1;
 
-            if current_psl as usize > self.mask {
+            if current_psl > self.mask {
                 let original_style = style.clone();
                 self.grow();
                 let new_hash = self.hash_style(&original_style);
@@ -215,11 +235,19 @@ impl StyleTable {
         id
     }
 
-    fn allocate_id(&mut self) -> u16 {
+    /// Allocate a fresh style id, reusing a freed one when available. Returns
+    /// `None` once the u16 id space is exhausted (ids must stay below TOMBSTONE
+    /// and non-zero), so callers can degrade gracefully instead of truncating
+    /// into a TOMBSTONE-colliding id.
+    fn allocate_id(&mut self) -> Option<u16> {
         if let Some(id) = self.free_ids.pop() {
-            return id;
+            return Some(id);
         }
-        self.entries.len() as u16
+        if self.entries.len() < TOMBSTONE as usize {
+            Some(self.entries.len() as u16)
+        } else {
+            None
+        }
     }
 
     fn grow(&mut self) {
@@ -235,24 +263,29 @@ impl StyleTable {
         }
         self.dead_count = self.free_ids.len();
 
+        let mut live = 0;
         for id in 1..self.entries.len() {
             if self.entries[id].ref_count == 0 {
                 continue;
             }
             let hash = self.hash_style(&self.entries[id].style);
             let mut bucket = hash as usize & self.mask;
-            let mut psl: u8 = 0;
+            let mut psl: usize = 0;
             loop {
                 if self.table[bucket] == 0 {
                     self.table[bucket] = id as u16;
                     self.entries[id].bucket = bucket;
-                    self.entries[id].psl = psl;
+                    self.entries[id].psl = psl.min(u8::MAX as usize) as u8;
                     break;
                 }
                 bucket = (bucket + 1) & self.mask;
                 psl += 1;
             }
+            live += 1;
         }
+        // The rebuilt table carries no tombstones, so live entries are the only
+        // occupied slots.
+        self.occupied = live;
     }
 }
 
@@ -359,5 +392,67 @@ mod tests {
         let mut table = StyleTable::new(16);
         table.use_(0);
         table.release(0);
+    }
+
+    #[test]
+    fn many_distinct_truecolor_styles_do_not_overflow() {
+        // Truecolor apps produce huge numbers of distinct styles. The table must
+        // grow by load factor rather than overflowing the probe-length counter.
+        let mut table = StyleTable::new(16);
+        let mut ids = Vec::new();
+        for i in 0..20_000u32 {
+            let style = Style {
+                foreground: Color::Rgb((i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8, 0),
+                background: Color::Rgb(0, ((i >> 4) & 0xFF) as u8, (i & 0xFF) as u8),
+                attributes: Attributes::empty(),
+            };
+            let id = table.lookup_or_insert(style);
+            assert!(id != 0);
+            ids.push(id);
+        }
+        // Every stored style is still retrievable with its exact value.
+        for (i, &id) in ids.iter().enumerate() {
+            let i = i as u32;
+            let s = table.get(id);
+            assert_eq!(
+                s.foreground,
+                Color::Rgb((i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8, 0)
+            );
+        }
+    }
+
+    #[test]
+    fn id_space_exhaustion_degrades_to_default() {
+        // More distinct styles than the u16 id space can hold. Allocation must
+        // refuse gracefully (return the default id 0) rather than truncate into
+        // a TOMBSTONE-colliding id and corrupt the table.
+        let mut table = StyleTable::new(16);
+        let mut exhausted = false;
+        for i in 0..70_000u32 {
+            let style = Style {
+                foreground: Color::Rgb(
+                    (i & 0xFF) as u8,
+                    ((i >> 8) & 0xFF) as u8,
+                    ((i >> 16) & 0xFF) as u8,
+                ),
+                background: Color::Default,
+                attributes: Attributes::empty(),
+            };
+            let id = table.lookup_or_insert(style);
+            assert_ne!(id, TOMBSTONE, "must never hand out a TOMBSTONE id");
+            if id == 0 {
+                exhausted = true;
+            }
+        }
+        assert!(exhausted, "id space should saturate before 70k distinct styles");
+
+        // Styles allocated before exhaustion remain intact and retrievable.
+        let probe = Style {
+            foreground: Color::Rgb(7, 0, 0),
+            background: Color::Default,
+            attributes: Attributes::empty(),
+        };
+        let id = table.lookup_or_insert(probe.clone());
+        assert_eq!(*table.get(id), probe);
     }
 }

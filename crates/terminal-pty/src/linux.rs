@@ -102,6 +102,12 @@ fn build_child_env() -> Result<Vec<CString>, PtyError> {
             );
             continue;
         }
+        // Advertise 24-bit color so TUI apps emit truecolor escapes instead of
+        // falling back to the muted 256-color palette. Drop any inherited value
+        // and force our own.
+        if key == "COLORTERM" {
+            continue;
+        }
 
         let mut item = Vec::new();
         item.extend_from_slice(key.as_os_str().as_bytes());
@@ -113,6 +119,7 @@ fn build_child_env() -> Result<Vec<CString>, PtyError> {
     if !has_term {
         env.push(CString::new("TERM=xterm-256color").map_err(|e| PtyError::Spawn(e.to_string()))?);
     }
+    env.push(CString::new("COLORTERM=truecolor").map_err(|e| PtyError::Spawn(e.to_string()))?);
 
     Ok(env)
 }

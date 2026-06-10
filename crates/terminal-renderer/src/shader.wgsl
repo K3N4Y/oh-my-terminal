@@ -33,9 +33,20 @@ fn vs_bg(
     return VsBgOut(clip, instance_color);
 }
 
+// Convert sRGB-encoded color components to linear space. The surface is an
+// sRGB format, so the hardware re-applies the sRGB curve on write; emitting
+// linear values here keeps the displayed color matching the design palette
+// and makes glyph alpha-blending happen in physically-correct linear space.
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let cutoff = vec3<f32>(0.04045);
+    let lower = c / 12.92;
+    let higher = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(higher, lower, c <= cutoff);
+}
+
 @fragment
 fn fs_bg(in: VsBgOut) -> @location(0) vec4<f32> {
-    return in.color;
+    return vec4<f32>(srgb_to_linear(in.color.rgb), in.color.a);
 }
 
 @vertex
@@ -66,5 +77,5 @@ var atlas_sampler: sampler;
 @fragment
 fn fs_glyph(in: VsGlyphOut) -> @location(0) vec4<f32> {
     let alpha = textureSample(atlas_texture, atlas_sampler, in.uv).r;
-    return vec4<f32>(in.color.rgb, in.color.a * alpha);
+    return vec4<f32>(srgb_to_linear(in.color.rgb), in.color.a * alpha);
 }
