@@ -2,7 +2,9 @@ mod frame;
 mod gpu;
 pub mod palette;
 
-pub use frame::{BackgroundInstance, FrameBuilder, GlyphInstance, PreparedFrame};
+pub use frame::{
+    BackgroundInstance, FrameBuilder, GlyphInstance, PanelChromeInstance, PreparedFrame,
+};
 pub use gpu::{RenderError, Renderer};
 
 #[allow(dead_code)]

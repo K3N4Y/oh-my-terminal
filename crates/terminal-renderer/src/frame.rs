@@ -15,6 +15,17 @@ pub struct BackgroundInstance {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PanelChromeInstance {
+    pub position: [f32; 2],
+    pub size: [f32; 2],
+    pub radius: f32,
+    pub border_width: f32,
+    pub fill_color: [f32; 4],
+    pub border_color: [f32; 4],
+}
+
+#[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GlyphInstance {
     pub position: [f32; 2],
@@ -25,6 +36,7 @@ pub struct GlyphInstance {
 }
 
 pub struct PreparedFrame {
+    pub panel_chrome: Vec<PanelChromeInstance>,
     pub backgrounds: Vec<BackgroundInstance>,
     pub glyphs: Vec<GlyphInstance>,
     pub cursor: Option<BackgroundInstance>,
@@ -34,6 +46,7 @@ pub struct PreparedFrame {
 impl Default for PreparedFrame {
     fn default() -> Self {
         Self {
+            panel_chrome: Vec::new(),
             backgrounds: Vec::new(),
             glyphs: Vec::new(),
             cursor: None,
@@ -124,7 +137,13 @@ impl FrameBuilder {
         cursor_visual: bool,
         selection: Option<&Selection>,
     ) -> PreparedFrame {
-        self.build_frame(terminal, fonts, RowsToRender::Full, cursor_visual, selection)
+        self.build_frame(
+            terminal,
+            fonts,
+            RowsToRender::Full,
+            cursor_visual,
+            selection,
+        )
     }
 
     pub fn prepare_dirty(&mut self, terminal: &Terminal, fonts: &mut FontSystem) -> PreparedFrame {
@@ -304,6 +323,7 @@ impl FrameBuilder {
         };
 
         PreparedFrame {
+            panel_chrome: Vec::new(),
             backgrounds: std::mem::take(&mut self.backgrounds),
             glyphs: std::mem::take(&mut self.glyphs),
             cursor: cursor_instance,

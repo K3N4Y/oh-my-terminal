@@ -1,7 +1,7 @@
 use terminal_core::{Attributes, Terminal};
 use terminal_font::FontSystem;
-use terminal_renderer::FrameBuilder;
 use terminal_renderer::palette::TerminalPalette;
+use terminal_renderer::{FrameBuilder, PanelChromeInstance, PreparedFrame};
 
 #[test]
 fn full_frame_counts() {
@@ -197,4 +197,32 @@ fn dirty_frame_updates_visible_grid_row_when_viewport_is_scrolled() {
             .any(|bg| bg.position[0] == 0.0 && bg.position[1] > 0.0),
         "expected dirty physical grid row 0 to rebuild a non-top visible viewport row"
     );
+}
+
+#[test]
+fn prepared_frame_defaults_with_empty_panel_chrome() {
+    let frame = PreparedFrame::default();
+    assert!(frame.panel_chrome.is_empty());
+}
+
+#[test]
+fn panel_chrome_instance_is_pod_layout_safe() {
+    let instance = PanelChromeInstance {
+        position: [1.0, 2.0],
+        size: [100.0, 50.0],
+        radius: 10.0,
+        border_width: 1.0,
+        fill_color: [0.1, 0.2, 0.3, 0.4],
+        border_color: [1.0, 1.0, 1.0, 0.45],
+    };
+
+    let bytes = bytemuck::bytes_of(&instance);
+    assert_eq!(bytes.len(), std::mem::size_of::<PanelChromeInstance>());
+    assert_eq!(std::mem::size_of::<PanelChromeInstance>(), 56);
+    assert_eq!(std::mem::offset_of!(PanelChromeInstance, position), 0);
+    assert_eq!(std::mem::offset_of!(PanelChromeInstance, size), 8);
+    assert_eq!(std::mem::offset_of!(PanelChromeInstance, radius), 16);
+    assert_eq!(std::mem::offset_of!(PanelChromeInstance, border_width), 20);
+    assert_eq!(std::mem::offset_of!(PanelChromeInstance, fill_color), 24);
+    assert_eq!(std::mem::offset_of!(PanelChromeInstance, border_color), 40);
 }
