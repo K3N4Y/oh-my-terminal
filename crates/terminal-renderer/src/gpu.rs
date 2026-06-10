@@ -1,4 +1,4 @@
-use crate::{BackgroundInstance, GlyphInstance, PreparedFrame};
+use crate::{BackgroundInstance, GlyphInstance, PanelChromeInstance, PreparedFrame};
 use terminal_font::DirtyAtlasRegion;
 use wgpu::util::DeviceExt;
 
@@ -51,16 +51,19 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     size: winit::dpi::PhysicalSize<u32>,
     clear_color: wgpu::Color,
+    panel_chrome_pipeline: wgpu::RenderPipeline,
     bg_pipeline: wgpu::RenderPipeline,
     glyph_pipeline: wgpu::RenderPipeline,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
+    panel_chrome_instance_buffer: wgpu::Buffer,
     bg_instance_buffer: wgpu::Buffer,
     glyph_instance_buffer: wgpu::Buffer,
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
     atlas_texture: wgpu::Texture,
     atlas_bind_group: wgpu::BindGroup,
+    panel_chrome_instance_capacity: usize,
     bg_instance_capacity: usize,
     glyph_instance_capacity: usize,
 }
@@ -134,6 +137,13 @@ impl Renderer {
         });
 
         let initial_capacity = 4096;
+        let panel_chrome_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("panel_chrome_instance_buffer"),
+            size: (initial_capacity * std::mem::size_of::<PanelChromeInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let bg_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bg_instance_buffer"),
             size: (initial_capacity * std::mem::size_of::<BackgroundInstance>()) as u64,
@@ -254,6 +264,59 @@ impl Renderer {
             bind_group_layouts: &[Some(&uniform_bind_group_layout)],
             immediate_size: 0,
         });
+
+        let panel_chrome_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("panel_chrome_pipeline"),
+                layout: Some(&bg_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_panel"),
+                    buffers: &[
+                        wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<Vertex>() as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+                        },
+                        wgpu::VertexBufferLayout {
+                            array_stride: std::mem::size_of::<PanelChromeInstance>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &wgpu::vertex_attr_array![
+                                1 => Float32x2,
+                                2 => Float32x2,
+                                3 => Float32,
+                                4 => Float32,
+                                5 => Float32x4,
+                                6 => Float32x4,
+                            ],
+                        },
+                    ],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_panel"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
 
         let bg_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("bg_pipeline"),
@@ -377,16 +440,19 @@ impl Renderer {
                 b: clear_color[2] as f64,
                 a: clear_color[3] as f64,
             },
+            panel_chrome_pipeline,
             bg_pipeline,
             glyph_pipeline,
             vertex_buffer,
             index_buffer,
+            panel_chrome_instance_buffer,
             bg_instance_buffer,
             glyph_instance_buffer,
             uniform_buffer,
             uniform_bind_group,
             atlas_texture,
             atlas_bind_group,
+            panel_chrome_instance_capacity: initial_capacity,
             bg_instance_capacity: initial_capacity,
             glyph_instance_capacity: initial_capacity,
         })
@@ -478,8 +544,17 @@ impl Renderer {
             wgpu::CurrentSurfaceTexture::Validation => return Err(RenderError::SurfaceLost),
         };
 
+        self.ensure_panel_chrome_capacity(frame.panel_chrome.len());
         self.ensure_bg_capacity(frame.backgrounds.len() + frame.cursor.is_some() as usize);
         self.ensure_glyph_capacity(frame.glyphs.len());
+
+        if !frame.panel_chrome.is_empty() {
+            self.queue.write_buffer(
+                &self.panel_chrome_instance_buffer,
+                0,
+                bytemuck::cast_slice(&frame.panel_chrome),
+            );
+        }
 
         if !frame.backgrounds.is_empty() {
             self.queue.write_buffer(
@@ -533,6 +608,16 @@ impl Renderer {
                 multiview_mask: None,
             });
 
+            if !frame.panel_chrome.is_empty() {
+                render_pass.set_pipeline(&self.panel_chrome_pipeline);
+                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                render_pass.set_vertex_buffer(1, self.panel_chrome_instance_buffer.slice(..));
+                render_pass
+                    .set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                render_pass.draw_indexed(0..6, 0, 0..frame.panel_chrome.len() as u32);
+            }
+
             let total_bg = frame.backgrounds.len() + frame.cursor.is_some() as usize;
             if total_bg > 0 {
                 render_pass.set_pipeline(&self.bg_pipeline);
@@ -560,6 +645,20 @@ impl Renderer {
         output.present();
 
         Ok(())
+    }
+
+    fn ensure_panel_chrome_capacity(&mut self, count: usize) {
+        if count <= self.panel_chrome_instance_capacity {
+            return;
+        }
+        let new_cap = count.next_power_of_two();
+        self.panel_chrome_instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("panel_chrome_instance_buffer"),
+            size: (new_cap * std::mem::size_of::<PanelChromeInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.panel_chrome_instance_capacity = new_cap;
     }
 
     fn ensure_bg_capacity(&mut self, count: usize) {
