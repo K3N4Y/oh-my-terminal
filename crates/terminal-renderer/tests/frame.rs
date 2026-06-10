@@ -69,9 +69,9 @@ fn bold_renders_glyph() {
 }
 
 #[test]
-fn dirty_frame_only_includes_changed_rows() {
-    let mut terminal = Terminal::new(3, 10);
-    terminal.process(b"Row 0\nRow 1\nRow 2");
+fn dirty_frame_reuses_cached_clean_rows_for_complete_render() {
+    let mut terminal = Terminal::new(2, 3);
+    terminal.process(b"ABC\nDEF");
 
     let fonts = FontSystem::load_default("monospace", 14.0).unwrap();
     let palette = TerminalPalette::nord();
@@ -79,8 +79,71 @@ fn dirty_frame_only_includes_changed_rows() {
     let _ = builder.prepare_full(&terminal);
 
     terminal.grid_mut().clear_dirty();
-    terminal.process(b"\x1b[2;1HModified");
+    terminal.process(b"\x1b[1;1HZ");
 
     let frame = builder.prepare_dirty(&terminal);
-    assert_eq!(frame.dirty_rows, vec![1]);
+
+    // Renderer clears the surface each frame, so dirty preparation must still
+    // return a complete frame while only rebuilding changed rows internally.
+    assert_eq!(frame.glyphs.len(), 6);
+}
+
+#[test]
+fn dropped_frame_reuses_glyph_allocation_on_next_build() {
+    let mut terminal = Terminal::new(1, 5);
+    terminal.process(b"ABCDE");
+
+    let fonts = FontSystem::load_default("monospace", 14.0).unwrap();
+    let palette = TerminalPalette::nord();
+    let mut builder = FrameBuilder::new(fonts, palette);
+
+    let first = builder.prepare_full(&terminal);
+    assert!(!first.glyphs.is_empty());
+    let first_glyphs_ptr = first.glyphs.as_ptr();
+
+    drop(first);
+
+    let second = builder.prepare_full(&terminal);
+    assert_eq!(second.glyphs.as_ptr(), first_glyphs_ptr);
+}
+
+#[test]
+fn full_frame_renders_scrolled_back_rows() {
+    let mut terminal = Terminal::new(2, 3);
+    terminal.process(b"ABC\nDEF\nGHI");
+    terminal.grid_mut().scroll_viewport(1);
+
+    let fonts = FontSystem::load_default("monospace", 14.0).unwrap();
+    let palette = TerminalPalette::nord();
+    let mut builder = FrameBuilder::new(fonts, palette);
+    let frame = builder.prepare_full(&terminal);
+
+    assert_eq!(terminal.scrollback().total_rows(), 1);
+    assert_eq!(terminal.grid().viewport_offset(), 1);
+    assert_eq!(frame.glyphs.len(), 6);
+}
+
+#[test]
+fn dirty_frame_updates_visible_grid_row_when_viewport_is_scrolled() {
+    let mut terminal = Terminal::new(2, 3);
+    terminal.process(b"ABC\nDEF\nGHI");
+    terminal.grid_mut().scroll_viewport(1);
+
+    let fonts = FontSystem::load_default("monospace", 14.0).unwrap();
+    let palette = TerminalPalette::nord();
+    let mut builder = FrameBuilder::new(fonts, palette);
+    let _ = builder.prepare_full(&terminal);
+
+    terminal.grid_mut().clear_dirty();
+    terminal.process(b"\x1b[1;1H\x1b[41mZ");
+
+    let frame = builder.prepare_dirty(&terminal);
+
+    assert!(
+        frame
+            .backgrounds
+            .iter()
+            .any(|bg| bg.position[0] == 0.0 && bg.position[1] > 0.0),
+        "expected dirty physical grid row 0 to rebuild a non-top visible viewport row"
+    );
 }

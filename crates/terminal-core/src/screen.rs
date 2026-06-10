@@ -1,4 +1,4 @@
-use crate::cell::Cell;
+use crate::cell::{Cell, CellFlags};
 use crate::grid::{Grid, Row};
 use crate::scrollback::ScrollbackBuffer;
 use crate::style::StyleTable;
@@ -212,10 +212,23 @@ impl Screen {
 
     pub fn insert_chars(&mut self, row: usize, col: usize, n: usize) {
         let cols = self.grid.cols();
+        if col >= cols {
+            return;
+        }
         let n = n.min(cols - col);
         if n == 0 {
             return;
         }
+
+        // Inserting inside a wide-cell pair would split head/tail. Clear the
+        // pair first; inserting before a wide head keeps the pair intact.
+        if self
+            .cell_flags(row, col)
+            .contains(CellFlags::WIDE_SPACER_TAIL)
+        {
+            self.erase_wide_pair_around(row, col);
+        }
+
         if let Some(r) = self.grid.row_mut(row) {
             let saved: Vec<Cell> = r.cells[col..cols - n].to_vec();
             self.erase_range(row, row + 1, col, cols);
@@ -226,34 +239,109 @@ impl Screen {
                     self.styles.use_(cell.style_id);
                 }
             }
+            self.normalize_wide_pairs_in_row(row);
         }
     }
 
     pub fn delete_chars(&mut self, row: usize, col: usize, n: usize) {
         let cols = self.grid.cols();
-        let n = n.min(cols - col);
-        if n == 0 {
+        if col >= cols {
+            return;
+        }
+        let end = col.saturating_add(n.min(cols - col));
+        let (start, end) = self.expand_wide_range(row, col, end);
+        if start >= end {
             return;
         }
         if let Some(r) = self.grid.row_mut(row) {
-            let saved: Vec<Cell> = r.cells[col + n..cols].to_vec();
-            self.erase_range(row, row + 1, col, cols);
+            let saved: Vec<Cell> = r.cells[end..cols].to_vec();
+            self.erase_range(row, row + 1, start, cols);
             if let Some(r2) = self.grid.row_mut(row) {
                 for (i, cell) in saved.into_iter().enumerate() {
-                    r2.cells[col + i] = cell.clone();
+                    r2.cells[start + i] = cell.clone();
                     self.styles.use_(cell.style_id);
                 }
             }
+            self.normalize_wide_pairs_in_row(row);
         }
     }
 
     pub fn erase_chars(&mut self, row: usize, col: usize, n: usize) {
         let cols = self.grid.cols();
-        let n = n.min(cols - col);
-        if n == 0 {
+        if col >= cols {
             return;
         }
-        self.erase_range(row, row + 1, col, col + n);
+        let end = col.saturating_add(n.min(cols - col));
+        let (start, end) = self.expand_wide_range(row, col, end);
+        if start >= end {
+            return;
+        }
+        self.erase_range(row, row + 1, start, end);
+    }
+
+    fn normalize_wide_pairs_in_row(&mut self, row: usize) {
+        let cols = self.grid.cols();
+        let mut col = 0;
+        while col < cols {
+            let flags = self.cell_flags(row, col);
+            if flags.contains(CellFlags::WIDE) {
+                let valid_tail = col + 1 < cols
+                    && self
+                        .cell_flags(row, col + 1)
+                        .contains(CellFlags::WIDE_SPACER_TAIL);
+                if !valid_tail {
+                    self.erase_range(row, row + 1, col, col + 1);
+                }
+                col += 1;
+            } else if flags.contains(CellFlags::WIDE_SPACER_TAIL) {
+                let valid_head = col > 0 && self.cell_flags(row, col - 1).contains(CellFlags::WIDE);
+                if !valid_head {
+                    self.erase_range(row, row + 1, col, col + 1);
+                }
+            }
+            col += 1;
+        }
+    }
+
+    fn cell_flags(&self, row: usize, col: usize) -> CellFlags {
+        self.grid
+            .cell(row, col)
+            .map(|cell| cell.flags)
+            .unwrap_or_default()
+    }
+
+    fn erase_wide_pair_around(&mut self, row: usize, col: usize) {
+        let (start, end) = self.expand_wide_range(row, col, col.saturating_add(1));
+        if start < end {
+            self.erase_range(row, row + 1, start, end);
+        }
+    }
+
+    fn expand_wide_range(&self, row: usize, start: usize, end: usize) -> (usize, usize) {
+        let cols = self.grid.cols();
+        if cols == 0 || start >= cols {
+            return (start, start);
+        }
+        let mut expanded_start = start.min(cols);
+        let mut expanded_end = end.min(cols);
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for c in expanded_start..expanded_end {
+                let flags = self.cell_flags(row, c);
+                if flags.contains(CellFlags::WIDE_SPACER_TAIL) && c > 0 && c - 1 < expanded_start {
+                    expanded_start = c - 1;
+                    changed = true;
+                }
+                if flags.contains(CellFlags::WIDE) && c + 2 > expanded_end {
+                    expanded_end = (c + 2).min(cols);
+                    changed = true;
+                }
+            }
+        }
+
+        (expanded_start, expanded_end)
     }
 }
 

@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use terminal_core::{Color, Terminal};
 use terminal_font::{DirtyAtlasRegion, FontSystem};
 
@@ -21,12 +24,61 @@ pub struct GlyphInstance {
     pub color: [f32; 4],
 }
 
-#[derive(Default)]
 pub struct PreparedFrame {
     pub backgrounds: Vec<BackgroundInstance>,
     pub glyphs: Vec<GlyphInstance>,
     pub cursor: Option<BackgroundInstance>,
-    pub dirty_rows: Vec<usize>,
+    recycle: Option<FrameRecycle>,
+}
+
+impl Default for PreparedFrame {
+    fn default() -> Self {
+        Self {
+            backgrounds: Vec::new(),
+            glyphs: Vec::new(),
+            cursor: None,
+            recycle: None,
+        }
+    }
+}
+
+impl Drop for PreparedFrame {
+    fn drop(&mut self) {
+        // Returning frame-owned Vecs on drop lets the next frame reuse their
+        // allocation without requiring terminal-app to opt into dirty rendering.
+        let Some(recycle) = self.recycle.take() else {
+            return;
+        };
+
+        let mut buffers = recycle.buffers.borrow_mut();
+        let mut backgrounds = std::mem::take(&mut self.backgrounds);
+        let mut glyphs = std::mem::take(&mut self.glyphs);
+        backgrounds.clear();
+        glyphs.clear();
+
+        if backgrounds.capacity() > buffers.backgrounds.capacity() {
+            buffers.backgrounds = backgrounds;
+        }
+        if glyphs.capacity() > buffers.glyphs.capacity() {
+            buffers.glyphs = glyphs;
+        }
+    }
+}
+
+struct FrameRecycle {
+    buffers: Rc<RefCell<FrameBuffers>>,
+}
+
+#[derive(Default)]
+struct FrameBuffers {
+    backgrounds: Vec<BackgroundInstance>,
+    glyphs: Vec<GlyphInstance>,
+}
+
+#[derive(Default)]
+struct CachedFrameRow {
+    backgrounds: Vec<BackgroundInstance>,
+    glyphs: Vec<GlyphInstance>,
 }
 
 pub struct FrameBuilder {
@@ -34,6 +86,17 @@ pub struct FrameBuilder {
     palette: TerminalPalette,
     backgrounds: Vec<BackgroundInstance>,
     glyphs: Vec<GlyphInstance>,
+    row_backgrounds: Vec<BackgroundInstance>,
+    row_glyphs: Vec<GlyphInstance>,
+    row_cache: Vec<CachedFrameRow>,
+    cache_cols: usize,
+    cache_valid: bool,
+    recycled: Rc<RefCell<FrameBuffers>>,
+}
+
+enum RowsToRender {
+    Full,
+    Dirty,
 }
 
 impl FrameBuilder {
@@ -43,23 +106,21 @@ impl FrameBuilder {
             palette,
             backgrounds: Vec::new(),
             glyphs: Vec::new(),
+            row_backgrounds: Vec::new(),
+            row_glyphs: Vec::new(),
+            row_cache: Vec::new(),
+            cache_cols: 0,
+            cache_valid: false,
+            recycled: Rc::new(RefCell::new(FrameBuffers::default())),
         }
     }
 
     pub fn prepare_full(&mut self, terminal: &Terminal) -> PreparedFrame {
-        let grid = terminal.grid();
-        let rows = grid.rows();
-        let cols = grid.cols();
-        let all_rows: Vec<usize> = (0..rows).collect();
-        self.build_frame(terminal, &all_rows, rows, cols)
+        self.build_frame(terminal, RowsToRender::Full)
     }
 
     pub fn prepare_dirty(&mut self, terminal: &Terminal) -> PreparedFrame {
-        let grid = terminal.grid();
-        let rows = grid.rows();
-        let cols = grid.cols();
-        let dirty_rows: Vec<usize> = grid.dirty_rows().collect();
-        self.build_frame(terminal, &dirty_rows, rows, cols)
+        self.build_frame(terminal, RowsToRender::Dirty)
     }
 
     pub fn take_atlas_dirty(&mut self) -> bool {
@@ -74,17 +135,14 @@ impl FrameBuilder {
         self.fonts.take_atlas_dirty_regions()
     }
 
-    fn build_frame(
-        &mut self,
-        terminal: &Terminal,
-        rows_to_process: &[usize],
-        total_rows: usize,
-        cols: usize,
-    ) -> PreparedFrame {
+    fn build_frame(&mut self, terminal: &Terminal, rows_to_render: RowsToRender) -> PreparedFrame {
+        self.reclaim_recycled_buffers();
         self.backgrounds.clear();
         self.glyphs.clear();
 
         let grid = terminal.grid();
+        let rows = grid.rows();
+        let cols = grid.cols();
         let scrollback = terminal.scrollback();
         let sb_len = scrollback.total_rows();
         let viewport_offset = grid.viewport_offset();
@@ -100,79 +158,64 @@ impl FrameBuilder {
 
         let underline_height = (cell_h * 0.1).max(1.0);
 
-        for &row in rows_to_process {
-            for col in 0..cols {
-                // `viewport_offset` is how many rows the viewport is scrolled up into
-                // history (0 = pinned to the bottom). Subtracting it first keeps the
-                // arithmetic in range: the invariant `viewport_offset <= sb_len` means
-                // `sb_len - viewport_offset` never underflows, and `saturating_sub`
-                // guards against the degenerate case where it briefly exceeds `sb_len`.
-                let logical_row = sb_len.saturating_sub(viewport_offset) + row;
-                let cell = if logical_row < sb_len {
-                    scrollback.cell(logical_row, col)
-                } else {
-                    grid.cell(logical_row - sb_len, col)
-                };
-                let cell = match cell {
-                    Some(c) => c,
-                    None => continue,
-                };
-                let style = terminal.style(cell.style_id);
-                let (fg_color, bg_color) = self.resolve_cell_colors(style);
-                let cell_x = col as f32 * cell_w;
-                let cell_y = row as f32 * cell_h;
+        if self.row_cache.len() != rows {
+            self.row_cache.resize_with(rows, CachedFrameRow::default);
+            self.cache_valid = false;
+        }
 
-                if bg_color != default_bg
-                    || style
-                        .attributes
-                        .contains(terminal_core::Attributes::INVERSE)
-                {
-                    self.backgrounds.push(BackgroundInstance {
-                        position: [cell_x, cell_y],
-                        size: [cell_w, cell_h],
-                        color: bg_color,
-                    });
-                }
+        let rebuild_all = matches!(rows_to_render, RowsToRender::Full)
+            || viewport_offset > 0
+            || !self.cache_valid
+            || self.cache_cols != cols;
 
-                if cell.character != ' ' && !cell.character.is_control() {
-                    let bold = style.attributes.contains(terminal_core::Attributes::BOLD);
-                    let italic = style.attributes.contains(terminal_core::Attributes::ITALIC);
-                    if let Ok(glyph) = self.fonts.rasterize_styled(cell.character, bold, italic) {
-                        let atlas = glyph.atlas;
-                        let x = cell_x + glyph.left as f32;
-                        let y = cell_y + baseline - glyph.top as f32;
-                        let w = atlas.width as f32;
-                        let h = atlas.height as f32;
-
-                        self.glyphs.push(GlyphInstance {
-                            position: [x, y],
-                            size: [w, h],
-                            uv_min: [atlas.x as f32 / atlas_w, atlas.y as f32 / atlas_h],
-                            uv_max: [
-                                (atlas.x + atlas.width) as f32 / atlas_w,
-                                (atlas.y + atlas.height) as f32 / atlas_h,
-                            ],
-                            color: fg_color,
-                        });
-                    }
-                }
-
-                if style
-                    .attributes
-                    .contains(terminal_core::Attributes::UNDERLINE)
-                {
-                    self.backgrounds.push(BackgroundInstance {
-                        position: [cell_x, cell_y + cell_h - underline_height],
-                        size: [cell_w, underline_height],
-                        color: fg_color,
-                    });
+        if rebuild_all {
+            for row in 0..rows {
+                self.rebuild_cached_row(
+                    terminal,
+                    row,
+                    cols,
+                    sb_len,
+                    viewport_offset,
+                    cell_w,
+                    cell_h,
+                    baseline,
+                    default_bg,
+                    atlas_w,
+                    atlas_h,
+                    underline_height,
+                );
+            }
+            self.cache_cols = cols;
+            self.cache_valid = true;
+        } else {
+            for row in grid.dirty_rows() {
+                if row < self.row_cache.len() {
+                    self.rebuild_cached_row(
+                        terminal,
+                        row,
+                        cols,
+                        sb_len,
+                        viewport_offset,
+                        cell_w,
+                        cell_h,
+                        baseline,
+                        default_bg,
+                        atlas_w,
+                        atlas_h,
+                        underline_height,
+                    );
                 }
             }
         }
 
+        for row in &self.row_cache {
+            self.backgrounds.extend_from_slice(&row.backgrounds);
+            self.glyphs.extend_from_slice(&row.glyphs);
+        }
+
         let cursor = terminal.cursor();
         let cursor_visible_row = cursor.row;
-        let cursor_instance = if cursor.visible && cursor_visible_row < total_rows {
+        let cursor_instance = if cursor.visible && cursor_visible_row < rows {
             let cursor_color = self.palette.cursor;
             Some(BackgroundInstance {
                 position: [
@@ -186,16 +229,153 @@ impl FrameBuilder {
             None
         };
 
-        let cap_bg = self.backgrounds.capacity();
-        let cap_gl = self.glyphs.capacity();
-        let out_backgrounds = std::mem::replace(&mut self.backgrounds, Vec::with_capacity(cap_bg));
-        let out_glyphs = std::mem::replace(&mut self.glyphs, Vec::with_capacity(cap_gl));
-
         PreparedFrame {
-            backgrounds: out_backgrounds,
-            glyphs: out_glyphs,
+            backgrounds: std::mem::take(&mut self.backgrounds),
+            glyphs: std::mem::take(&mut self.glyphs),
             cursor: cursor_instance,
-            dirty_rows: rows_to_process.to_vec(),
+            recycle: Some(FrameRecycle {
+                buffers: Rc::clone(&self.recycled),
+            }),
+        }
+    }
+
+    fn reclaim_recycled_buffers(&mut self) {
+        let mut recycled = self.recycled.borrow_mut();
+        if self.backgrounds.capacity() == 0 {
+            self.backgrounds = std::mem::take(&mut recycled.backgrounds);
+        }
+        if self.glyphs.capacity() == 0 {
+            self.glyphs = std::mem::take(&mut recycled.glyphs);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rebuild_cached_row(
+        &mut self,
+        terminal: &Terminal,
+        row: usize,
+        cols: usize,
+        sb_len: usize,
+        viewport_offset: usize,
+        cell_w: f32,
+        cell_h: f32,
+        baseline: f32,
+        default_bg: [f32; 4],
+        atlas_w: f32,
+        atlas_h: f32,
+        underline_height: f32,
+    ) {
+        self.row_backgrounds.clear();
+        self.row_glyphs.clear();
+        self.append_row(
+            terminal,
+            row,
+            cols,
+            sb_len,
+            viewport_offset,
+            cell_w,
+            cell_h,
+            baseline,
+            default_bg,
+            atlas_w,
+            atlas_h,
+            underline_height,
+        );
+
+        let cached_row = &mut self.row_cache[row];
+        std::mem::swap(&mut cached_row.backgrounds, &mut self.row_backgrounds);
+        std::mem::swap(&mut cached_row.glyphs, &mut self.row_glyphs);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_row(
+        &mut self,
+        terminal: &Terminal,
+        row: usize,
+        cols: usize,
+        sb_len: usize,
+        viewport_offset: usize,
+        cell_w: f32,
+        cell_h: f32,
+        baseline: f32,
+        default_bg: [f32; 4],
+        atlas_w: f32,
+        atlas_h: f32,
+        underline_height: f32,
+    ) {
+        let grid = terminal.grid();
+        let scrollback = terminal.scrollback();
+
+        // `viewport_offset` is how many rows the viewport is scrolled up into
+        // history (0 = pinned to the bottom). Subtracting it first keeps the
+        // arithmetic in range: the invariant `viewport_offset <= sb_len` means
+        // `sb_len - viewport_offset` never underflows, and `saturating_sub`
+        // guards against the degenerate case where it briefly exceeds `sb_len`.
+        let logical_row = sb_len.saturating_sub(viewport_offset) + row;
+        let Some(row_cells) = (if logical_row < sb_len {
+            scrollback.row(logical_row).map(|row| row.cells.as_slice())
+        } else {
+            grid.row(logical_row - sb_len)
+                .map(|row| row.cells.as_slice())
+        }) else {
+            return;
+        };
+
+        for col in 0..cols {
+            let cell = match row_cells.get(col) {
+                Some(c) => c,
+                None => continue,
+            };
+            let style = terminal.style(cell.style_id);
+            let (fg_color, bg_color) = self.resolve_cell_colors(style);
+            let cell_x = col as f32 * cell_w;
+            let cell_y = row as f32 * cell_h;
+
+            if bg_color != default_bg
+                || style
+                    .attributes
+                    .contains(terminal_core::Attributes::INVERSE)
+            {
+                self.row_backgrounds.push(BackgroundInstance {
+                    position: [cell_x, cell_y],
+                    size: [cell_w, cell_h],
+                    color: bg_color,
+                });
+            }
+
+            if cell.character != ' ' && !cell.character.is_control() {
+                let bold = style.attributes.contains(terminal_core::Attributes::BOLD);
+                let italic = style.attributes.contains(terminal_core::Attributes::ITALIC);
+                if let Ok(glyph) = self.fonts.rasterize_styled(cell.character, bold, italic) {
+                    let atlas = glyph.atlas;
+                    let x = cell_x + glyph.left as f32;
+                    let y = cell_y + baseline - glyph.top as f32;
+                    let w = atlas.width as f32;
+                    let h = atlas.height as f32;
+
+                    self.row_glyphs.push(GlyphInstance {
+                        position: [x, y],
+                        size: [w, h],
+                        uv_min: [atlas.x as f32 / atlas_w, atlas.y as f32 / atlas_h],
+                        uv_max: [
+                            (atlas.x + atlas.width) as f32 / atlas_w,
+                            (atlas.y + atlas.height) as f32 / atlas_h,
+                        ],
+                        color: fg_color,
+                    });
+                }
+            }
+
+            if style
+                .attributes
+                .contains(terminal_core::Attributes::UNDERLINE)
+            {
+                self.row_backgrounds.push(BackgroundInstance {
+                    position: [cell_x, cell_y + cell_h - underline_height],
+                    size: [cell_w, underline_height],
+                    color: fg_color,
+                });
+            }
         }
     }
 

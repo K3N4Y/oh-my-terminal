@@ -1,7 +1,8 @@
-use crate::cell::{Attributes, Color};
+use crate::cell::{Attributes, CellFlags, Color};
 use crate::screen::Screen;
 use crate::style::Style;
 use memchr::memchr_iter;
+use unicode_width::UnicodeWidthChar;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseMode {
@@ -501,13 +502,48 @@ impl Terminal {
     }
 
     fn put_char_fast(&mut self, c: char) {
+        let width = printable_width(c);
+        if width == 0 {
+            return;
+        }
+
         self.wrap_if_needed();
+        let cols = self.screen.grid.cols();
+        if width == 2 && cols < 2 {
+            return;
+        }
+        if width == 2 && self.cursor.col + 1 >= cols {
+            self.pending_wrap = true;
+            self.wrap_if_needed();
+        }
+
         let row = self.cursor.row;
         let col = self.cursor.col;
-        self.screen
-            .set_cell_style(row, col, c, self.current_style_id);
-        if self.cursor.col + 1 < self.screen.grid.cols() {
-            self.cursor.col += 1;
+        write_cell(
+            &mut self.screen,
+            row,
+            col,
+            c,
+            self.current_style_id,
+            CellFlags::empty(),
+        );
+
+        if width == 2 {
+            write_cell(
+                &mut self.screen,
+                row,
+                col + 1,
+                ' ',
+                self.current_style_id,
+                CellFlags::WIDE_SPACER_TAIL,
+            );
+            if let Some(cell) = self.screen.grid.cell_mut(row, col) {
+                cell.flags.insert(CellFlags::WIDE);
+            }
+        }
+
+        if self.cursor.col + width < cols {
+            self.cursor.col += width;
         } else {
             self.pending_wrap = true;
         }
@@ -613,6 +649,53 @@ impl Terminal {
         };
         self.parser.advance(&mut performer, bytes);
     }
+}
+
+fn printable_width(c: char) -> usize {
+    c.width().unwrap_or(0).min(2)
+}
+
+fn write_cell(
+    screen: &mut Screen,
+    row: usize,
+    col: usize,
+    character: char,
+    style_id: u16,
+    flags: CellFlags,
+) {
+    erase_overlapped_wide_cells(screen, row, col, 1);
+    screen.set_cell_style(row, col, character, style_id);
+    if let Some(cell) = screen.grid.cell_mut(row, col) {
+        cell.flags = flags;
+    }
+}
+
+fn erase_overlapped_wide_cells(screen: &mut Screen, row: usize, col: usize, width: usize) {
+    let cols = screen.grid.cols();
+    if cols == 0 || col >= cols {
+        return;
+    }
+
+    let mut start = col;
+    let mut end = col.saturating_add(width).min(cols);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for c in start..end {
+            if let Some(cell) = screen.grid.cell(row, c) {
+                if cell.flags.contains(CellFlags::WIDE_SPACER_TAIL) && c > 0 && c - 1 < start {
+                    start = c - 1;
+                    changed = true;
+                }
+                if cell.flags.contains(CellFlags::WIDE) && c + 2 > end {
+                    end = (c + 2).min(cols);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    screen.erase_range(row, row + 1, start, end);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -872,13 +955,48 @@ impl Performer<'_> {
     }
 
     fn put_char(&mut self, c: char) {
+        let width = printable_width(c);
+        if width == 0 {
+            return;
+        }
+
         self.wrap_if_needed();
+        let cols = self.screen.grid.cols();
+        if width == 2 && cols < 2 {
+            return;
+        }
+        if width == 2 && self.cursor.col + 1 >= cols {
+            *self.pending_wrap = true;
+            self.wrap_if_needed();
+        }
+
         let row = self.cursor.row;
         let col = self.cursor.col;
-        self.screen
-            .set_cell_style(row, col, c, *self.current_style_id);
-        if self.cursor.col + 1 < self.screen.grid.cols() {
-            self.cursor.col += 1;
+        write_cell(
+            self.screen,
+            row,
+            col,
+            c,
+            *self.current_style_id,
+            CellFlags::empty(),
+        );
+
+        if width == 2 {
+            write_cell(
+                self.screen,
+                row,
+                col + 1,
+                ' ',
+                *self.current_style_id,
+                CellFlags::WIDE_SPACER_TAIL,
+            );
+            if let Some(cell) = self.screen.grid.cell_mut(row, col) {
+                cell.flags.insert(CellFlags::WIDE);
+            }
+        }
+
+        if self.cursor.col + width < cols {
+            self.cursor.col += width;
         } else {
             *self.pending_wrap = true;
         }

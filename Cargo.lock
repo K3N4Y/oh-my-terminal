@@ -2277,6 +2277,7 @@ dependencies = [
  "memchr",
  "proptest",
  "thiserror 2.0.18",
+ "unicode-width",
  "vte",
 ]
 

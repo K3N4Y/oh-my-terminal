@@ -30,6 +30,7 @@ struct App {
     runtime: Option<Runtime>,
     modifiers: ModifiersState,
     redraw_pending: bool,
+    full_redraw_pending: bool,
     resize_fd: Option<std::fs::File>,
     font_metrics: Option<terminal_font::FontMetrics>,
     last_cursor_position: Option<PhysicalPosition<f64>>,
@@ -47,6 +48,7 @@ impl App {
             runtime: None,
             modifiers: ModifiersState::empty(),
             redraw_pending: true,
+            full_redraw_pending: true,
             resize_fd: None,
             font_metrics: None,
             last_cursor_position: None,
@@ -72,6 +74,7 @@ impl App {
         let metrics = *fonts.metrics();
         self.font_metrics = Some(metrics);
         self.frame_builder = Some(FrameBuilder::new(fonts, config.palette.clone()));
+        self.full_redraw_pending = true;
         Some(metrics)
     }
 
@@ -91,6 +94,7 @@ impl App {
             self.resize_pty(pty_size.rows, pty_size.cols);
         }
         self.redraw_pending = true;
+        self.full_redraw_pending = true;
         if let Some(window) = &self.window {
             window.request_redraw();
         }
@@ -303,6 +307,7 @@ impl ApplicationHandler for App {
                                 .grid_mut()
                                 .scroll_viewport(half_page);
                             self.redraw_pending = true;
+                            self.full_redraw_pending = true;
                             return;
                         }
                         Key::Named(NamedKey::PageDown) => {
@@ -312,6 +317,7 @@ impl ApplicationHandler for App {
                                 .grid_mut()
                                 .scroll_viewport(-half_page);
                             self.redraw_pending = true;
+                            self.full_redraw_pending = true;
                             return;
                         }
                         _ => {}
@@ -386,12 +392,17 @@ impl ApplicationHandler for App {
                     if term.needs_auto_scroll() {
                         term.clear_auto_scroll();
                         self.redraw_pending = true;
+                        self.full_redraw_pending = true;
                     }
                 }
 
                 let frame = {
                     let term = self.terminal.lock().unwrap();
-                    frame_builder.prepare_full(&term)
+                    if self.full_redraw_pending {
+                        frame_builder.prepare_full(&term)
+                    } else {
+                        frame_builder.prepare_dirty(&term)
+                    }
                 };
 
                 let atlas_regions = frame_builder.take_atlas_dirty_regions();
@@ -403,6 +414,7 @@ impl ApplicationHandler for App {
                     Ok(()) => {
                         self.terminal.lock().unwrap().grid_mut().clear_dirty();
                         self.redraw_pending = false;
+                        self.full_redraw_pending = false;
                     }
                     Err(RenderError::Timeout) => {
                         tracing::warn!("render timeout, skipping frame");
@@ -412,6 +424,9 @@ impl ApplicationHandler for App {
                         if let Some(window) = &self.window {
                             let size = window.inner_size();
                             renderer.resize(size);
+                            self.redraw_pending = true;
+                            self.full_redraw_pending = true;
+                            window.request_redraw();
                         }
                     }
                     Err(RenderError::OutOfMemory) => {
@@ -545,6 +560,7 @@ impl ApplicationHandler for App {
                             .grid_mut()
                             .scroll_viewport(lines);
                         self.redraw_pending = true;
+                        self.full_redraw_pending = true;
                     }
                     return;
                 }

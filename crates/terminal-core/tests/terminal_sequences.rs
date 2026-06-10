@@ -1,4 +1,4 @@
-use terminal_core::{Color, MouseMode, Terminal};
+use terminal_core::{CellFlags, Color, MouseMode, Terminal};
 
 #[test]
 fn prints_wraps_and_moves_to_next_row() {
@@ -852,7 +852,6 @@ fn focus_reporting_disabled_reports_2() {
 // See docs/superpowers/plans/2026-06-08-unicode-width-graphemes.md for the plan.
 
 #[test]
-#[ignore = "wide characters should occupy 2 columns (CellFlags::WIDE + WIDE_SPACER_TAIL)"]
 fn wide_character_occupies_two_cells() {
     let mut terminal = Terminal::new(1, 4);
     terminal.process("\u{4e2d}".as_bytes()); // CJK '中' has width 2
@@ -877,7 +876,6 @@ fn wide_character_occupies_two_cells() {
 }
 
 #[test]
-#[ignore = "emoji like 😀 has width 2 and should occupy two cells"]
 fn emoji_wide_character_occupies_two_cells() {
     let mut terminal = Terminal::new(1, 4);
     terminal.process("\u{1f600}".as_bytes()); // 😀 has width 2
@@ -910,7 +908,6 @@ fn combining_mark_merges_with_base_character() {
 }
 
 #[test]
-#[ignore = "zero-width characters like ZWJ and ZWNBS should not advance cursor"]
 fn zero_width_characters_do_not_advance_cursor() {
     let mut terminal = Terminal::new(1, 4);
     terminal.process("a\u{200b}b".as_bytes()); // a + ZWSP + b
@@ -1142,4 +1139,62 @@ fn alternate_screen_scroll_does_not_add_scrollback() {
 
     assert_eq!(terminal.scrollback().total_rows(), 0);
     assert_eq!(terminal.text(), ["222", "333"]);
+}
+
+#[test]
+fn insert_chars_on_wide_tail_does_not_leave_orphan_pair() {
+    let mut terminal = Terminal::new(1, 6);
+    terminal.process("A界B".as_bytes());
+    terminal.process(b"\x1b[1;3H\x1b[1@");
+
+    let grid = terminal.grid();
+    for col in 0..grid.cols() {
+        let flags = grid.cell(0, col).unwrap().flags;
+        assert!(!flags.contains(CellFlags::WIDE));
+        assert!(!flags.contains(CellFlags::WIDE_SPACER_TAIL));
+    }
+}
+
+#[test]
+fn insert_chars_does_not_leave_wide_head_when_tail_is_truncated() {
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process("AB界".as_bytes());
+    terminal.process(b"\x1b[1;1H\x1b[1@");
+
+    let grid = terminal.grid();
+    for col in 0..grid.cols() {
+        let flags = grid.cell(0, col).unwrap().flags;
+        assert!(!flags.contains(CellFlags::WIDE));
+        assert!(!flags.contains(CellFlags::WIDE_SPACER_TAIL));
+    }
+}
+
+#[test]
+fn delete_chars_on_wide_tail_removes_whole_pair() {
+    let mut terminal = Terminal::new(1, 6);
+    terminal.process("A界BC".as_bytes());
+    terminal.process(b"\x1b[1;3H\x1b[1P");
+
+    let grid = terminal.grid();
+    assert_eq!(terminal.text(), ["ABC   "]);
+    for col in 0..grid.cols() {
+        let flags = grid.cell(0, col).unwrap().flags;
+        assert!(!flags.contains(CellFlags::WIDE));
+        assert!(!flags.contains(CellFlags::WIDE_SPACER_TAIL));
+    }
+}
+
+#[test]
+fn erase_chars_on_wide_tail_removes_whole_pair() {
+    let mut terminal = Terminal::new(1, 6);
+    terminal.process("A界BC".as_bytes());
+    terminal.process(b"\x1b[1;3H\x1b[1X");
+
+    let grid = terminal.grid();
+    assert_eq!(terminal.text(), ["A  BC "]);
+    for col in 0..2 {
+        let flags = grid.cell(0, col).unwrap().flags;
+        assert!(!flags.contains(CellFlags::WIDE));
+        assert!(!flags.contains(CellFlags::WIDE_SPACER_TAIL));
+    }
 }
