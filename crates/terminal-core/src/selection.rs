@@ -71,7 +71,11 @@ impl Selection {
         }
         let last = cols - 1;
         let first_col = if row == start.row { start.col } else { 0 };
-        let last_col = if row == end.row { end.col.min(last) } else { last };
+        let last_col = if row == end.row {
+            end.col.min(last)
+        } else {
+            last
+        };
         if first_col > last_col {
             return None;
         }

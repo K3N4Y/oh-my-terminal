@@ -412,7 +412,9 @@ impl Terminal {
         // SIGWINCH). Reflow re-wraps soft-wrapped lines and repositions the cursor; a plain
         // resize keeps the old wrap points and just clamps the cursor.
         if self.alt_screen.is_none() && cols != old_cols && rows > 0 && cols > 0 {
-            let (new_row, new_col) = self.screen.reflow(rows, cols, self.cursor.row, self.cursor.col);
+            let (new_row, new_col) =
+                self.screen
+                    .reflow(rows, cols, self.cursor.row, self.cursor.col);
             self.cursor.row = new_row;
             self.cursor.col = new_col;
         } else {
@@ -548,7 +550,10 @@ impl Terminal {
                 .row(logical)
                 .map(|r| r.cells.as_slice())
         } else {
-            self.screen.grid.row(logical - sb_len).map(|r| r.cells.as_slice())
+            self.screen
+                .grid
+                .row(logical - sb_len)
+                .map(|r| r.cells.as_slice())
         }
     }
 

@@ -204,8 +204,8 @@ impl Screen {
                 let (row_cells, wrapped) = &combined[idx];
                 if idx == cursor_combined {
                     cursor_line = lines.len();
-                    cursor_offset = (idx - line_start) * old_cols
-                        + cursor_col.min(old_cols.saturating_sub(1));
+                    cursor_offset =
+                        (idx - line_start) * old_cols + cursor_col.min(old_cols.saturating_sub(1));
                 }
                 cells.extend_from_slice(row_cells);
                 let terminal_row = !wrapped;
@@ -262,10 +262,7 @@ impl Screen {
             (0usize, new_cursor.0.min(new_rows.saturating_sub(1)))
         } else {
             let start = total - new_rows;
-            (
-                start,
-                new_cursor.0.saturating_sub(start).min(new_rows - 1),
-            )
+            (start, new_cursor.0.saturating_sub(start).min(new_rows - 1))
         };
 
         let mut new_sb = ScrollbackBuffer::new(self.scrollback.max_rows(), new_cols);
@@ -286,7 +283,10 @@ impl Screen {
         self.grid.install_rows(grid_rows, new_cols);
         self.grid.set_max_viewport(self.scrollback.total_rows());
 
-        (cursor_grid_row, new_cursor.1.min(new_cols.saturating_sub(1)))
+        (
+            cursor_grid_row,
+            new_cursor.1.min(new_cols.saturating_sub(1)),
+        )
     }
 
     pub fn scroll_region_up(&mut self, top: usize, bottom: usize, n: usize) {

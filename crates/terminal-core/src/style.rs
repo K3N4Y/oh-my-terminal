@@ -444,7 +444,10 @@ mod tests {
                 exhausted = true;
             }
         }
-        assert!(exhausted, "id space should saturate before 70k distinct styles");
+        assert!(
+            exhausted,
+            "id space should saturate before 70k distinct styles"
+        );
 
         // Styles allocated before exhaustion remain intact and retrievable.
         let probe = Style {

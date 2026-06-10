@@ -326,7 +326,9 @@ fn link_at_detects_url_under_cell() {
 fn link_at_detects_soft_wrapped_url() {
     let mut terminal = Terminal::new(3, 10);
     terminal.process(b"https://example.com/page"); // 24 chars, soft-wraps over 3 rows
-    let link = terminal.link_at(1, 2).expect("cell on the wrapped row is inside the url");
+    let link = terminal
+        .link_at(1, 2)
+        .expect("cell on the wrapped row is inside the url");
     assert_eq!(link.url, "https://example.com/page");
     assert!(link.spans.len() >= 2); // the link spans multiple visible rows
 }

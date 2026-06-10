@@ -79,13 +79,7 @@ impl LayoutState {
     /// The split axis is chosen from the target pane's current aspect ratio so wide panes
     /// split horizontally (left|right) and tall panes split vertically (top/bottom).
     /// Returns `false` if the target was not found or the layout is already full.
-    pub fn split(
-        &mut self,
-        target: PaneId,
-        new_id: PaneId,
-        area: PaneRect,
-        gap: u32,
-    ) -> bool {
+    pub fn split(&mut self, target: PaneId, new_id: PaneId, area: PaneRect, gap: u32) -> bool {
         if self.is_full() {
             return false;
         }
