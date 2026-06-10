@@ -25,7 +25,6 @@ pub struct Pane {
     pub frame_builder: FrameBuilder,
     pub outer_rect: PaneRect,
     pub content_rect: PaneRect,
-    pub rect: PaneRect,
     pub redraw_pending: bool,
     pub full_redraw_pending: bool,
     /// Active text selection in absolute logical coordinates, if any.
@@ -69,7 +68,6 @@ impl Pane {
             frame_builder: FrameBuilder::new(palette),
             outer_rect: rect,
             content_rect: rect,
-            rect,
             redraw_pending: true,
             full_redraw_pending: true,
             selection: None,
@@ -80,7 +78,6 @@ impl Pane {
     pub fn set_rects(&mut self, outer_rect: PaneRect, content_rect: PaneRect) {
         self.outer_rect = outer_rect;
         self.content_rect = content_rect;
-        self.rect = outer_rect;
     }
 
     /// Resize this pane's grid and PTY to `size` (derived from its current rect).

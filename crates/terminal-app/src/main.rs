@@ -2,7 +2,7 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 
 use terminal_app::config::Config;
-use terminal_app::geometry::{PaneRect, pane_terminal_size, terminal_size};
+use terminal_app::geometry::{PaneRect, pane_content_rect, pane_terminal_size};
 use terminal_app::input::{
     encode_bracketed_paste, encode_mouse_report, encode_named, encode_text_with_modifiers,
     motion_report_button, mouse_button_with_mods, mouse_cell_position, read_clipboard,
@@ -14,7 +14,7 @@ use terminal_app::window_chrome::apply_window_chrome;
 use terminal_core::{MouseMode, Selection, SelectionPoint, TerminalEvent};
 use terminal_font::FontSystem;
 use terminal_pty::{CommandSpec, PtySize};
-use terminal_renderer::{BackgroundInstance, PreparedFrame, RenderError, Renderer};
+use terminal_renderer::{PanelChromeInstance, PreparedFrame, RenderError, Renderer};
 use terminal_runtime::{RuntimeError, RuntimeEvent};
 
 use winit::application::ApplicationHandler;
@@ -26,10 +26,6 @@ use winit::window::{Window, WindowId};
 
 use std::sync::Arc;
 
-/// Gap in physical pixels between adjacent panes. The window clear color shows through it.
-const PANE_GAP: u32 = 6;
-/// Thickness in physical pixels of the focused pane's highlight border.
-const BORDER_THICKNESS: f32 = 2.0;
 /// Half-period of the cursor blink (on duration == off duration).
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
@@ -94,7 +90,7 @@ impl App {
     }
 
     fn pane_index_at(&self, x: f64, y: f64) -> Option<usize> {
-        self.panes.iter().position(|p| p.rect.contains(x, y))
+        self.panes.iter().position(|p| p.outer_rect.contains(x, y))
     }
 
     fn window_rect(&self) -> Option<PaneRect> {
@@ -152,10 +148,14 @@ impl App {
         let Some(metrics) = self.font_metrics else {
             return;
         };
-        for (id, rect) in self.layout.compute_rects(area, PANE_GAP) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        for (id, outer_rect) in self.layout.compute_rects(area, config.panes.gap) {
             if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
-                pane.rect = rect;
-                pane.apply_size(pane_terminal_size(rect, metrics));
+                let content_rect = pane_content_rect(outer_rect, &config.panes);
+                pane.set_rects(outer_rect, content_rect);
+                pane.apply_size(pane_terminal_size(content_rect, metrics));
                 // The grid is reshaped on resize, invalidating absolute-row selection coords.
                 pane.selection = None;
                 pane.redraw_pending = true;
@@ -187,6 +187,7 @@ impl App {
             return;
         };
         let palette = config.palette.clone();
+        let pane_gap = config.panes.gap;
 
         let cwd = self
             .active_index()
@@ -197,7 +198,7 @@ impl App {
         }
 
         let new_id = self.alloc_id();
-        if !self.layout.split(self.active, new_id, area, PANE_GAP) {
+        if !self.layout.split(self.active, new_id, area, pane_gap) {
             return;
         }
 
@@ -340,7 +341,7 @@ impl App {
         if cell_w <= 0.0 || cell_h <= 0.0 {
             return None;
         }
-        let rect = self.panes[pi].rect;
+        let rect = self.panes[pi].content_rect;
         let (cols, rows, sb_len, viewport_offset) = {
             let term = self.panes[pi].terminal.lock().unwrap();
             (
@@ -403,6 +404,15 @@ impl App {
             if !text.is_empty() {
                 write_clipboard(&text, true);
             }
+        }
+    }
+
+    fn finish_mouse_release(&mut self, btn_num: u8) {
+        if self.pressed_mouse_button == Some(btn_num) {
+            self.pressed_mouse_button = None;
+        }
+        if btn_num == 0 {
+            self.finish_selection();
         }
     }
 
@@ -518,6 +528,7 @@ impl ApplicationHandler for App {
         let mut background = config.palette.background;
         background[3] = config.window.opacity;
         let palette = config.palette.clone();
+        let pane_chrome = config.panes.clone();
         self.config = Some(config);
 
         // Sets `self.font_metrics` and `self.fonts` for the initial scale factor.
@@ -546,9 +557,10 @@ impl ApplicationHandler for App {
             width: size.width,
             height: size.height,
         };
-        let pty_size = terminal_size(size, metrics);
+        let content_area = pane_content_rect(area, &pane_chrome);
+        let pty_size = pane_terminal_size(content_area, metrics);
         let id = self.alloc_id();
-        let pane = match Pane::spawn(id, palette, Self::default_shell(), pty_size, area) {
+        let mut pane = match Pane::spawn(id, palette, Self::default_shell(), pty_size, area) {
             Ok(p) => p,
             Err(e) => {
                 print_error_chain(e.as_ref());
@@ -556,6 +568,7 @@ impl ApplicationHandler for App {
                 return;
             }
         };
+        pane.set_rects(area, content_area);
 
         self.window = Some(window);
         self.renderer = Some(renderer);
@@ -678,6 +691,25 @@ impl ApplicationHandler for App {
                 };
 
                 let mut combined = PreparedFrame::default();
+                if let Some(config) = self.config.as_ref() {
+                    let mut fill = config.palette.background;
+                    fill[3] = config.window.opacity;
+                    for pane in &self.panes {
+                        let border_color = if pane.id == self.active {
+                            config.panes.focused_border
+                        } else {
+                            config.panes.inactive_border
+                        };
+                        combined.panel_chrome.push(PanelChromeInstance {
+                            position: [pane.outer_rect.x as f32, pane.outer_rect.y as f32],
+                            size: [pane.outer_rect.width as f32, pane.outer_rect.height as f32],
+                            radius: config.panes.radius,
+                            border_width: config.panes.border_width,
+                            fill_color: fill,
+                            border_color,
+                        });
+                    }
+                }
 
                 for pane in self.panes.iter_mut() {
                     {
@@ -716,8 +748,8 @@ impl ApplicationHandler for App {
                         }
                     };
 
-                    let ox = pane.rect.x as f32;
-                    let oy = pane.rect.y as f32;
+                    let ox = pane.content_rect.x as f32;
+                    let oy = pane.content_rect.y as f32;
                     for b in &mut pf.backgrounds {
                         b.position[0] += ox;
                         b.position[1] += oy;
@@ -736,16 +768,6 @@ impl ApplicationHandler for App {
                         combined.backgrounds.push(cursor);
                     }
                     combined.glyphs.append(&mut pf.glyphs);
-                }
-
-                // Highlight border around the focused pane (only when more than one pane).
-                if self.panes.len() > 1
-                    && let (Some(pane), Some(config)) = (
-                        self.panes.iter().find(|p| p.id == self.active),
-                        self.config.as_ref(),
-                    )
-                {
-                    push_border(&mut combined.backgrounds, pane.rect, config.palette.cursor);
                 }
 
                 let atlas_regions = fonts.take_atlas_dirty_regions();
@@ -802,14 +824,22 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_cursor_position = Some(position);
-                // A left-drag in progress extends the selection, even past the pane edge.
-                if self.selecting_pane.is_some() {
-                    self.update_selection(position);
+                // A left-drag in progress extends the selection while the cursor stays in
+                // terminal content. Chrome padding/borders focus panes but do not map to cells.
+                if let Some(pane_id) = self.selecting_pane {
+                    if let Some(pi) = self.panes.iter().position(|p| p.id == pane_id)
+                        && self.panes[pi].content_rect.contains(position.x, position.y)
+                    {
+                        self.update_selection(position);
+                    }
                     return;
                 }
                 let Some(pi) = self.pane_index_at(position.x, position.y) else {
                     return;
                 };
+                if !self.panes[pi].content_rect.contains(position.x, position.y) {
+                    return;
+                }
                 let (mouse_mode, sgr_mouse, cols, rows) = {
                     let term = self.panes[pi].terminal.lock().unwrap();
                     (
@@ -824,7 +854,7 @@ impl ApplicationHandler for App {
                     return;
                 };
                 if let Some(metrics) = self.font_metrics {
-                    let rect = self.panes[pi].rect;
+                    let rect = self.panes[pi].content_rect;
                     let Some((col, row)) = mouse_cell_position(
                         position.x - rect.x as f64,
                         position.y - rect.y as f64,
@@ -850,23 +880,37 @@ impl ApplicationHandler for App {
                 let pressed = state == ElementState::Pressed;
 
                 let Some(pos) = self.last_cursor_position else {
-                    if !pressed && self.pressed_mouse_button == Some(btn_num) {
-                        self.pressed_mouse_button = None;
+                    if !pressed {
+                        self.finish_mouse_release(btn_num);
                     }
                     return;
                 };
                 let Some(pi) = self.pane_index_at(pos.x, pos.y) else {
+                    if !pressed {
+                        self.finish_mouse_release(btn_num);
+                    }
                     return;
                 };
+                let in_content = self.panes[pi].content_rect.contains(pos.x, pos.y);
 
                 if pressed {
-                    self.pressed_mouse_button = Some(btn_num);
-                    // Clicking a pane focuses it.
+                    // Clicking a pane focuses it, including clicks on chrome padding/borders.
                     let clicked = self.panes[pi].id;
                     if self.active != clicked {
                         self.active = clicked;
                         self.request_redraw();
                     }
+                }
+
+                if !in_content {
+                    if !pressed {
+                        self.finish_mouse_release(btn_num);
+                    }
+                    return;
+                }
+
+                if pressed {
+                    self.pressed_mouse_button = Some(btn_num);
                 }
 
                 let mouse_mode = self.panes[pi].terminal.lock().unwrap().mouse_mode();
@@ -887,8 +931,8 @@ impl ApplicationHandler for App {
                         }
                         _ => {}
                     }
-                    if !pressed && self.pressed_mouse_button == Some(btn_num) {
-                        self.pressed_mouse_button = None;
+                    if !pressed {
+                        self.finish_mouse_release(btn_num);
                     }
                     return;
                 }
@@ -898,7 +942,7 @@ impl ApplicationHandler for App {
                         let term = self.panes[pi].terminal.lock().unwrap();
                         (term.sgr_mouse(), term.grid().cols(), term.grid().rows())
                     };
-                    let rect = self.panes[pi].rect;
+                    let rect = self.panes[pi].content_rect;
                     if let Some((col, row)) = mouse_cell_position(
                         pos.x - rect.x as f64,
                         pos.y - rect.y as f64,
@@ -913,8 +957,8 @@ impl ApplicationHandler for App {
                         let _ = self.panes[pi].runtime.send_input(seq);
                     }
                 }
-                if !pressed && self.pressed_mouse_button == Some(btn_num) {
-                    self.pressed_mouse_button = None;
+                if !pressed {
+                    self.finish_mouse_release(btn_num);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -924,6 +968,9 @@ impl ApplicationHandler for App {
                 let Some(pi) = self.pane_index_at(pos.x, pos.y) else {
                     return;
                 };
+                if !self.panes[pi].content_rect.contains(pos.x, pos.y) {
+                    return;
+                }
                 let mouse_mode = self.panes[pi].terminal.lock().unwrap().mouse_mode();
                 if mouse_mode == MouseMode::None {
                     let lines: isize = match delta {
@@ -970,7 +1017,7 @@ impl ApplicationHandler for App {
                         let term = self.panes[pi].terminal.lock().unwrap();
                         (term.sgr_mouse(), term.grid().cols(), term.grid().rows())
                     };
-                    let rect = self.panes[pi].rect;
+                    let rect = self.panes[pi].content_rect;
                     let Some((col, row)) = mouse_cell_position(
                         pos.x - rect.x as f64,
                         pos.y - rect.y as f64,
@@ -988,39 +1035,6 @@ impl ApplicationHandler for App {
             _ => {}
         }
     }
-}
-
-/// Append four thin background quads forming a border just inside `rect`.
-fn push_border(out: &mut Vec<BackgroundInstance>, rect: PaneRect, color: [f32; 4]) {
-    let t = BORDER_THICKNESS;
-    let x = rect.x as f32;
-    let y = rect.y as f32;
-    let w = rect.width as f32;
-    let h = rect.height as f32;
-    if w <= 0.0 || h <= 0.0 {
-        return;
-    }
-    // top, bottom, left, right
-    out.push(BackgroundInstance {
-        position: [x, y],
-        size: [w, t],
-        color,
-    });
-    out.push(BackgroundInstance {
-        position: [x, y + h - t],
-        size: [w, t],
-        color,
-    });
-    out.push(BackgroundInstance {
-        position: [x, y],
-        size: [t, h],
-        color,
-    });
-    out.push(BackgroundInstance {
-        position: [x + w - t, y],
-        size: [t, h],
-        color,
-    });
 }
 
 fn print_error_chain(err: &(dyn Error + 'static)) {
