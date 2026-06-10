@@ -540,10 +540,16 @@ impl ApplicationHandler for App {
 
                     let mut pf = {
                         let term = pane.terminal.lock().unwrap();
+                        let cursor_visual = pane.id == self.active;
                         if pane.full_redraw_pending {
-                            pane.frame_builder.prepare_full(&term, fonts)
+                            pane.frame_builder
+                                .prepare_full_with_cursor(&term, fonts, cursor_visual)
                         } else {
-                            pane.frame_builder.prepare_dirty(&term, fonts)
+                            pane.frame_builder.prepare_dirty_with_cursor(
+                                &term,
+                                fonts,
+                                cursor_visual,
+                            )
                         }
                     };
 
@@ -558,9 +564,9 @@ impl ApplicationHandler for App {
                         g.position[1] += oy;
                     }
                     combined.backgrounds.append(&mut pf.backgrounds);
-                    // The renderer supports a single dedicated cursor instance, so each
-                    // pane's cursor is emitted as an ordinary background quad (drawn after
-                    // its cell backgrounds so it stays visible beneath the glyph).
+                    // The renderer supports a single dedicated cursor instance; the active
+                    // pane cursor is emitted as an ordinary background quad (drawn after its
+                    // cell backgrounds so it stays visible beneath the glyph).
                     if let Some(mut cursor) = pf.cursor.take() {
                         cursor.position[0] += ox;
                         cursor.position[1] += oy;

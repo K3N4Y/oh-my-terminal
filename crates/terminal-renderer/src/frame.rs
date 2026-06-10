@@ -114,11 +114,29 @@ impl FrameBuilder {
     }
 
     pub fn prepare_full(&mut self, terminal: &Terminal, fonts: &mut FontSystem) -> PreparedFrame {
-        self.build_frame(terminal, fonts, RowsToRender::Full)
+        self.prepare_full_with_cursor(terminal, fonts, true)
+    }
+
+    pub fn prepare_full_with_cursor(
+        &mut self,
+        terminal: &Terminal,
+        fonts: &mut FontSystem,
+        cursor_visual: bool,
+    ) -> PreparedFrame {
+        self.build_frame(terminal, fonts, RowsToRender::Full, cursor_visual)
     }
 
     pub fn prepare_dirty(&mut self, terminal: &Terminal, fonts: &mut FontSystem) -> PreparedFrame {
-        self.build_frame(terminal, fonts, RowsToRender::Dirty)
+        self.prepare_dirty_with_cursor(terminal, fonts, true)
+    }
+
+    pub fn prepare_dirty_with_cursor(
+        &mut self,
+        terminal: &Terminal,
+        fonts: &mut FontSystem,
+        cursor_visual: bool,
+    ) -> PreparedFrame {
+        self.build_frame(terminal, fonts, RowsToRender::Dirty, cursor_visual)
     }
 
     /// Invalidate the per-row cache so the next frame rebuilds every row. Call when the
@@ -133,6 +151,7 @@ impl FrameBuilder {
         terminal: &Terminal,
         fonts: &mut FontSystem,
         rows_to_render: RowsToRender,
+        cursor_visual: bool,
     ) -> PreparedFrame {
         self.reclaim_recycled_buffers();
         self.backgrounds.clear();
@@ -215,13 +234,22 @@ impl FrameBuilder {
 
         let cursor = terminal.cursor();
         let cursor_visible_row = cursor.row;
-        let cursor_instance = if cursor.visible && cursor_visible_row < rows {
+        let cursor_is_drawn =
+            cursor_visual && cursor.visible && cursor_visible_row < rows && cursor.col < cols;
+        let cursor_instance = if cursor_is_drawn {
             let cursor_color = self.palette.cursor;
+            let cursor_x = cursor.col as f32 * cell_w;
+            let cursor_y = cursor_visible_row as f32 * cell_h;
+            recolor_glyphs_in_cell(
+                &mut self.glyphs,
+                cursor_x,
+                cursor_y,
+                cell_w,
+                cell_h,
+                self.palette.background,
+            );
             Some(BackgroundInstance {
-                position: [
-                    cursor.col as f32 * cell_w,
-                    cursor_visible_row as f32 * cell_h,
-                ],
+                position: [cursor_x, cursor_y],
                 size: [cell_w, cell_h],
                 color: cursor_color,
             })
@@ -420,6 +448,29 @@ impl FrameBuilder {
         }
 
         (fg, bg)
+    }
+}
+
+fn recolor_glyphs_in_cell(
+    glyphs: &mut [GlyphInstance],
+    cell_x: f32,
+    cell_y: f32,
+    cell_w: f32,
+    cell_h: f32,
+    color: [f32; 4],
+) {
+    let cell_right = cell_x + cell_w;
+    let cell_bottom = cell_y + cell_h;
+    for glyph in glyphs {
+        let glyph_right = glyph.position[0] + glyph.size[0];
+        let glyph_bottom = glyph.position[1] + glyph.size[1];
+        if glyph.position[0] < cell_right
+            && glyph_right > cell_x
+            && glyph.position[1] < cell_bottom
+            && glyph_bottom > cell_y
+        {
+            glyph.color = color;
+        }
     }
 }
 

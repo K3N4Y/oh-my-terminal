@@ -19,6 +19,57 @@ fn full_frame_counts() {
 }
 
 #[test]
+fn block_cursor_recolors_glyph_under_cursor_to_palette_background() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"X\x1b[1;1H");
+
+    let mut fonts = FontSystem::load_default("monospace", 14.0).unwrap();
+    let palette = TerminalPalette::nord();
+    let expected_cursor_text_color = palette.background;
+    let mut builder = FrameBuilder::new(palette);
+    let frame = builder.prepare_full(&terminal, &mut fonts);
+
+    assert!(frame.cursor.is_some());
+    assert_eq!(frame.glyphs.len(), 1);
+    assert_eq!(frame.glyphs[0].color, expected_cursor_text_color);
+}
+
+#[test]
+fn disabled_cursor_visual_does_not_emit_cursor_or_recolor_glyph() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"X\x1b[1;1H");
+
+    let mut fonts = FontSystem::load_default("monospace", 14.0).unwrap();
+    let palette = TerminalPalette::nord();
+    let expected_text_color = palette.foreground;
+    let mut builder = FrameBuilder::new(palette);
+    let frame = builder.prepare_full_with_cursor(&terminal, &mut fonts, false);
+
+    assert!(frame.cursor.is_none());
+    assert_eq!(frame.glyphs.len(), 1);
+    assert_eq!(frame.glyphs[0].color, expected_text_color);
+}
+
+#[test]
+fn disabling_cursor_visual_after_active_frame_restores_normal_glyph_color() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"X\x1b[1;1H");
+
+    let mut fonts = FontSystem::load_default("monospace", 14.0).unwrap();
+    let palette = TerminalPalette::nord();
+    let expected_text_color = palette.foreground;
+    let mut builder = FrameBuilder::new(palette);
+    let _active_frame = builder.prepare_full(&terminal, &mut fonts);
+
+    terminal.grid_mut().clear_dirty();
+    let inactive_frame = builder.prepare_dirty_with_cursor(&terminal, &mut fonts, false);
+
+    assert!(inactive_frame.cursor.is_none());
+    assert_eq!(inactive_frame.glyphs.len(), 1);
+    assert_eq!(inactive_frame.glyphs[0].color, expected_text_color);
+}
+
+#[test]
 fn inverse_swaps_background_and_foreground() {
     let mut terminal = Terminal::new(1, 1);
     terminal.process(b"\x1b[7mX\x1b[0m");
