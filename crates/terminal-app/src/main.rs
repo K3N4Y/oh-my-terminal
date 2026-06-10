@@ -45,6 +45,10 @@ struct App {
     last_cursor_position: Option<PhysicalPosition<f64>>,
     pressed_mouse_button: Option<u8>,
     config: Option<Config>,
+    /// Latest window size from a `Resized`/`ScaleFactorChanged` event, applied once
+    /// per frame in `RedrawRequested`. Coalesces the flood of resize events winit
+    /// emits during a drag into a single relayout per drawn frame.
+    pending_resize: Option<winit::dpi::PhysicalSize<u32>>,
 }
 
 impl App {
@@ -62,6 +66,7 @@ impl App {
             last_cursor_position: None,
             pressed_mouse_button: None,
             config: None,
+            pending_resize: None,
         }
     }
 
@@ -503,13 +508,18 @@ impl ApplicationHandler for App {
                 if self.rebuild_fonts(scale_factor).is_some()
                     && let Some(size) = self.window.as_ref().map(|w| w.inner_size())
                 {
-                    self.apply_resize(size);
+                    self.pending_resize = Some(size);
+                    self.request_redraw();
                 }
             }
             WindowEvent::Resized(size) => {
-                self.apply_resize(size);
+                self.pending_resize = Some(size);
+                self.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                if let Some(size) = self.pending_resize.take() {
+                    self.apply_resize(size);
+                }
                 let (Some(renderer), Some(fonts)) =
                     (self.renderer.as_mut(), self.fonts.as_mut())
                 else {

@@ -335,6 +335,20 @@ fn resize_while_in_alt_screen_preserves_both_grids() {
 }
 
 #[test]
+fn resize_in_alt_screen_clamps_restored_main_cursor() {
+    // Park the main-screen cursor in the bottom-right, enter the alt screen (which
+    // saves it), then shrink the grid. On leaving the alt screen the restored cursor
+    // must be clamped into the new bounds rather than pointing off-grid.
+    let mut terminal = Terminal::new(4, 6);
+    terminal.process(b"\x1b[4;5H");
+    terminal.process(b"\x1b[?1049h");
+    terminal.resize(2, 3);
+    terminal.process(b"\x1b[?1049l");
+    assert!(terminal.cursor().row < 2);
+    assert!(terminal.cursor().col < 3);
+}
+
+#[test]
 fn scroll_margins_home_cursor_when_origin_mode_is_off() {
     let mut terminal = Terminal::new(5, 3);
     terminal.process(b"[5;3HX");

@@ -26,6 +26,9 @@ pub struct Pane {
     pub rect: PaneRect,
     pub redraw_pending: bool,
     pub full_redraw_pending: bool,
+    /// Last size applied to the grid + PTY. Used to skip redundant resizes (and the
+    /// `SIGWINCH` they trigger) when a window drag doesn't cross a cell boundary.
+    last_size: PtySize,
 }
 
 impl Pane {
@@ -63,11 +66,16 @@ impl Pane {
             rect,
             redraw_pending: true,
             full_redraw_pending: true,
+            last_size: size,
         })
     }
 
     /// Resize this pane's grid and PTY to `size` (derived from its current rect).
-    pub fn apply_size(&self, size: PtySize) {
+    pub fn apply_size(&mut self, size: PtySize) {
+        if size == self.last_size {
+            return;
+        }
+        self.last_size = size;
         self.terminal
             .lock()
             .unwrap()

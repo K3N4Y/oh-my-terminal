@@ -401,6 +401,14 @@ impl Terminal {
         if self.cursor.col >= cols {
             self.cursor.col = cols.saturating_sub(1);
         }
+        if let Some(ref mut saved) = self.alt_saved_cursor {
+            if saved.row >= rows {
+                saved.row = rows.saturating_sub(1);
+            }
+            if saved.col >= cols {
+                saved.col = cols.saturating_sub(1);
+            }
+        }
         self.scroll_top = 0;
         self.scroll_bottom = rows.saturating_sub(1);
         self.pending_wrap = false;
