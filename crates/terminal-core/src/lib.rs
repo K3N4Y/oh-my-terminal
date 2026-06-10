@@ -1,5 +1,6 @@
 pub mod cell;
 pub mod grid;
+pub mod links;
 pub mod screen;
 pub mod scrollback;
 pub mod selection;
@@ -8,6 +9,7 @@ pub mod terminal;
 
 pub use cell::{Attributes, Cell, CellFlags, Color};
 pub use grid::Grid;
+pub use links::{Link, LinkSpan};
 pub use screen::Screen;
 pub use scrollback::ScrollbackBuffer;
 pub use selection::{Selection, SelectionPoint};

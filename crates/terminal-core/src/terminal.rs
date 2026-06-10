@@ -1,4 +1,4 @@
-use crate::cell::{Attributes, CellFlags, Color};
+use crate::cell::{Attributes, Cell, CellFlags, Color};
 use crate::screen::Screen;
 use crate::style::Style;
 use memchr::memchr_iter;
@@ -534,6 +534,81 @@ impl Terminal {
             }
         }
         out
+    }
+
+    /// Cells of a visible row (0 = top of viewport), reading from scrollback or the live
+    /// grid depending on the current scroll offset.
+    fn visible_row_cells(&self, row: usize) -> Option<&[Cell]> {
+        let sb_len = self.screen.scrollback.total_rows();
+        let voff = self.screen.grid.viewport_offset();
+        let logical = sb_len.saturating_sub(voff) + row;
+        if logical < sb_len {
+            self.screen
+                .scrollback
+                .row(logical)
+                .map(|r| r.cells.as_slice())
+        } else {
+            self.screen.grid.row(logical - sb_len).map(|r| r.cells.as_slice())
+        }
+    }
+
+    /// Whether a visible row is soft-wrapped (its content continues on the next row).
+    fn visible_row_wrapped(&self, row: usize) -> bool {
+        let sb_len = self.screen.scrollback.total_rows();
+        let voff = self.screen.grid.viewport_offset();
+        let logical = sb_len.saturating_sub(voff) + row;
+        if logical < sb_len {
+            self.screen.scrollback.row(logical).map(|r| r.wrapped)
+        } else {
+            self.screen.grid.row(logical - sb_len).map(|r| r.wrapped)
+        }
+        .unwrap_or(false)
+    }
+
+    /// Detect a clickable URL under the visible cell `(row, col)`. Reconstructs the visible
+    /// logical line (joining soft-wrapped rows), scans it for URLs, and returns the matched
+    /// link with its on-screen spans, or `None` if the cell isn't part of a URL.
+    pub fn link_at(&self, row: usize, col: usize) -> Option<crate::links::Link> {
+        let rows = self.screen.grid.rows();
+        if row >= rows {
+            return None;
+        }
+        let mut seg_start = row;
+        while seg_start > 0 && self.visible_row_wrapped(seg_start - 1) {
+            seg_start -= 1;
+        }
+        let mut seg_end = row;
+        while seg_end + 1 < rows && self.visible_row_wrapped(seg_end) {
+            seg_end += 1;
+        }
+
+        // Flatten the segment into chars + a parallel (row, col) map, skipping wide spacers.
+        let mut chars: Vec<char> = Vec::new();
+        let mut map: Vec<(usize, usize)> = Vec::new();
+        for r in seg_start..=seg_end {
+            let Some(cells) = self.visible_row_cells(r) else {
+                continue;
+            };
+            for (c, cell) in cells.iter().enumerate() {
+                if cell.flags.contains(CellFlags::WIDE_SPACER_TAIL) {
+                    continue;
+                }
+                chars.push(cell.character);
+                map.push((r, c));
+            }
+        }
+
+        let hover_idx = map.iter().position(|&(r, c)| r == row && c == col)?;
+        for (start, end) in crate::links::find_urls(&chars) {
+            if hover_idx >= start && hover_idx < end {
+                let url: String = chars[start..end].iter().collect();
+                return Some(crate::links::Link {
+                    url: crate::links::normalize_url(&url),
+                    spans: crate::links::group_spans(&map[start..end]),
+                });
+            }
+        }
+        None
     }
 
     pub fn mouse_mode(&self) -> MouseMode {

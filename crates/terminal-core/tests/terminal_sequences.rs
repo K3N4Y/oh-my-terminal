@@ -314,6 +314,24 @@ fn reflow_does_not_split_wide_char_across_wrap() {
 }
 
 #[test]
+fn link_at_detects_url_under_cell() {
+    let mut terminal = Terminal::new(2, 40);
+    terminal.process(b"see https://example.com here");
+    let link = terminal.link_at(0, 6).expect("cell is inside the url");
+    assert_eq!(link.url, "https://example.com");
+    assert!(terminal.link_at(0, 0).is_none()); // 's' of "see" is not a link
+}
+
+#[test]
+fn link_at_detects_soft_wrapped_url() {
+    let mut terminal = Terminal::new(3, 10);
+    terminal.process(b"https://example.com/page"); // 24 chars, soft-wraps over 3 rows
+    let link = terminal.link_at(1, 2).expect("cell on the wrapped row is inside the url");
+    assert_eq!(link.url, "https://example.com/page");
+    assert!(link.spans.len() >= 2); // the link spans multiple visible rows
+}
+
+#[test]
 fn erase_display_above() {
     let mut terminal = Terminal::new(3, 3);
     terminal.process(b"abcdefghi\x1b[3;2H\x1b[1J");
