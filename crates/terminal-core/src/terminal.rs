@@ -748,7 +748,7 @@ impl Terminal {
                     self.put_char_fast(b as char);
                     i += 1;
                 }
-                0x0A | 0x0B | 0x0C => {
+                0x0A..=0x0C => {
                     self.line_feed_fast();
                     i += 1;
                 }
@@ -845,7 +845,10 @@ fn erase_overlapped_wide_cells(screen: &mut Screen, row: usize, col: usize, widt
     let mut changed = true;
     while changed {
         changed = false;
-        for c in start..end {
+        let scan_start = start;
+        let scan_end = end;
+        let mut c = scan_start;
+        while c < scan_end {
             if let Some(cell) = screen.grid.cell(row, c) {
                 if cell.flags.contains(CellFlags::WIDE_SPACER_TAIL) && c > 0 && c - 1 < start {
                     start = c - 1;
@@ -856,6 +859,7 @@ fn erase_overlapped_wide_cells(screen: &mut Screen, row: usize, col: usize, widt
                     changed = true;
                 }
             }
+            c += 1;
         }
     }
 
@@ -930,8 +934,8 @@ fn escape_seq_len(bytes: &[u8]) -> Option<usize> {
     }
     match bytes[1] {
         b'[' => {
-            for i in 2..bytes.len() {
-                if (0x40..=0x7E).contains(&bytes[i]) {
+            for (i, byte) in bytes.iter().enumerate().skip(2) {
+                if (0x40..=0x7E).contains(byte) {
                     return Some(i + 1);
                 }
             }
@@ -944,8 +948,8 @@ fn escape_seq_len(bytes: &[u8]) -> Option<usize> {
         b']' | b'P' | b'X' | b'^' | b'_' => string_control_seq_len(bytes),
         _ => {
             if bytes[1].wrapping_sub(0x20) < 0x10 {
-                for i in 2..bytes.len() {
-                    if (0x30..=0x7E).contains(&bytes[i]) {
+                for (i, byte) in bytes.iter().enumerate().skip(2) {
+                    if (0x30..=0x7E).contains(byte) {
                         return Some(i + 1);
                     }
                 }
@@ -1312,83 +1316,17 @@ impl Performer<'_> {
 
     fn report_private_mode(&mut self, mode: u16) {
         let value = match mode {
-            1 => {
-                if *self.application_cursor_mode {
-                    1
-                } else {
-                    2
-                }
-            }
-            6 => {
-                if *self.origin_mode {
-                    1
-                } else {
-                    2
-                }
-            }
-            25 => {
-                if self.cursor.visible {
-                    1
-                } else {
-                    2
-                }
-            }
-            1000 => {
-                if *self.mouse_mode == MouseMode::Normal {
-                    1
-                } else {
-                    2
-                }
-            }
-            1002 => {
-                if *self.mouse_mode == MouseMode::ButtonEvent {
-                    1
-                } else {
-                    2
-                }
-            }
-            1003 => {
-                if *self.mouse_mode == MouseMode::AnyEvent {
-                    1
-                } else {
-                    2
-                }
-            }
-            1004 => {
-                if *self.focus_reporting {
-                    1
-                } else {
-                    2
-                }
-            }
-            1006 => {
-                if *self.sgr_mouse {
-                    1
-                } else {
-                    2
-                }
-            }
-            1049 => {
-                if self.alt_screen.is_some() {
-                    1
-                } else {
-                    2
-                }
-            }
-            2004 => {
-                if *self.bracketed_paste {
-                    1
-                } else {
-                    2
-                }
-            }
-            2026 => {
-                if *self.synchronized_output {
-                    1
-                } else {
-                    2
-                }
-            }
+            1 if *self.application_cursor_mode => 1,
+            6 if *self.origin_mode => 1,
+            25 if self.cursor.visible => 1,
+            1000 if *self.mouse_mode == MouseMode::Normal => 1,
+            1002 if *self.mouse_mode == MouseMode::ButtonEvent => 1,
+            1003 if *self.mouse_mode == MouseMode::AnyEvent => 1,
+            1004 if *self.focus_reporting => 1,
+            1006 if *self.sgr_mouse => 1,
+            1049 if self.alt_screen.is_some() => 1,
+            2004 if *self.bracketed_paste => 1,
+            2026 if *self.synchronized_output => 1,
             _ => 2,
         };
         push_response(

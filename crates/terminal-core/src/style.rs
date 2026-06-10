@@ -381,8 +381,8 @@ mod tests {
             ids.push(id);
             assert!(id != 0);
         }
-        for i in 0..50 {
-            let s = table.get(ids[i]);
+        for (i, id) in ids.iter().enumerate().take(50) {
+            let s = table.get(*id);
             assert_eq!(s.foreground, Color::Indexed(i as u8));
         }
     }

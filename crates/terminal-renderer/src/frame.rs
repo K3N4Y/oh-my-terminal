@@ -35,24 +35,13 @@ pub struct GlyphInstance {
     pub color: [f32; 4],
 }
 
+#[derive(Default)]
 pub struct PreparedFrame {
     pub panel_chrome: Vec<PanelChromeInstance>,
     pub backgrounds: Vec<BackgroundInstance>,
     pub glyphs: Vec<GlyphInstance>,
     pub cursor: Option<BackgroundInstance>,
     recycle: Option<FrameRecycle>,
-}
-
-impl Default for PreparedFrame {
-    fn default() -> Self {
-        Self {
-            panel_chrome: Vec::new(),
-            backgrounds: Vec::new(),
-            glyphs: Vec::new(),
-            cursor: None,
-            recycle: None,
-        }
-    }
 }
 
 impl Drop for PreparedFrame {

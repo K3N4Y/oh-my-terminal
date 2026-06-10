@@ -203,11 +203,11 @@ fn send_runtime_events(
     should_redraw: bool,
     events: Vec<terminal_core::TerminalEvent>,
 ) -> bool {
-    if should_redraw {
-        match event_tx.try_send(RuntimeEvent::OutputProcessed) {
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => return false,
-            _ => {}
-        }
+    if should_redraw
+        && let Err(crossbeam_channel::TrySendError::Disconnected(_)) =
+            event_tx.try_send(RuntimeEvent::OutputProcessed)
+    {
+        return false;
     }
 
     for event in events {

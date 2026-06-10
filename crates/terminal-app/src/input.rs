@@ -131,26 +131,22 @@ fn csi_modified_u(code: u8, modifiers: ModifiersState) -> Vec<u8> {
     format!("\x1b[{code};{}u", modifier_param(modifiers)).into_bytes()
 }
 
+type KeySeqSet<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8], &'a [u8], &'a [u8]);
+
 fn encode_named_unmodified(key: NamedKey, application_cursor: bool) -> Option<Vec<u8>> {
     // In DEC application cursor mode (DECCKM, `?1`) the cursor and Home/End keys
     // emit SS3-prefixed sequences (`ESC O <letter>`) instead of the normal CSI
     // sequences (`ESC [ <letter>`). This only applies to unmodified presses.
-    let (arrow_up, arrow_down, arrow_right, arrow_left, home, end): (
-        &[u8],
-        &[u8],
-        &[u8],
-        &[u8],
-        &[u8],
-        &[u8],
-    ) = if application_cursor {
-        (
-            b"\x1bOA", b"\x1bOB", b"\x1bOC", b"\x1bOD", b"\x1bOH", b"\x1bOF",
-        )
-    } else {
-        (
-            b"\x1b[A", b"\x1b[B", b"\x1b[C", b"\x1b[D", b"\x1b[H", b"\x1b[F",
-        )
-    };
+    let (arrow_up, arrow_down, arrow_right, arrow_left, home, end): KeySeqSet<'_> =
+        if application_cursor {
+            (
+                b"\x1bOA", b"\x1bOB", b"\x1bOC", b"\x1bOD", b"\x1bOH", b"\x1bOF",
+            )
+        } else {
+            (
+                b"\x1b[A", b"\x1b[B", b"\x1b[C", b"\x1b[D", b"\x1b[H", b"\x1b[F",
+            )
+        };
     match key {
         NamedKey::Enter => Some(b"\r".to_vec()),
         NamedKey::Backspace => Some(b"\x7f".to_vec()),

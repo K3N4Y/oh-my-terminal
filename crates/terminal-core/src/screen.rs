@@ -462,7 +462,10 @@ impl Screen {
         let mut changed = true;
         while changed {
             changed = false;
-            for c in expanded_start..expanded_end {
+            let scan_start = expanded_start;
+            let scan_end = expanded_end;
+            let mut c = scan_start;
+            while c < scan_end {
                 let flags = self.cell_flags(row, c);
                 if flags.contains(CellFlags::WIDE_SPACER_TAIL) && c > 0 && c - 1 < expanded_start {
                     expanded_start = c - 1;
@@ -472,6 +475,7 @@ impl Screen {
                     expanded_end = (c + 2).min(cols);
                     changed = true;
                 }
+                c += 1;
             }
         }
 
