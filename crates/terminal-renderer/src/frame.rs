@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use terminal_core::{Color, Terminal};
-use terminal_font::{DirtyAtlasRegion, FontSystem};
+use terminal_font::FontSystem;
 
 use crate::palette::TerminalPalette;
 
@@ -82,7 +82,6 @@ struct CachedFrameRow {
 }
 
 pub struct FrameBuilder {
-    fonts: FontSystem,
     palette: TerminalPalette,
     backgrounds: Vec<BackgroundInstance>,
     glyphs: Vec<GlyphInstance>,
@@ -100,9 +99,8 @@ enum RowsToRender {
 }
 
 impl FrameBuilder {
-    pub fn new(fonts: FontSystem, palette: TerminalPalette) -> Self {
+    pub fn new(palette: TerminalPalette) -> Self {
         Self {
-            fonts,
             palette,
             backgrounds: Vec::new(),
             glyphs: Vec::new(),
@@ -115,27 +113,27 @@ impl FrameBuilder {
         }
     }
 
-    pub fn prepare_full(&mut self, terminal: &Terminal) -> PreparedFrame {
-        self.build_frame(terminal, RowsToRender::Full)
+    pub fn prepare_full(&mut self, terminal: &Terminal, fonts: &mut FontSystem) -> PreparedFrame {
+        self.build_frame(terminal, fonts, RowsToRender::Full)
     }
 
-    pub fn prepare_dirty(&mut self, terminal: &Terminal) -> PreparedFrame {
-        self.build_frame(terminal, RowsToRender::Dirty)
+    pub fn prepare_dirty(&mut self, terminal: &Terminal, fonts: &mut FontSystem) -> PreparedFrame {
+        self.build_frame(terminal, fonts, RowsToRender::Dirty)
     }
 
-    pub fn take_atlas_dirty(&mut self) -> bool {
-        self.fonts.take_atlas_dirty()
+    /// Invalidate the per-row cache so the next frame rebuilds every row. Call when the
+    /// shared `FontSystem` is replaced (e.g. DPI scale change) but the grid dimensions are
+    /// unchanged, since the cache-validity check keys only on row/col counts.
+    pub fn invalidate_cache(&mut self) {
+        self.cache_valid = false;
     }
 
-    pub fn atlas_pixels(&self) -> Vec<u8> {
-        self.fonts.atlas_pixels()
-    }
-
-    pub fn take_atlas_dirty_regions(&mut self) -> Vec<DirtyAtlasRegion> {
-        self.fonts.take_atlas_dirty_regions()
-    }
-
-    fn build_frame(&mut self, terminal: &Terminal, rows_to_render: RowsToRender) -> PreparedFrame {
+    fn build_frame(
+        &mut self,
+        terminal: &Terminal,
+        fonts: &mut FontSystem,
+        rows_to_render: RowsToRender,
+    ) -> PreparedFrame {
         self.reclaim_recycled_buffers();
         self.backgrounds.clear();
         self.glyphs.clear();
@@ -146,13 +144,13 @@ impl FrameBuilder {
         let scrollback = terminal.scrollback();
         let sb_len = scrollback.total_rows();
         let viewport_offset = grid.viewport_offset();
-        let metrics = self.fonts.metrics();
+        let metrics = *fonts.metrics();
         let cell_w = metrics.cell_width;
         let cell_h = metrics.cell_height;
         let baseline = metrics.baseline;
 
         let default_bg = self.resolve_color(&Color::Default, false);
-        let (atlas_w, atlas_h) = self.fonts.atlas_size();
+        let (atlas_w, atlas_h) = fonts.atlas_size();
         let atlas_w = atlas_w as f32;
         let atlas_h = atlas_h as f32;
 
@@ -172,6 +170,7 @@ impl FrameBuilder {
             for row in 0..rows {
                 self.rebuild_cached_row(
                     terminal,
+                    fonts,
                     row,
                     cols,
                     sb_len,
@@ -192,6 +191,7 @@ impl FrameBuilder {
                 if row < self.row_cache.len() {
                     self.rebuild_cached_row(
                         terminal,
+                        fonts,
                         row,
                         cols,
                         sb_len,
@@ -253,6 +253,7 @@ impl FrameBuilder {
     fn rebuild_cached_row(
         &mut self,
         terminal: &Terminal,
+        fonts: &mut FontSystem,
         row: usize,
         cols: usize,
         sb_len: usize,
@@ -269,6 +270,7 @@ impl FrameBuilder {
         self.row_glyphs.clear();
         self.append_row(
             terminal,
+            fonts,
             row,
             cols,
             sb_len,
@@ -291,6 +293,7 @@ impl FrameBuilder {
     fn append_row(
         &mut self,
         terminal: &Terminal,
+        fonts: &mut FontSystem,
         row: usize,
         cols: usize,
         sb_len: usize,
@@ -346,7 +349,7 @@ impl FrameBuilder {
             if cell.character != ' ' && !cell.character.is_control() {
                 let bold = style.attributes.contains(terminal_core::Attributes::BOLD);
                 let italic = style.attributes.contains(terminal_core::Attributes::ITALIC);
-                if let Ok(glyph) = self.fonts.rasterize_styled(cell.character, bold, italic) {
+                if let Ok(glyph) = fonts.rasterize_styled(cell.character, bold, italic) {
                     let atlas = glyph.atlas;
                     let x = cell_x + glyph.left as f32;
                     let y = cell_y + baseline - glyph.top as f32;

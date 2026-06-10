@@ -23,6 +23,7 @@ pub struct PtySize {
 pub struct CommandSpec {
     program: OsString,
     args: Vec<OsString>,
+    cwd: Option<OsString>,
 }
 
 impl CommandSpec {
@@ -30,11 +31,19 @@ impl CommandSpec {
         Self {
             program: program.into(),
             args: Vec::new(),
+            cwd: None,
         }
     }
 
     pub fn args(mut self, args: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
         self.args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Working directory for the spawned child. The child `chdir`s here before exec;
+    /// a missing or inaccessible directory is ignored (the child keeps the inherited cwd).
+    pub fn cwd(mut self, dir: impl Into<OsString>) -> Self {
+        self.cwd = Some(dir.into());
         self
     }
 }
@@ -136,6 +145,7 @@ impl PtySession {
         }
 
         let args_ref: Vec<&CStr> = args_cstr.iter().map(|s| s.as_c_str()).collect();
+        let cwd_cstr = command.cwd.as_deref().map(os_to_cstr).transpose()?;
         let child_env = build_child_env()?;
         let env_ref: Vec<&CStr> = child_env.iter().map(|s| s.as_c_str()).collect();
 
@@ -163,6 +173,11 @@ impl PtySession {
                 exit_if_err(dup2_stdout(&slave), 125);
                 exit_if_err(dup2_stderr(&slave), 125);
                 drop(slave);
+
+                // Best-effort: if the requested cwd is gone, keep the inherited one.
+                if let Some(ref dir) = cwd_cstr {
+                    let _ = nix::unistd::chdir(dir.as_c_str());
+                }
 
                 let _ = nix::unistd::execvpe(&program_cstr, &args_ref, &env_ref);
 

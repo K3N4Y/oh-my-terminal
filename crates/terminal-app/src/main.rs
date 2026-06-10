@@ -1,19 +1,20 @@
 use std::error::Error;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use terminal_app::config::Config;
-use terminal_app::geometry::terminal_size;
+use terminal_app::geometry::{PaneRect, pane_terminal_size, terminal_size};
 use terminal_app::input::{
     encode_bracketed_paste, encode_mouse_report, encode_named, encode_text_with_modifiers,
     motion_report_button, mouse_button_with_mods, mouse_cell_position, read_clipboard,
     should_report_mouse_input, write_clipboard,
 };
-use terminal_core::{MouseMode, Terminal, TerminalEvent};
+use terminal_app::layout::{LayoutState, PaneId};
+use terminal_app::pane::Pane;
+use terminal_core::{MouseMode, TerminalEvent};
 use terminal_font::FontSystem;
-use terminal_pty::{CommandSpec, PtySession, PtySize};
-use terminal_renderer::{FrameBuilder, RenderError, Renderer};
-use terminal_runtime::{Runtime, RuntimeError, RuntimeEvent};
+use terminal_pty::{CommandSpec, PtySize};
+use terminal_renderer::{BackgroundInstance, PreparedFrame, RenderError, Renderer};
+use terminal_runtime::{RuntimeError, RuntimeEvent};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
@@ -22,16 +23,24 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
+use std::sync::Arc;
+
+/// Gap in physical pixels between adjacent panes. The window clear color shows through it.
+const PANE_GAP: u32 = 6;
+/// Thickness in physical pixels of the focused pane's highlight border.
+const BORDER_THICKNESS: f32 = 2.0;
+
 struct App {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
-    frame_builder: Option<FrameBuilder>,
-    terminal: Arc<Mutex<Terminal>>,
-    runtime: Option<Runtime>,
+    /// Shared glyph atlas / rasterizer. One per app so all panes share a single GPU atlas.
+    fonts: Option<FontSystem>,
+    panes: Vec<Pane>,
+    /// Id of the focused pane (keyboard input goes here; it gets the highlight border).
+    active: PaneId,
+    layout: LayoutState,
+    next_pane_id: PaneId,
     modifiers: ModifiersState,
-    redraw_pending: bool,
-    full_redraw_pending: bool,
-    resize_fd: Option<std::fs::File>,
     font_metrics: Option<terminal_font::FontMetrics>,
     last_cursor_position: Option<PhysicalPosition<f64>>,
     pressed_mouse_button: Option<u8>,
@@ -43,13 +52,12 @@ impl App {
         Self {
             window: None,
             renderer: None,
-            frame_builder: None,
-            terminal: Arc::new(Mutex::new(Terminal::new(24, 80))),
-            runtime: None,
+            fonts: None,
+            panes: Vec::new(),
+            active: 0,
+            layout: LayoutState::new(0),
+            next_pane_id: 1,
             modifiers: ModifiersState::empty(),
-            redraw_pending: true,
-            full_redraw_pending: true,
-            resize_fd: None,
             font_metrics: None,
             last_cursor_position: None,
             pressed_mouse_button: None,
@@ -57,10 +65,39 @@ impl App {
         }
     }
 
-    /// Rebuild the font system (and therefore the frame builder) for the given DPI scale
-    /// factor. The font is rasterized in physical pixels (`font_size * scale`) so the
-    /// resulting `FontMetrics` are consistent with the physical-pixel surface and shader.
-    /// Returns the new metrics on success.
+    fn alloc_id(&mut self) -> PaneId {
+        let id = self.next_pane_id;
+        self.next_pane_id += 1;
+        id
+    }
+
+    fn active_index(&self) -> Option<usize> {
+        self.panes.iter().position(|p| p.id == self.active)
+    }
+
+    fn pane_index_at(&self, x: f64, y: f64) -> Option<usize> {
+        self.panes.iter().position(|p| p.rect.contains(x, y))
+    }
+
+    fn window_rect(&self) -> Option<PaneRect> {
+        let size = self.window.as_ref()?.inner_size();
+        Some(PaneRect {
+            x: 0,
+            y: 0,
+            width: size.width,
+            height: size.height,
+        })
+    }
+
+    fn request_redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// Rebuild the shared font system for the given DPI scale factor. The font is rasterized
+    /// in physical pixels (`font_size * scale`). Per-pane frame builders keep their caches
+    /// but are invalidated so they rebuild against the new atlas. Returns the new metrics.
     fn rebuild_fonts(&mut self, scale: f64) -> Option<terminal_font::FontMetrics> {
         let config = self.config.as_ref()?;
         let physical_size = config.font_size * scale as f32;
@@ -73,31 +110,39 @@ impl App {
         };
         let metrics = *fonts.metrics();
         self.font_metrics = Some(metrics);
-        self.frame_builder = Some(FrameBuilder::new(fonts, config.palette.clone()));
-        self.full_redraw_pending = true;
+        self.fonts = Some(fonts);
+        for pane in &mut self.panes {
+            pane.frame_builder.invalidate_cache();
+            pane.full_redraw_pending = true;
+        }
         Some(metrics)
     }
 
-    /// Resize the GPU surface, terminal grid and PTY to match the given physical window
-    /// size and the current font metrics. Idempotent — safe to call from both the
-    /// `Resized` and `ScaleFactorChanged` handlers.
+    /// Resize the GPU surface and recompute every pane's rectangle, grid and PTY size.
     fn apply_resize(&mut self, size: winit::dpi::PhysicalSize<u32>) {
         if let Some(renderer) = &mut self.renderer {
             renderer.resize(size);
         }
-        if let Some(metrics) = self.font_metrics {
-            let pty_size = terminal_size(size, metrics);
-            self.terminal
-                .lock()
-                .unwrap()
-                .resize(pty_size.rows as usize, pty_size.cols as usize);
-            self.resize_pty(pty_size.rows, pty_size.cols);
+        self.recompute_layout();
+    }
+
+    /// Recompute pane rectangles from the layout tree and resize each pane's grid + PTY.
+    fn recompute_layout(&mut self) {
+        let Some(area) = self.window_rect() else {
+            return;
+        };
+        let Some(metrics) = self.font_metrics else {
+            return;
+        };
+        for (id, rect) in self.layout.compute_rects(area, PANE_GAP) {
+            if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
+                pane.rect = rect;
+                pane.apply_size(pane_terminal_size(rect, metrics));
+                pane.redraw_pending = true;
+                pane.full_redraw_pending = true;
+            }
         }
-        self.redraw_pending = true;
-        self.full_redraw_pending = true;
-        if let Some(window) = &self.window {
-            window.request_redraw();
-        }
+        self.request_redraw();
     }
 
     fn default_shell() -> CommandSpec {
@@ -107,55 +152,147 @@ impl App {
         }
     }
 
-    fn drain_runtime_events(&mut self, event_loop: &ActiveEventLoop) {
-        loop {
-            let runtime = match &self.runtime {
-                Some(r) => r,
-                None => break,
-            };
+    /// Split the focused pane, opening a new pane in the clockwise (right/bottom) half.
+    /// Ignored once the maximum pane count is reached. The new pane inherits the focused
+    /// pane's working directory.
+    fn split_active(&mut self) {
+        if self.layout.is_full() {
+            tracing::debug!("split ignored: maximum panes reached");
+            return;
+        }
+        let Some(area) = self.window_rect() else {
+            return;
+        };
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        let palette = config.palette.clone();
 
-            match runtime.recv_timeout(Duration::ZERO) {
-                Ok(RuntimeEvent::OutputProcessed) => {
-                    self.redraw_pending = true;
-                }
-                Ok(RuntimeEvent::ChildExited(status)) => {
-                    tracing::info!("child process exited: {}", status);
-                    event_loop.exit();
-                    return;
-                }
-                Ok(RuntimeEvent::Fatal(error)) => {
-                    tracing::error!("fatal runtime error: {}", error);
-                    event_loop.exit();
-                    return;
-                }
-                Ok(RuntimeEvent::Terminal(event)) => {
-                    self.handle_terminal_event(event);
-                }
-                Err(RuntimeError::Timeout) => break,
-                Err(RuntimeError::ChannelClosed) => {
-                    tracing::info!("runtime channel closed");
-                    event_loop.exit();
-                    return;
-                }
-                Err(e) => {
-                    tracing::warn!("runtime recv error: {}", e);
-                    break;
+        let cwd = self
+            .active_index()
+            .and_then(|i| self.panes[i].working_directory());
+        let mut command = Self::default_shell();
+        if let Some(dir) = cwd {
+            command = command.cwd(dir);
+        }
+
+        let new_id = self.alloc_id();
+        if !self.layout.split(self.active, new_id, area, PANE_GAP) {
+            return;
+        }
+
+        // The new pane's true rect is assigned by `recompute_layout`; spawn with a
+        // placeholder size and rect, then let the relayout resize its grid + PTY.
+        let placeholder = PtySize { rows: 24, cols: 80 };
+        let placeholder_rect = PaneRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        match Pane::spawn(new_id, palette, command, placeholder, placeholder_rect) {
+            Ok(pane) => {
+                self.panes.push(pane);
+                self.active = new_id;
+                self.recompute_layout();
+            }
+            Err(e) => {
+                tracing::error!("failed to spawn split pane: {}", e);
+                self.layout.remove(new_id);
+            }
+        }
+    }
+
+    /// Move focus to the next pane in stable traversal order.
+    fn cycle_focus(&mut self) {
+        let ids = self.layout.ordered_ids();
+        if ids.len() < 2 {
+            return;
+        }
+        if let Some(pos) = ids.iter().position(|id| *id == self.active) {
+            self.active = ids[(pos + 1) % ids.len()];
+            self.request_redraw();
+        }
+    }
+
+    /// Close a pane: shut down its runtime and collapse its slot in the layout tree.
+    /// Closing the last remaining pane quits the application.
+    fn close_pane(&mut self, id: PaneId, event_loop: &ActiveEventLoop) {
+        if self.layout.len() <= 1 {
+            if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
+                pane.runtime.signal_shutdown();
+            }
+            event_loop.exit();
+            return;
+        }
+
+        let was_active = self.active == id;
+        if !self.layout.remove(id) {
+            return;
+        }
+        if let Some(pos) = self.panes.iter().position(|p| p.id == id) {
+            let mut pane = self.panes.remove(pos);
+            pane.runtime.signal_shutdown();
+        }
+        if was_active && let Some(first) = self.layout.ordered_ids().first() {
+            self.active = *first;
+        }
+        self.recompute_layout();
+    }
+
+    fn drain_runtime_events(&mut self, event_loop: &ActiveEventLoop) {
+        let mut closed: Vec<PaneId> = Vec::new();
+        let mut need_redraw = false;
+
+        for i in 0..self.panes.len() {
+            loop {
+                match self.panes[i].runtime.recv_timeout(Duration::ZERO) {
+                    Ok(RuntimeEvent::OutputProcessed) => {
+                        self.panes[i].redraw_pending = true;
+                        need_redraw = true;
+                    }
+                    Ok(RuntimeEvent::ChildExited(status)) => {
+                        tracing::info!("pane {} child exited: {}", self.panes[i].id, status);
+                        closed.push(self.panes[i].id);
+                        break;
+                    }
+                    Ok(RuntimeEvent::Fatal(error)) => {
+                        tracing::error!("pane {} fatal runtime error: {}", self.panes[i].id, error);
+                        closed.push(self.panes[i].id);
+                        break;
+                    }
+                    Ok(RuntimeEvent::Terminal(event)) => {
+                        let id = self.panes[i].id;
+                        self.handle_terminal_event(id, event);
+                    }
+                    Err(RuntimeError::Timeout) => break,
+                    Err(RuntimeError::ChannelClosed) => {
+                        closed.push(self.panes[i].id);
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!("runtime recv error: {}", e);
+                        break;
+                    }
                 }
             }
         }
 
-        if self.redraw_pending
-            && let Some(window) = &self.window
-        {
-            window.request_redraw();
+        for id in closed {
+            need_redraw = true;
+            self.close_pane(id, event_loop);
+        }
+
+        if need_redraw {
+            self.request_redraw();
         }
     }
 
-    /// Apply a host-side side-effect surfaced from the terminal (OSC sequences).
-    fn handle_terminal_event(&mut self, event: TerminalEvent) {
+    /// Apply a host-side side-effect surfaced from a pane's terminal (OSC sequences).
+    fn handle_terminal_event(&mut self, pane_id: PaneId, event: TerminalEvent) {
         match event {
             TerminalEvent::SetTitle(title) => {
-                if let Some(window) = &self.window {
+                if pane_id == self.active && let Some(window) = &self.window {
                     window.set_title(&title);
                 }
             }
@@ -163,25 +300,34 @@ impl App {
                 write_clipboard(&text, primary);
             }
             TerminalEvent::SetWorkingDirectory(path) => {
-                // Already tracked on the Terminal (queryable via `working_directory()`);
-                // will seed the cwd of new tabs/splits in a later phase.
-                tracing::debug!("working directory: {}", path);
+                // Tracked on the Terminal (queryable via `working_directory()`); used to
+                // seed the cwd of new splits.
+                tracing::debug!("pane {} working directory: {}", pane_id, path);
             }
         }
     }
 
-    fn resize_pty(&self, rows: u16, cols: u16) {
-        if let Some(fd) = &self.resize_fd {
-            use std::os::fd::AsRawFd;
-            let winsize = libc::winsize {
-                ws_row: rows,
-                ws_col: cols,
-                ws_xpixel: 0,
-                ws_ypixel: 0,
-            };
-            unsafe {
-                libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ, &winsize);
+    /// Handle pane-management keyboard shortcuts (Ctrl+Shift+...). Returns true if the key
+    /// was consumed and must not be forwarded to the PTY.
+    fn handle_keybind(&mut self, event_loop: &ActiveEventLoop, key: &Key) -> bool {
+        let want = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        if !self.modifiers.contains(want) {
+            return false;
+        }
+        match key {
+            Key::Named(NamedKey::Enter) => {
+                self.split_active();
+                true
             }
+            Key::Named(NamedKey::Tab) => {
+                self.cycle_focus();
+                true
+            }
+            Key::Character(c) if c.eq_ignore_ascii_case("w") => {
+                self.close_pane(self.active, event_loop);
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -207,14 +353,12 @@ impl ApplicationHandler for App {
 
         let config = Config::load();
 
-        // Rasterize the font in physical pixels so glyph size, spacing and cursor placement
-        // stay consistent with the physical-pixel wgpu surface on HiDPI / scaled displays.
-        // `rebuild_fonts` reads `self.config`, so stash it (and the clear color) first.
         let scale = window.scale_factor();
         let background = config.palette.background;
+        let palette = config.palette.clone();
         self.config = Some(config);
 
-        // Sets `self.font_metrics` and `self.frame_builder` for the initial scale factor.
+        // Sets `self.font_metrics` and `self.fonts` for the initial scale factor.
         let metrics = match self.rebuild_fonts(scale) {
             Some(m) => m,
             None => {
@@ -234,29 +378,18 @@ impl ApplicationHandler for App {
                 }
             };
 
-        let initial_size = PtySize { rows: 24, cols: 80 };
-        let command = Self::default_shell();
-        let pty = match PtySession::spawn(command, initial_size) {
+        let area = PaneRect {
+            x: 0,
+            y: 0,
+            width: size.width,
+            height: size.height,
+        };
+        let pty_size = terminal_size(size, metrics);
+        let id = self.alloc_id();
+        let pane = match Pane::spawn(id, palette, Self::default_shell(), pty_size, area) {
             Ok(p) => p,
             Err(e) => {
-                print_error_chain(&e);
-                event_loop.exit();
-                return;
-            }
-        };
-
-        let resize_fd = match pty.try_clone_reader() {
-            Ok(f) => Some(f),
-            Err(e) => {
-                tracing::warn!("failed to dup PTY fd for resize: {}", e);
-                None
-            }
-        };
-
-        let runtime = match Runtime::start(pty, Arc::clone(&self.terminal)) {
-            Ok(r) => r,
-            Err(e) => {
-                print_error_chain(&e);
+                print_error_chain(e.as_ref());
                 event_loop.exit();
                 return;
             }
@@ -264,15 +397,9 @@ impl ApplicationHandler for App {
 
         self.window = Some(window);
         self.renderer = Some(renderer);
-        self.runtime = Some(runtime);
-        self.resize_fd = resize_fd;
-
-        let actual_size = terminal_size(size, metrics);
-        self.terminal
-            .lock()
-            .unwrap()
-            .resize(actual_size.rows as usize, actual_size.cols as usize);
-        self.resize_pty(actual_size.rows, actual_size.cols);
+        self.layout = LayoutState::new(id);
+        self.active = id;
+        self.panes.push(pane);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -291,69 +418,80 @@ impl ApplicationHandler for App {
                     return;
                 }
 
-                // Intercept PageUp/PageDown for scrollback when not in mouse mode
-                let mouse_mode = self.terminal.lock().unwrap().mouse_mode();
+                // Pane-management shortcuts take priority over PTY input.
+                if self.handle_keybind(event_loop, &event.logical_key) {
+                    return;
+                }
+
+                let Some(ai) = self.active_index() else {
+                    return;
+                };
+
+                // Intercept PageUp/PageDown for scrollback when not in mouse mode.
+                let mouse_mode = self.panes[ai].terminal.lock().unwrap().mouse_mode();
                 if mouse_mode == MouseMode::None {
-                    let viewport_rows = {
-                        let term = self.terminal.lock().unwrap();
-                        term.grid().rows()
-                    };
+                    let viewport_rows = self.panes[ai].terminal.lock().unwrap().grid().rows();
                     let half_page = (viewport_rows / 2).max(1) as isize;
                     match &event.logical_key {
                         Key::Named(NamedKey::PageUp) => {
-                            self.terminal
+                            self.panes[ai]
+                                .terminal
                                 .lock()
                                 .unwrap()
                                 .grid_mut()
                                 .scroll_viewport(half_page);
-                            self.redraw_pending = true;
-                            self.full_redraw_pending = true;
+                            self.panes[ai].redraw_pending = true;
+                            self.panes[ai].full_redraw_pending = true;
+                            self.request_redraw();
                             return;
                         }
                         Key::Named(NamedKey::PageDown) => {
-                            self.terminal
+                            self.panes[ai]
+                                .terminal
                                 .lock()
                                 .unwrap()
                                 .grid_mut()
                                 .scroll_viewport(-half_page);
-                            self.redraw_pending = true;
-                            self.full_redraw_pending = true;
+                            self.panes[ai].redraw_pending = true;
+                            self.panes[ai].full_redraw_pending = true;
+                            self.request_redraw();
                             return;
                         }
                         _ => {}
                     }
                 }
 
-                let runtime = match &self.runtime {
-                    Some(r) => r,
-                    None => return,
-                };
-                if let Key::Named(NamedKey::Insert) = &event.logical_key {
-                    if self.modifiers.contains(ModifiersState::SHIFT) {
-                        if let Some(text) = read_clipboard() {
-                            let bytes = if self.terminal.lock().unwrap().bracketed_paste() {
-                                encode_bracketed_paste(&text)
-                            } else {
-                                text.into_bytes()
-                            };
-                            let _ = runtime.send_input(bytes);
-                        }
-                        return;
+                if let Key::Named(NamedKey::Insert) = &event.logical_key
+                    && self.modifiers.contains(ModifiersState::SHIFT)
+                {
+                    if let Some(text) = read_clipboard() {
+                        let bracketed = self.panes[ai].terminal.lock().unwrap().bracketed_paste();
+                        let bytes = if bracketed {
+                            encode_bracketed_paste(&text)
+                        } else {
+                            text.into_bytes()
+                        };
+                        let _ = self.panes[ai].runtime.send_input(bytes);
                     }
+                    return;
                 }
+
                 match &event.logical_key {
                     Key::Named(named) => {
-                        let application_cursor =
-                            self.terminal.lock().unwrap().application_cursor_mode();
+                        let application_cursor = self.panes[ai]
+                            .terminal
+                            .lock()
+                            .unwrap()
+                            .application_cursor_mode();
                         if let Some(bytes) =
                             encode_named(*named, self.modifiers, application_cursor)
                         {
-                            let _ = runtime.send_input(bytes);
+                            let _ = self.panes[ai].runtime.send_input(bytes);
                         }
                     }
                     Key::Character(text) => {
                         let bytes = encode_text_with_modifiers(text, self.modifiers);
-                        let _ = runtime.send_input(bytes);
+                        let _ = self.panes[ai].runtime.send_input(bytes);
                     }
                     _ => {}
                 }
@@ -362,59 +500,87 @@ impl ApplicationHandler for App {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                // Re-rasterize the font at the new physical size (the frame builder is
-                // replaced; its atlas is repopulated on the next redraw), then resize the
-                // surface, grid and PTY. winit normally follows up with a `Resized` carrying
-                // the authoritative size, which re-runs `apply_resize` idempotently; we also
-                // do it here for platforms/compositors that may not emit that follow-up.
-                if self.rebuild_fonts(scale_factor).is_some() {
-                    if let Some(size) = self.window.as_ref().map(|w| w.inner_size()) {
-                        self.apply_resize(size);
-                    }
+                if self.rebuild_fonts(scale_factor).is_some()
+                    && let Some(size) = self.window.as_ref().map(|w| w.inner_size())
+                {
+                    self.apply_resize(size);
                 }
             }
             WindowEvent::Resized(size) => {
                 self.apply_resize(size);
             }
             WindowEvent::RedrawRequested => {
-                let renderer = match &mut self.renderer {
-                    Some(r) => r,
-                    None => return,
-                };
-                let frame_builder = match &mut self.frame_builder {
-                    Some(fb) => fb,
-                    None => return,
+                let (Some(renderer), Some(fonts)) =
+                    (self.renderer.as_mut(), self.fonts.as_mut())
+                else {
+                    return;
                 };
 
-                // Check and reset auto-scroll flag
-                {
-                    let mut term = self.terminal.lock().unwrap();
-                    if term.needs_auto_scroll() {
-                        term.clear_auto_scroll();
-                        self.redraw_pending = true;
-                        self.full_redraw_pending = true;
+                let mut combined = PreparedFrame::default();
+
+                for pane in self.panes.iter_mut() {
+                    {
+                        let mut term = pane.terminal.lock().unwrap();
+                        if term.needs_auto_scroll() {
+                            term.clear_auto_scroll();
+                            pane.redraw_pending = true;
+                            pane.full_redraw_pending = true;
+                        }
                     }
+
+                    let mut pf = {
+                        let term = pane.terminal.lock().unwrap();
+                        if pane.full_redraw_pending {
+                            pane.frame_builder.prepare_full(&term, fonts)
+                        } else {
+                            pane.frame_builder.prepare_dirty(&term, fonts)
+                        }
+                    };
+
+                    let ox = pane.rect.x as f32;
+                    let oy = pane.rect.y as f32;
+                    for b in &mut pf.backgrounds {
+                        b.position[0] += ox;
+                        b.position[1] += oy;
+                    }
+                    for g in &mut pf.glyphs {
+                        g.position[0] += ox;
+                        g.position[1] += oy;
+                    }
+                    combined.backgrounds.append(&mut pf.backgrounds);
+                    // The renderer supports a single dedicated cursor instance, so each
+                    // pane's cursor is emitted as an ordinary background quad (drawn after
+                    // its cell backgrounds so it stays visible beneath the glyph).
+                    if let Some(mut cursor) = pf.cursor.take() {
+                        cursor.position[0] += ox;
+                        cursor.position[1] += oy;
+                        combined.backgrounds.push(cursor);
+                    }
+                    combined.glyphs.append(&mut pf.glyphs);
                 }
 
-                let frame = {
-                    let term = self.terminal.lock().unwrap();
-                    if self.full_redraw_pending {
-                        frame_builder.prepare_full(&term)
-                    } else {
-                        frame_builder.prepare_dirty(&term)
-                    }
-                };
+                // Highlight border around the focused pane (only when more than one pane).
+                if self.panes.len() > 1
+                    && let (Some(pane), Some(config)) = (
+                        self.panes.iter().find(|p| p.id == self.active),
+                        self.config.as_ref(),
+                    )
+                {
+                    push_border(&mut combined.backgrounds, pane.rect, config.palette.cursor);
+                }
 
-                let atlas_regions = frame_builder.take_atlas_dirty_regions();
+                let atlas_regions = fonts.take_atlas_dirty_regions();
                 if !atlas_regions.is_empty() {
                     renderer.upload_atlas_regions(&atlas_regions);
                 }
 
-                match renderer.render(&frame) {
+                match renderer.render(&combined) {
                     Ok(()) => {
-                        self.terminal.lock().unwrap().grid_mut().clear_dirty();
-                        self.redraw_pending = false;
-                        self.full_redraw_pending = false;
+                        for pane in self.panes.iter_mut() {
+                            pane.terminal.lock().unwrap().grid_mut().clear_dirty();
+                            pane.redraw_pending = false;
+                            pane.full_redraw_pending = false;
+                        }
                     }
                     Err(RenderError::Timeout) => {
                         tracing::warn!("render timeout, skipping frame");
@@ -424,15 +590,16 @@ impl ApplicationHandler for App {
                         if let Some(window) = &self.window {
                             let size = window.inner_size();
                             renderer.resize(size);
-                            self.redraw_pending = true;
-                            self.full_redraw_pending = true;
+                            for pane in self.panes.iter_mut() {
+                                pane.full_redraw_pending = true;
+                            }
                             window.request_redraw();
                         }
                     }
                     Err(RenderError::OutOfMemory) => {
-                        tracing::error!("out of memory, shutting down PTY");
-                        if let Some(runtime) = &mut self.runtime {
-                            let _ = runtime.shutdown();
+                        tracing::error!("out of memory, shutting down PTYs");
+                        for pane in self.panes.iter_mut() {
+                            pane.runtime.signal_shutdown();
                         }
                         event_loop.exit();
                     }
@@ -440,27 +607,27 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CloseRequested => {
                 tracing::info!("window close requested, shutting down");
-                if let Some(runtime) = &mut self.runtime {
-                    runtime.signal_shutdown();
+                for pane in self.panes.iter_mut() {
+                    pane.runtime.signal_shutdown();
                 }
                 event_loop.exit();
             }
             WindowEvent::Focused(focused) => {
-                if let Some(runtime) = &self.runtime {
-                    let focus_active = self.terminal.lock().unwrap().focus_reporting();
+                if let Some(ai) = self.active_index() {
+                    let focus_active = self.panes[ai].terminal.lock().unwrap().focus_reporting();
                     if focus_active {
-                        if focused {
-                            let _ = runtime.send_input(b"\x1b[I".to_vec());
-                        } else {
-                            let _ = runtime.send_input(b"\x1b[O".to_vec());
-                        }
+                        let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+                        let _ = self.panes[ai].runtime.send_input(seq.to_vec());
                     }
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_cursor_position = Some(position);
+                let Some(pi) = self.pane_index_at(position.x, position.y) else {
+                    return;
+                };
                 let (mouse_mode, sgr_mouse, cols, rows) = {
-                    let term = self.terminal.lock().unwrap();
+                    let term = self.panes[pi].terminal.lock().unwrap();
                     (
                         term.mouse_mode(),
                         term.sgr_mouse(),
@@ -473,9 +640,10 @@ impl ApplicationHandler for App {
                     return;
                 };
                 if let Some(metrics) = self.font_metrics {
+                    let rect = self.panes[pi].rect;
                     let Some((col, row)) = mouse_cell_position(
-                        position.x,
-                        position.y,
+                        position.x - rect.x as f64,
+                        position.y - rect.y as f64,
                         metrics.cell_width,
                         metrics.cell_height,
                         cols,
@@ -485,9 +653,7 @@ impl ApplicationHandler for App {
                     };
                     let encoded = mouse_button_with_mods(button, self.modifiers, true);
                     let seq = encode_mouse_report(sgr_mouse, encoded, col, row, false);
-                    if let Some(runtime) = &self.runtime {
-                        let _ = runtime.send_input(seq);
-                    }
+                    let _ = self.panes[pi].runtime.send_input(seq);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -501,8 +667,28 @@ impl ApplicationHandler for App {
                     self.pressed_mouse_button = Some(btn_num);
                 }
 
+                let Some(pos) = self.last_cursor_position else {
+                    if state == ElementState::Released && self.pressed_mouse_button == Some(btn_num)
+                    {
+                        self.pressed_mouse_button = None;
+                    }
+                    return;
+                };
+                let Some(pi) = self.pane_index_at(pos.x, pos.y) else {
+                    return;
+                };
+
+                // Clicking a pane focuses it.
+                if state == ElementState::Pressed {
+                    let clicked = self.panes[pi].id;
+                    if self.active != clicked {
+                        self.active = clicked;
+                        self.request_redraw();
+                    }
+                }
+
                 let (mouse_mode, sgr_mouse, cols, rows) = {
-                    let term = self.terminal.lock().unwrap();
+                    let term = self.panes[pi].terminal.lock().unwrap();
                     (
                         term.mouse_mode(),
                         term.sgr_mouse(),
@@ -517,23 +703,20 @@ impl ApplicationHandler for App {
                     }
                     return;
                 }
-                if let Some(position) = self.last_cursor_position {
-                    if let Some(metrics) = self.font_metrics {
-                        if let Some((col, row)) = mouse_cell_position(
-                            position.x,
-                            position.y,
-                            metrics.cell_width,
-                            metrics.cell_height,
-                            cols,
-                            rows,
-                        ) {
-                            let release = state == ElementState::Released;
-                            let encoded = mouse_button_with_mods(btn_num, self.modifiers, false);
-                            let seq = encode_mouse_report(sgr_mouse, encoded, col, row, release);
-                            if let Some(runtime) = &self.runtime {
-                                let _ = runtime.send_input(seq);
-                            }
-                        }
+                if let Some(metrics) = self.font_metrics {
+                    let rect = self.panes[pi].rect;
+                    if let Some((col, row)) = mouse_cell_position(
+                        pos.x - rect.x as f64,
+                        pos.y - rect.y as f64,
+                        metrics.cell_width,
+                        metrics.cell_height,
+                        cols,
+                        rows,
+                    ) {
+                        let release = state == ElementState::Released;
+                        let encoded = mouse_button_with_mods(btn_num, self.modifiers, false);
+                        let seq = encode_mouse_report(sgr_mouse, encoded, col, row, release);
+                        let _ = self.panes[pi].runtime.send_input(seq);
                     }
                 }
                 if state == ElementState::Released && self.pressed_mouse_button == Some(btn_num) {
@@ -541,7 +724,13 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let mouse_mode = self.terminal.lock().unwrap().mouse_mode();
+                let Some(pos) = self.last_cursor_position else {
+                    return;
+                };
+                let Some(pi) = self.pane_index_at(pos.x, pos.y) else {
+                    return;
+                };
+                let mouse_mode = self.panes[pi].terminal.lock().unwrap().mouse_mode();
                 if mouse_mode == MouseMode::None {
                     let lines: isize = match delta {
                         winit::event::MouseScrollDelta::LineDelta(_x, y) => (y * 3.0) as isize,
@@ -554,58 +743,82 @@ impl ApplicationHandler for App {
                         }
                     };
                     if lines != 0 {
-                        self.terminal
+                        self.panes[pi]
+                            .terminal
                             .lock()
                             .unwrap()
                             .grid_mut()
                             .scroll_viewport(lines);
-                        self.redraw_pending = true;
-                        self.full_redraw_pending = true;
+                        self.panes[pi].redraw_pending = true;
+                        self.panes[pi].full_redraw_pending = true;
+                        self.request_redraw();
                     }
                     return;
                 }
                 let button = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_x, y) => {
-                        if y > 0.0 {
-                            64
-                        } else {
-                            65
-                        }
+                        if y > 0.0 { 64 } else { 65 }
                     }
                     winit::event::MouseScrollDelta::PixelDelta(px) => {
-                        if px.y > 0.0 {
-                            64
-                        } else {
-                            65
-                        }
+                        if px.y > 0.0 { 64 } else { 65 }
                     }
                 };
-                if let Some(position) = self.last_cursor_position {
-                    if let Some(metrics) = self.font_metrics {
-                        let (sgr_mouse, cols, rows) = {
-                            let term = self.terminal.lock().unwrap();
-                            (term.sgr_mouse(), term.grid().cols(), term.grid().rows())
-                        };
-                        let Some((col, row)) = mouse_cell_position(
-                            position.x,
-                            position.y,
-                            metrics.cell_width,
-                            metrics.cell_height,
-                            cols,
-                            rows,
-                        ) else {
-                            return;
-                        };
-                        let seq = encode_mouse_report(sgr_mouse, button, col, row, false);
-                        if let Some(runtime) = &self.runtime {
-                            let _ = runtime.send_input(seq);
-                        }
-                    }
+                if let Some(metrics) = self.font_metrics {
+                    let (sgr_mouse, cols, rows) = {
+                        let term = self.panes[pi].terminal.lock().unwrap();
+                        (term.sgr_mouse(), term.grid().cols(), term.grid().rows())
+                    };
+                    let rect = self.panes[pi].rect;
+                    let Some((col, row)) = mouse_cell_position(
+                        pos.x - rect.x as f64,
+                        pos.y - rect.y as f64,
+                        metrics.cell_width,
+                        metrics.cell_height,
+                        cols,
+                        rows,
+                    ) else {
+                        return;
+                    };
+                    let seq = encode_mouse_report(sgr_mouse, button, col, row, false);
+                    let _ = self.panes[pi].runtime.send_input(seq);
                 }
             }
             _ => {}
         }
     }
+}
+
+/// Append four thin background quads forming a border just inside `rect`.
+fn push_border(out: &mut Vec<BackgroundInstance>, rect: PaneRect, color: [f32; 4]) {
+    let t = BORDER_THICKNESS;
+    let x = rect.x as f32;
+    let y = rect.y as f32;
+    let w = rect.width as f32;
+    let h = rect.height as f32;
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    // top, bottom, left, right
+    out.push(BackgroundInstance {
+        position: [x, y],
+        size: [w, t],
+        color,
+    });
+    out.push(BackgroundInstance {
+        position: [x, y + h - t],
+        size: [w, t],
+        color,
+    });
+    out.push(BackgroundInstance {
+        position: [x, y],
+        size: [t, h],
+        color,
+    });
+    out.push(BackgroundInstance {
+        position: [x + w - t, y],
+        size: [t, h],
+        color,
+    });
 }
 
 fn print_error_chain(err: &(dyn Error + 'static)) {
