@@ -1,5 +1,5 @@
 use std::error::Error;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use terminal_app::config::Config;
 use terminal_app::geometry::{PaneRect, pane_terminal_size, terminal_size};
@@ -29,6 +29,8 @@ use std::sync::Arc;
 const PANE_GAP: u32 = 6;
 /// Thickness in physical pixels of the focused pane's highlight border.
 const BORDER_THICKNESS: f32 = 2.0;
+/// Half-period of the cursor blink (on duration == off duration).
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
 struct App {
     window: Option<Arc<Window>>,
@@ -47,6 +49,10 @@ struct App {
     /// The pane currently capturing a left-drag text selection, if any. While set, mouse
     /// motion updates that pane's selection instead of being reported to its program.
     selecting_pane: Option<PaneId>,
+    /// Current phase of the cursor blink: true = the cursor is shown this phase.
+    cursor_blink_on: bool,
+    /// When the blink phase last flipped. `None` when no blinking cursor is active.
+    last_blink_toggle: Option<Instant>,
     config: Option<Config>,
     /// Latest window size from a `Resized`/`ScaleFactorChanged` event, applied once
     /// per frame in `RedrawRequested`. Coalesces the flood of resize events winit
@@ -69,6 +75,8 @@ impl App {
             last_cursor_position: None,
             pressed_mouse_button: None,
             selecting_pane: None,
+            cursor_blink_on: true,
+            last_blink_toggle: None,
             config: None,
             pending_resize: None,
         }
@@ -408,6 +416,36 @@ impl App {
         }
     }
 
+    /// Whether the focused pane's cursor is currently both visible and set to blink.
+    fn active_cursor_blinks(&self) -> bool {
+        self.active_index()
+            .map(|i| {
+                let term = self.panes[i].terminal.lock().unwrap();
+                let cursor = term.cursor();
+                cursor.visible && cursor.blink
+            })
+            .unwrap_or(false)
+    }
+
+    /// Drive the cursor blink clock. Toggles the blink phase every
+    /// [`CURSOR_BLINK_INTERVAL`] while the focused pane wants a blinking cursor, and snaps
+    /// the cursor back to visible when blinking stops. Called once per event-loop wake.
+    fn advance_cursor_blink(&mut self) {
+        if self.active_cursor_blinks() {
+            let now = Instant::now();
+            let last = *self.last_blink_toggle.get_or_insert(now);
+            if now.duration_since(last) >= CURSOR_BLINK_INTERVAL {
+                self.cursor_blink_on = !self.cursor_blink_on;
+                self.last_blink_toggle = Some(now);
+                self.request_redraw();
+            }
+        } else if self.last_blink_toggle.is_some() || !self.cursor_blink_on {
+            self.cursor_blink_on = true;
+            self.last_blink_toggle = None;
+            self.request_redraw();
+        }
+    }
+
     /// Send `text` to pane `pi`, wrapping it for bracketed paste when the program enabled it.
     fn paste_into_pane(&mut self, pi: usize, text: String) {
         let bracketed = self.panes[pi].terminal.lock().unwrap().bracketed_paste();
@@ -522,6 +560,7 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.drain_runtime_events(event_loop);
+        self.advance_cursor_blink();
     }
 
     fn window_event(
@@ -647,7 +686,13 @@ impl ApplicationHandler for App {
 
                     let mut pf = {
                         let term = pane.terminal.lock().unwrap();
-                        let cursor_visual = pane.id == self.active;
+                        // The active pane shows its cursor; suppress it during the "off"
+                        // phase of a blink so a blinking cursor visibly flashes.
+                        let blink_hidden = {
+                            let cursor = term.cursor();
+                            cursor.blink && !self.cursor_blink_on
+                        };
+                        let cursor_visual = pane.id == self.active && !blink_hidden;
                         let selection = pane.selection.as_ref();
                         if pane.full_redraw_pending {
                             pane.frame_builder.prepare_full_with_cursor(

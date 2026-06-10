@@ -1,4 +1,4 @@
-use terminal_core::{CellFlags, Color, MouseMode, Terminal};
+use terminal_core::{CellFlags, Color, CursorShape, MouseMode, Terminal};
 
 #[test]
 fn prints_wraps_and_moves_to_next_row() {
@@ -230,6 +230,35 @@ fn save_and_restore_cursor() {
     let mut terminal = Terminal::new(3, 3);
     terminal.process(b"ab\x1b[s\x1b[2;2Hcd\x1b[uX");
     assert_eq!(terminal.text(), ["abX", " cd", "   "]);
+}
+
+#[test]
+fn decscusr_sets_cursor_shape_and_blink() {
+    let mut terminal = Terminal::new(2, 4);
+    // Defaults: steady block.
+    assert_eq!(terminal.cursor().shape, CursorShape::Block);
+    assert!(!terminal.cursor().blink);
+
+    terminal.process(b"\x1b[5 q"); // blinking beam
+    assert_eq!(terminal.cursor().shape, CursorShape::Beam);
+    assert!(terminal.cursor().blink);
+
+    terminal.process(b"\x1b[4 q"); // steady underline
+    assert_eq!(terminal.cursor().shape, CursorShape::Underline);
+    assert!(!terminal.cursor().blink);
+
+    terminal.process(b"\x1b[2 q"); // steady block
+    assert_eq!(terminal.cursor().shape, CursorShape::Block);
+    assert!(!terminal.cursor().blink);
+}
+
+#[test]
+fn dec_mode_12_toggles_cursor_blink() {
+    let mut terminal = Terminal::new(2, 4);
+    terminal.process(b"\x1b[?12h");
+    assert!(terminal.cursor().blink);
+    terminal.process(b"\x1b[?12l");
+    assert!(!terminal.cursor().blink);
 }
 
 #[test]

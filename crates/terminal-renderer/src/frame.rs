@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use terminal_core::{Color, Selection, Terminal};
+use terminal_core::{Color, CursorShape, Selection, Terminal};
 use terminal_font::FontSystem;
 
 use crate::palette::TerminalPalette;
@@ -271,17 +271,32 @@ impl FrameBuilder {
             let cursor_color = self.palette.cursor;
             let cursor_x = cursor.col as f32 * cell_w;
             let cursor_y = cursor_visible_row as f32 * cell_h;
-            recolor_glyphs_in_cell(
-                &mut self.glyphs,
-                cursor_x,
-                cursor_y,
-                cell_w,
-                cell_h,
-                self.palette.background,
-            );
+            // Block fills the cell and recolors the glyph beneath it so it stays legible;
+            // beam and underline are thin bars that leave the glyph untouched.
+            let (position, size) = match cursor.shape {
+                CursorShape::Block => {
+                    recolor_glyphs_in_cell(
+                        &mut self.glyphs,
+                        cursor_x,
+                        cursor_y,
+                        cell_w,
+                        cell_h,
+                        self.palette.background,
+                    );
+                    ([cursor_x, cursor_y], [cell_w, cell_h])
+                }
+                CursorShape::Underline => {
+                    let h = (cell_h * 0.15).max(1.0);
+                    ([cursor_x, cursor_y + cell_h - h], [cell_w, h])
+                }
+                CursorShape::Beam => {
+                    let w = (cell_w * 0.15).max(1.0);
+                    ([cursor_x, cursor_y], [w, cell_h])
+                }
+            };
             Some(BackgroundInstance {
-                position: [cursor_x, cursor_y],
-                size: [cell_w, cell_h],
+                position,
+                size,
                 color: cursor_color,
             })
         } else {

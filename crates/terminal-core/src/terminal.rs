@@ -33,11 +33,24 @@ pub enum TerminalEvent {
 /// without limit (defends against a stream that never sends a terminator).
 const MAX_ESCAPE_BUFFER: usize = 1 << 20;
 
+/// Cursor rendering shape, set by DECSCUSR (`CSI Ps SP q`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorShape {
+    #[default]
+    Block,
+    Underline,
+    Beam,
+}
+
 #[derive(Clone, Debug)]
 pub struct Cursor {
     pub row: usize,
     pub col: usize,
     pub visible: bool,
+    pub shape: CursorShape,
+    /// Whether the cursor should blink. The host UI owns the blink clock; this only
+    /// records the program's request (via DECSCUSR or DEC private mode 12).
+    pub blink: bool,
 }
 
 impl Default for Cursor {
@@ -46,6 +59,8 @@ impl Default for Cursor {
             row: 0,
             col: 0,
             visible: true,
+            shape: CursorShape::Block,
+            blink: false,
         }
     }
 }
@@ -1164,6 +1179,7 @@ impl Performer<'_> {
                     self.cursor.col = 0;
                 }
             }
+            12 => self.cursor.blink = enabled,
             25 => self.cursor.visible = enabled,
             1000 if enabled => {
                 *self.mouse_mode = MouseMode::Normal;
@@ -1370,6 +1386,22 @@ impl vte::Perform for Performer<'_> {
                 }
                 _ => self.handle_query(&params, intermediates, action),
             }
+            return;
+        }
+
+        // DECSCUSR — set cursor style: `CSI Ps SP q` (final 'q' with a space intermediate).
+        if action == 'q' && intermediates == b" " {
+            let (shape, blink) = match params.first().copied().unwrap_or(0) {
+                0 | 1 => (CursorShape::Block, true),
+                2 => (CursorShape::Block, false),
+                3 => (CursorShape::Underline, true),
+                4 => (CursorShape::Underline, false),
+                5 => (CursorShape::Beam, true),
+                6 => (CursorShape::Beam, false),
+                _ => return,
+            };
+            self.cursor.shape = shape;
+            self.cursor.blink = blink;
             return;
         }
 

@@ -12,4 +12,4 @@ pub use screen::Screen;
 pub use scrollback::ScrollbackBuffer;
 pub use selection::{Selection, SelectionPoint};
 pub use style::{Style, StyleTable};
-pub use terminal::{Cursor, MouseMode, Terminal, TerminalEvent};
+pub use terminal::{Cursor, CursorShape, MouseMode, Terminal, TerminalEvent};
