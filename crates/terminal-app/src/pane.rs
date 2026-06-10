@@ -23,6 +23,8 @@ pub struct Pane {
     /// A dup'd PTY master fd kept solely for `TIOCSWINSZ` resize calls.
     pub resize_fd: Option<std::fs::File>,
     pub frame_builder: FrameBuilder,
+    pub outer_rect: PaneRect,
+    pub content_rect: PaneRect,
     pub rect: PaneRect,
     pub redraw_pending: bool,
     pub full_redraw_pending: bool,
@@ -65,12 +67,20 @@ impl Pane {
             runtime,
             resize_fd,
             frame_builder: FrameBuilder::new(palette),
+            outer_rect: rect,
+            content_rect: rect,
             rect,
             redraw_pending: true,
             full_redraw_pending: true,
             selection: None,
             last_size: size,
         })
+    }
+
+    pub fn set_rects(&mut self, outer_rect: PaneRect, content_rect: PaneRect) {
+        self.outer_rect = outer_rect;
+        self.content_rect = content_rect;
+        self.rect = outer_rect;
     }
 
     /// Resize this pane's grid and PTY to `size` (derived from its current rect).
