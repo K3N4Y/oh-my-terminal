@@ -10,6 +10,7 @@ use terminal_app::input::{
 };
 use terminal_app::layout::{LayoutState, PaneId};
 use terminal_app::pane::Pane;
+use terminal_app::window_chrome::apply_window_chrome;
 use terminal_core::{MouseMode, Selection, SelectionPoint, TerminalEvent};
 use terminal_font::FontSystem;
 use terminal_pty::{CommandSpec, PtySize};
@@ -311,7 +312,9 @@ impl App {
     fn handle_terminal_event(&mut self, pane_id: PaneId, event: TerminalEvent) {
         match event {
             TerminalEvent::SetTitle(title) => {
-                if pane_id == self.active && let Some(window) = &self.window {
+                if pane_id == self.active
+                    && let Some(window) = &self.window
+                {
                     window.set_title(&title);
                 }
             }
@@ -494,9 +497,12 @@ impl ApplicationHandler for App {
             return;
         }
 
+        let config = Config::load();
+
         let window_attrs = Window::default_attributes()
             .with_title("Terminal")
-            .with_inner_size(winit::dpi::PhysicalSize::new(800u32, 600u32));
+            .with_inner_size(winit::dpi::PhysicalSize::new(800u32, 600u32))
+            .with_transparent(config.window.blur || config.window.opacity < 1.0);
 
         let window = match event_loop.create_window(window_attrs) {
             Ok(w) => Arc::new(w),
@@ -506,11 +512,11 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-
-        let config = Config::load();
+        apply_window_chrome(&window, &config.window);
 
         let scale = window.scale_factor();
-        let background = config.palette.background;
+        let mut background = config.palette.background;
+        background[3] = config.window.opacity;
         let palette = config.palette.clone();
         self.config = Some(config);
 
@@ -666,8 +672,7 @@ impl ApplicationHandler for App {
                 if let Some(size) = self.pending_resize.take() {
                     self.apply_resize(size);
                 }
-                let (Some(renderer), Some(fonts)) =
-                    (self.renderer.as_mut(), self.fonts.as_mut())
+                let (Some(renderer), Some(fonts)) = (self.renderer.as_mut(), self.fonts.as_mut())
                 else {
                     return;
                 };
@@ -946,10 +951,18 @@ impl ApplicationHandler for App {
                 }
                 let button = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_x, y) => {
-                        if y > 0.0 { 64 } else { 65 }
+                        if y > 0.0 {
+                            64
+                        } else {
+                            65
+                        }
                     }
                     winit::event::MouseScrollDelta::PixelDelta(px) => {
-                        if px.y > 0.0 { 64 } else { 65 }
+                        if px.y > 0.0 {
+                            64
+                        } else {
+                            65
+                        }
                     }
                 };
                 if let Some(metrics) = self.font_metrics {
