@@ -7,6 +7,23 @@ pub struct Config {
     pub palette: TerminalPalette,
     pub font_family: String,
     pub font_size: f32,
+    pub window: WindowChromeConfig,
+    pub panes: PaneChromeConfig,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowChromeConfig {
+    pub blur: bool,
+    pub opacity: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaneChromeConfig {
+    pub gap: u32,
+    pub radius: f32,
+    pub border_width: f32,
+    pub inactive_border: [f32; 4],
+    pub focused_border: [f32; 4],
 }
 
 impl Config {
@@ -49,11 +66,15 @@ impl Config {
             .unwrap_or(14.0) as f32;
 
         let palette = Self::parse_palette(&parsed);
+        let window = Self::parse_window_chrome(&parsed);
+        let panes = Self::parse_pane_chrome(&parsed);
 
         Self {
             palette,
             font_family,
             font_size,
+            window,
+            panes,
         }
     }
 
@@ -100,13 +121,84 @@ impl Config {
         terminal_palette.ansi_colors = ansi_colors;
         // Optional selection-overlay tint. The configured RGB is applied at the default
         // translucent alpha so the overlay keeps reading as a tint, not an opaque fill.
-        if let Some(value) = palette.and_then(|p| p.get("selection")).and_then(|v| v.as_str())
+        if let Some(value) = palette
+            .and_then(|p| p.get("selection"))
+            .and_then(|v| v.as_str())
             && let Some(mut color) = try_hex_str_to_rgba(value)
         {
             color[3] = TerminalPalette::DEFAULT_SELECTION[3];
             terminal_palette.selection = color;
         }
         terminal_palette
+    }
+
+    fn parse_window_chrome(parsed: &toml::Value) -> WindowChromeConfig {
+        let defaults = WindowChromeConfig::default();
+        let window = parsed.get("window");
+
+        let blur = window
+            .and_then(|w| w.get("blur"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(defaults.blur);
+
+        let opacity = parse_float_range(window, "opacity", defaults.opacity, 0.0, 1.0);
+
+        WindowChromeConfig { blur, opacity }
+    }
+
+    fn parse_pane_chrome(parsed: &toml::Value) -> PaneChromeConfig {
+        let defaults = PaneChromeConfig::default();
+        let panes = parsed.get("panes");
+        let border = panes.and_then(|p| p.get("border"));
+
+        let gap = panes
+            .and_then(|p| p.get("gap"))
+            .and_then(|v| v.as_integer())
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v <= 64)
+            .unwrap_or(defaults.gap);
+
+        let radius = parse_float_range(panes, "radius", defaults.radius, 0.0, 64.0);
+        let border_width =
+            parse_float_range(panes, "border_width", defaults.border_width, 0.0, 8.0);
+
+        let inactive_rgb = parse_hex(border, "inactive", "#FFFFFF");
+        let inactive_alpha = parse_float_range(
+            border,
+            "inactive_alpha",
+            defaults.inactive_border[3],
+            0.0,
+            1.0,
+        );
+        let focused_rgb = parse_hex(border, "focused", "#FFFFFF");
+        let focused_alpha = parse_float_range(
+            border,
+            "focused_alpha",
+            defaults.focused_border[3],
+            0.0,
+            1.0,
+        );
+
+        let inactive_border = [
+            inactive_rgb[0],
+            inactive_rgb[1],
+            inactive_rgb[2],
+            inactive_alpha,
+        ];
+        let focused_border = [
+            focused_rgb[0],
+            focused_rgb[1],
+            focused_rgb[2],
+            focused_alpha,
+        ];
+
+        PaneChromeConfig {
+            gap,
+            radius,
+            border_width,
+            inactive_border,
+            focused_border,
+        }
     }
 }
 
@@ -116,6 +208,29 @@ impl Default for Config {
             palette: TerminalPalette::nord(),
             font_family: "Iosevka".to_string(),
             font_size: 14.0,
+            window: WindowChromeConfig::default(),
+            panes: PaneChromeConfig::default(),
+        }
+    }
+}
+
+impl Default for WindowChromeConfig {
+    fn default() -> Self {
+        Self {
+            blur: true,
+            opacity: 0.88,
+        }
+    }
+}
+
+impl Default for PaneChromeConfig {
+    fn default() -> Self {
+        Self {
+            gap: 6,
+            radius: 10.0,
+            border_width: 1.0,
+            inactive_border: [1.0, 1.0, 1.0, 0.12],
+            focused_border: [1.0, 1.0, 1.0, 0.45],
         }
     }
 }
@@ -125,6 +240,20 @@ fn config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("oh-my-terminal")
         .join("config.toml")
+}
+
+fn parse_float_range(
+    table: Option<&toml::Value>,
+    key: &str,
+    default: f32,
+    min: f32,
+    max: f32,
+) -> f32 {
+    table
+        .and_then(|t| t.get(key))
+        .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+        .filter(|value| value.is_finite() && *value >= min as f64 && *value <= max as f64)
+        .unwrap_or(default as f64) as f32
 }
 
 fn parse_hex(palette: Option<&toml::Value>, key: &str, default: &str) -> [f32; 4] {
@@ -255,6 +384,82 @@ red = "💥💥"
         let config = Config::parse(toml);
         assert_eq!(config.palette.foreground, hex_str_to_rgba("#D8DEE9"));
         assert_eq!(config.palette.ansi_colors[1], hex_str_to_rgba("#BF616A"));
+    }
+
+    #[test]
+    fn defaults_include_window_and_pane_chrome() {
+        let config = Config::default();
+        assert!(config.window.blur);
+        assert_eq!(config.window.opacity, 0.88);
+        assert_eq!(config.panes.gap, 6);
+        assert_eq!(config.panes.radius, 10.0);
+        assert_eq!(config.panes.border_width, 1.0);
+        assert_eq!(config.panes.inactive_border, [1.0, 1.0, 1.0, 0.12]);
+        assert_eq!(config.panes.focused_border, [1.0, 1.0, 1.0, 0.45]);
+    }
+
+    #[test]
+    fn parse_window_and_pane_chrome() {
+        let toml = r##"
+[window]
+blur = false
+opacity = 0.72
+
+[panes]
+gap = 10
+radius = 14.5
+border_width = 2.0
+
+[panes.border]
+inactive = "#112233"
+inactive_alpha = 0.2
+focused = "#FFFFFF"
+focused_alpha = 0.6
+"##;
+
+        let config = Config::parse(toml);
+        assert!(!config.window.blur);
+        assert_eq!(config.window.opacity, 0.72);
+        assert_eq!(config.panes.gap, 10);
+        assert_eq!(config.panes.radius, 14.5);
+        assert_eq!(config.panes.border_width, 2.0);
+        assert_eq!(
+            config.panes.inactive_border,
+            [17.0 / 255.0, 34.0 / 255.0, 51.0 / 255.0, 0.2]
+        );
+        assert_eq!(config.panes.focused_border, [1.0, 1.0, 1.0, 0.6]);
+    }
+
+    #[test]
+    fn invalid_chrome_values_fall_back_individually() {
+        let toml = r##"
+[window]
+blur = true
+opacity = 2.0
+
+[panes]
+gap = 999
+radius = -1.0
+border_width = 99.0
+
+[panes.border]
+inactive = "#ABCDEF"
+inactive_alpha = -0.1
+focused = "not-a-color"
+focused_alpha = 1.2
+"##;
+
+        let config = Config::parse(toml);
+        assert!(config.window.blur);
+        assert_eq!(config.window.opacity, 0.88);
+        assert_eq!(config.panes.gap, 6);
+        assert_eq!(config.panes.radius, 10.0);
+        assert_eq!(config.panes.border_width, 1.0);
+        assert_eq!(
+            config.panes.inactive_border,
+            [171.0 / 255.0, 205.0 / 255.0, 239.0 / 255.0, 0.12]
+        );
+        assert_eq!(config.panes.focused_border, [1.0, 1.0, 1.0, 0.45]);
     }
 
     #[test]
