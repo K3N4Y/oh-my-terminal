@@ -3,6 +3,10 @@ use crate::cell::Cell;
 pub struct Row {
     pub cells: Vec<Cell>,
     pub styled: bool,
+    /// True when this row was soft-wrapped: its content continues on the next row
+    /// because text overflowed the right edge (autowrap), rather than ending with an
+    /// explicit line break. Used by reflow to re-join logical lines on resize.
+    pub wrapped: bool,
 }
 
 impl Row {
@@ -10,6 +14,7 @@ impl Row {
         Row {
             cells: vec![Cell::default(); cols],
             styled: false,
+            wrapped: false,
         }
     }
 }
@@ -85,6 +90,7 @@ impl Grid {
                 new_row.cells[c] = self.rows[r].cells[c].clone();
             }
             new_row.styled = self.rows[r].styled;
+            new_row.wrapped = self.rows[r].wrapped;
             new_rows_vec.push(new_row);
         }
         for _ in copy_rows..new_rows {
@@ -94,6 +100,17 @@ impl Grid {
         self.rows = new_rows_vec;
         self.cols = new_cols;
         self.dirty = vec![true; new_rows];
+    }
+
+    /// Replace all rows wholesale (used by reflow). Resets the column count, marks every
+    /// row dirty, and snaps the viewport back to the bottom. The caller is responsible for
+    /// updating the max viewport offset afterwards.
+    pub fn install_rows(&mut self, rows: Vec<Row>, cols: usize) {
+        let n = rows.len();
+        self.rows = rows;
+        self.cols = cols;
+        self.dirty = vec![true; n];
+        self.viewport_offset = 0;
     }
 
     pub fn clear_dirty(&mut self) {

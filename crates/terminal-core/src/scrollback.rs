@@ -37,6 +37,10 @@ impl ScrollbackBuffer {
         self.total_rows
     }
 
+    pub fn max_rows(&self) -> usize {
+        self.max_rows
+    }
+
     pub fn push_row(&mut self, row: Row) {
         unsafe {
             if self.tail.is_null() || (*self.tail).rows.len() >= PAGE_ROWS {
@@ -123,6 +127,7 @@ impl ScrollbackBuffer {
                     let mut new_row = Row::new(new_cols);
                     new_row.cells[..copy_cols].clone_from_slice(&row.cells[..copy_cols]);
                     new_row.styled = row.styled;
+                    new_row.wrapped = row.wrapped;
                     *row = new_row;
                 }
                 page = p.next;

@@ -78,6 +78,7 @@ impl Screen {
                 r.cells[c] = Cell::default();
             }
             r.styled = false;
+            r.wrapped = false;
         }
     }
 
@@ -118,6 +119,7 @@ impl Screen {
                     let mut cloned = Row::new(new_cols);
                     cloned.cells[..copy_cols].clone_from_slice(&row.cells[..copy_cols]);
                     cloned.styled = row.styled;
+                    cloned.wrapped = row.wrapped;
                     if cloned.styled {
                         for c in 0..copy_cols {
                             let sid = cloned.cells[c].style_id;
@@ -156,6 +158,137 @@ impl Screen {
         self.grid.set_max_viewport(self.scrollback.total_rows());
     }
 
+    /// Reflow the main screen to a new size, re-wrapping soft-wrapped logical lines at the
+    /// new width. Operates on the combined scrollback + grid content and returns the
+    /// cursor's new `(row, col)` within the resized grid, given its old grid position.
+    ///
+    /// Style ref-counts are intentionally left untouched here: reflow preserves the exact
+    /// multiset of styled (non-default) cells — it only drops style-0 trailing blanks and
+    /// inserts style-0 padding — so the existing per-style counts stay correct. Pruning the
+    /// rebuilt scrollback releases refs for the rows it evicts, which is also balanced
+    /// (those cells leave the live set).
+    pub fn reflow(
+        &mut self,
+        new_rows: usize,
+        new_cols: usize,
+        cursor_row: usize,
+        cursor_col: usize,
+    ) -> (usize, usize) {
+        let old_cols = self.grid.cols();
+        let old_rows = self.grid.rows();
+        let sb_len = self.scrollback.total_rows();
+        let cursor_combined = sb_len + cursor_row.min(old_rows.saturating_sub(1));
+
+        // 1. Gather the combined sequence (scrollback then grid) as owned cells + wrap flags.
+        let mut combined: Vec<(Vec<Cell>, bool)> = Vec::with_capacity(sb_len + old_rows);
+        for i in 0..sb_len {
+            if let Some(row) = self.scrollback.row(i) {
+                combined.push((row.cells.clone(), row.wrapped));
+            }
+        }
+        for r in 0..old_rows {
+            if let Some(row) = self.grid.row(r) {
+                combined.push((row.cells.clone(), row.wrapped));
+            }
+        }
+
+        // 2. Group into logical lines (runs joined by `wrapped`), tracking the cursor.
+        let mut lines: Vec<Vec<Cell>> = Vec::new();
+        let mut cursor_line = 0usize;
+        let mut cursor_offset = 0usize;
+        let mut idx = 0usize;
+        while idx < combined.len() {
+            let line_start = idx;
+            let mut cells: Vec<Cell> = Vec::new();
+            loop {
+                let (row_cells, wrapped) = &combined[idx];
+                if idx == cursor_combined {
+                    cursor_line = lines.len();
+                    cursor_offset = (idx - line_start) * old_cols
+                        + cursor_col.min(old_cols.saturating_sub(1));
+                }
+                cells.extend_from_slice(row_cells);
+                let terminal_row = !wrapped;
+                idx += 1;
+                if terminal_row || idx >= combined.len() {
+                    break;
+                }
+            }
+            // Trim trailing default blanks, but never cut before the cursor on its own line.
+            let min_keep = if lines.len() == cursor_line && cursor_combined < combined.len() {
+                cursor_offset
+            } else {
+                0
+            };
+            let mut end = cells.len();
+            while end > min_keep && is_trimmable(&cells[end - 1]) {
+                end -= 1;
+            }
+            cells.truncate(end);
+            lines.push(cells);
+        }
+
+        // Drop trailing empty logical lines below the cursor: they are blank screen space,
+        // not scrollback history, and would otherwise push real content up into scrollback.
+        while lines.len() > cursor_line + 1 && lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+
+        // 3. Re-wrap each logical line at the new width.
+        let mut out: Vec<Row> = Vec::new();
+        let mut new_cursor = (0usize, 0usize);
+        for (li, line) in lines.iter().enumerate() {
+            let target = if li == cursor_line {
+                Some(cursor_offset)
+            } else {
+                None
+            };
+            let base = out.len();
+            let (rows, cpos) = wrap_logical_line(line, new_cols, target);
+            if let Some((r, c)) = cpos {
+                new_cursor = (base + r, c);
+            }
+            out.extend(rows);
+        }
+        if out.is_empty() {
+            out.push(Row::new(new_cols));
+        }
+
+        // 4. Redistribute into a fresh scrollback + grid. Content that doesn't fit in the
+        //    grid is bottom-aligned (recent lines stay visible); a short buffer is
+        //    top-aligned with blank padding below, matching a fresh screen.
+        let total = out.len();
+        let (grid_start, cursor_grid_row) = if total <= new_rows {
+            (0usize, new_cursor.0.min(new_rows.saturating_sub(1)))
+        } else {
+            let start = total - new_rows;
+            (
+                start,
+                new_cursor.0.saturating_sub(start).min(new_rows - 1),
+            )
+        };
+
+        let mut new_sb = ScrollbackBuffer::new(self.scrollback.max_rows(), new_cols);
+        let mut grid_rows: Vec<Row> = Vec::with_capacity(new_rows);
+        for (i, row) in out.into_iter().enumerate() {
+            if i < grid_start {
+                new_sb.push_row(row);
+            } else {
+                grid_rows.push(row);
+            }
+        }
+        while grid_rows.len() < new_rows {
+            grid_rows.push(Row::new(new_cols));
+        }
+
+        new_sb.prune(&mut self.styles);
+        self.scrollback = new_sb;
+        self.grid.install_rows(grid_rows, new_cols);
+        self.grid.set_max_viewport(self.scrollback.total_rows());
+
+        (cursor_grid_row, new_cursor.1.min(new_cols.saturating_sub(1)))
+    }
+
     pub fn scroll_region_up(&mut self, top: usize, bottom: usize, n: usize) {
         if top > bottom {
             return;
@@ -173,6 +306,7 @@ impl Screen {
                     let mut cloned = Row::new(self.grid.cols());
                     cloned.cells.clone_from(&row.cells);
                     cloned.styled = row.styled;
+                    cloned.wrapped = row.wrapped;
                     // Acquire style refs for the cloned row
                     if cloned.styled {
                         for c in 0..self.grid.cols() {
@@ -343,6 +477,73 @@ impl Screen {
 
         (expanded_start, expanded_end)
     }
+}
+
+/// A cell is "trimmable" trailing padding only if it is a plain default space: a literal
+/// space, the default style, and no wide-cell flags. Styled or flagged blanks are content
+/// and must be preserved through reflow (both visually and for ref-count balance).
+fn is_trimmable(cell: &Cell) -> bool {
+    cell.character == ' ' && cell.style_id == 0 && cell.flags.is_empty()
+}
+
+/// Re-wrap one logical line's `cells` into rows of `new_cols`, marking every row but the
+/// last as `wrapped`. When `cursor_offset` is given, also returns the `(row, col)` within
+/// the produced rows where that source-cell offset lands.
+fn wrap_logical_line(
+    cells: &[Cell],
+    new_cols: usize,
+    cursor_offset: Option<usize>,
+) -> (Vec<Row>, Option<(usize, usize)>) {
+    let mut rows: Vec<Row> = Vec::new();
+    let mut cur: Vec<Cell> = Vec::with_capacity(new_cols);
+    let mut cursor_pos: Option<(usize, usize)> = None;
+    let mut consumed = 0usize;
+
+    let mut i = 0;
+    while i < cells.len() {
+        if cursor_offset == Some(consumed) && cursor_pos.is_none() {
+            cursor_pos = Some((rows.len(), cur.len()));
+        }
+        // Never split a wide-char pair across the wrap boundary: pad the last column and
+        // start the pair on the next row instead. Guarded by new_cols >= 2 so a degenerate
+        // 1-column resize falls through and places cells sequentially (no infinite loop).
+        if new_cols >= 2 && cur.len() == new_cols - 1 && cells[i].flags.contains(CellFlags::WIDE) {
+            cur.push(Cell::default());
+            push_filled_row(&mut rows, &mut cur, new_cols);
+            continue;
+        }
+        cur.push(cells[i].clone());
+        consumed += 1;
+        i += 1;
+        if cur.len() == new_cols {
+            push_filled_row(&mut rows, &mut cur, new_cols);
+        }
+    }
+    if cursor_offset == Some(consumed) && cursor_pos.is_none() {
+        cursor_pos = Some((rows.len(), cur.len()));
+    }
+    if !cur.is_empty() {
+        push_filled_row(&mut rows, &mut cur, new_cols);
+    }
+    if rows.is_empty() {
+        rows.push(Row::new(new_cols));
+    }
+    let last = rows.len() - 1;
+    for (k, row) in rows.iter_mut().enumerate() {
+        row.wrapped = k != last;
+    }
+    let cursor_pos = cursor_pos.map(|(r, c)| (r.min(rows.len() - 1), c.min(new_cols - 1)));
+    (rows, cursor_pos)
+}
+
+/// Move the accumulated `cur` cells into a fresh `new_cols`-wide row (padding the tail with
+/// defaults) and push it onto `rows`, leaving `cur` empty.
+fn push_filled_row(rows: &mut Vec<Row>, cur: &mut Vec<Cell>, new_cols: usize) {
+    let mut row = Row::new(new_cols);
+    for (c, cell) in cur.drain(..).enumerate() {
+        row.cells[c] = cell;
+    }
+    rows.push(row);
 }
 
 #[cfg(test)]

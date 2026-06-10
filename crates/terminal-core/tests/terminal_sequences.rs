@@ -273,6 +273,47 @@ fn resize_clamps_cursor() {
 }
 
 #[test]
+fn reflow_rewraps_soft_wrapped_line_on_shrink() {
+    let mut terminal = Terminal::new(4, 6);
+    terminal.process(b"abcdefghij"); // soft-wraps at col 6: "abcdef" + "ghij"
+    terminal.resize(4, 4);
+    assert_eq!(terminal.text(), ["abcd", "efgh", "ij  ", "    "]);
+    assert_eq!((terminal.cursor().row, terminal.cursor().col), (2, 2));
+}
+
+#[test]
+fn reflow_rejoins_soft_wrapped_line_on_grow() {
+    let mut terminal = Terminal::new(4, 4);
+    terminal.process(b"abcdefghij"); // soft-wraps at col 4: "abcd"+"efgh"+"ij"
+    terminal.resize(4, 8);
+    assert_eq!(
+        terminal.text(),
+        ["abcdefgh", "ij      ", "        ", "        "]
+    );
+    assert_eq!((terminal.cursor().row, terminal.cursor().col), (1, 2));
+}
+
+#[test]
+fn reflow_keeps_hard_line_breaks_separate() {
+    let mut terminal = Terminal::new(2, 6);
+    terminal.process(b"ab\r\ncd"); // two distinct hard lines, neither soft-wrapped
+    terminal.resize(2, 3);
+    assert_eq!(terminal.text(), ["ab ", "cd "]);
+    assert_eq!((terminal.cursor().row, terminal.cursor().col), (1, 2));
+}
+
+#[test]
+fn reflow_does_not_split_wide_char_across_wrap() {
+    let mut terminal = Terminal::new(2, 4);
+    terminal.process("ab世".as_bytes()); // 世 is double-width, occupying cols 2-3
+    terminal.resize(2, 3);
+    // 世 cannot fit in the last column of a 3-wide row, so it moves to the next row whole.
+    assert_eq!(terminal.text(), ["ab ", "世  "]);
+    let tail = terminal.grid().cell(1, 1).unwrap();
+    assert!(tail.flags.contains(CellFlags::WIDE_SPACER_TAIL));
+}
+
+#[test]
 fn erase_display_above() {
     let mut terminal = Terminal::new(3, 3);
     terminal.process(b"abcdefghi\x1b[3;2H\x1b[1J");

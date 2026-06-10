@@ -406,15 +406,26 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, rows: usize, cols: usize) {
-        self.screen.resize(rows, cols);
+        let old_cols = self.screen.grid.cols();
+        // Reflow the main screen when the width changes and it owns scrollback (i.e. we are
+        // not on the alternate screen, where full-screen apps redraw themselves on
+        // SIGWINCH). Reflow re-wraps soft-wrapped lines and repositions the cursor; a plain
+        // resize keeps the old wrap points and just clamps the cursor.
+        if self.alt_screen.is_none() && cols != old_cols && rows > 0 && cols > 0 {
+            let (new_row, new_col) = self.screen.reflow(rows, cols, self.cursor.row, self.cursor.col);
+            self.cursor.row = new_row;
+            self.cursor.col = new_col;
+        } else {
+            self.screen.resize(rows, cols);
+            if self.cursor.row >= rows {
+                self.cursor.row = rows.saturating_sub(1);
+            }
+            if self.cursor.col >= cols {
+                self.cursor.col = cols.saturating_sub(1);
+            }
+        }
         if let Some(ref mut alt) = self.alt_screen {
             alt.resize(rows, cols);
-        }
-        if self.cursor.row >= rows {
-            self.cursor.row = rows.saturating_sub(1);
-        }
-        if self.cursor.col >= cols {
-            self.cursor.col = cols.saturating_sub(1);
         }
         if let Some(ref mut saved) = self.alt_saved_cursor {
             if saved.row >= rows {
@@ -560,6 +571,11 @@ impl Terminal {
     fn wrap_if_needed(&mut self) {
         if self.pending_wrap {
             self.pending_wrap = false;
+            // The row being left overflowed the right edge: mark it soft-wrapped so reflow
+            // can re-join it with its continuation.
+            if let Some(row) = self.screen.grid.row_mut(self.cursor.row) {
+                row.wrapped = true;
+            }
             self.cursor.col = 0;
             self.cursor.row += 1;
             if self.cursor.row > self.scroll_bottom {
@@ -1013,6 +1029,11 @@ impl Performer<'_> {
     fn wrap_if_needed(&mut self) {
         if *self.pending_wrap {
             *self.pending_wrap = false;
+            // The row being left overflowed the right edge: mark it soft-wrapped so reflow
+            // can re-join it with its continuation.
+            if let Some(row) = self.screen.grid.row_mut(self.cursor.row) {
+                row.wrapped = true;
+            }
             self.cursor.col = 0;
             self.cursor.row += 1;
             if self.cursor.row > *self.scroll_bottom {
