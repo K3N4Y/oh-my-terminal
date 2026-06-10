@@ -12,29 +12,39 @@ pub fn encode_bracketed_paste(text: &str) -> Vec<u8> {
     result
 }
 
-pub fn read_clipboard() -> Option<String> {
+/// Read from the system clipboard (or the primary selection when `primary` is true).
+/// Mirrors [`write_clipboard`]: prefers Wayland's `wl-paste`, falls back to `xclip`.
+pub fn read_clipboard(primary: bool) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(output) = std::process::Command::new("wl-paste")
-            .arg("--no-newline")
-            .output()
+        let mut wl = std::process::Command::new("wl-paste");
+        wl.arg("--no-newline");
+        if primary {
+            wl.arg("--primary");
+        }
+        if let Ok(output) = wl.output()
+            && output.status.success()
         {
-            if output.status.success() {
-                return String::from_utf8(output.stdout).ok();
-            }
+            return String::from_utf8(output.stdout).ok();
         }
         if let Ok(output) = std::process::Command::new("xclip")
-            .args(["-o", "-selection", "clipboard"])
+            .args([
+                "-o",
+                "-selection",
+                if primary { "primary" } else { "clipboard" },
+            ])
             .output()
+            && output.status.success()
         {
-            if output.status.success() {
-                return String::from_utf8(output.stdout).ok();
-            }
+            return String::from_utf8(output.stdout).ok();
         }
         None
     }
     #[cfg(not(target_os = "linux"))]
-    None
+    {
+        let _ = primary;
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]

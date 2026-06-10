@@ -5,6 +5,9 @@ pub struct TerminalPalette {
     pub foreground: [f32; 4],
     pub background: [f32; 4],
     pub cursor: [f32; 4],
+    /// Translucent overlay drawn over selected cells. Its alpha (< 1.0) lets the cell
+    /// background and glyph show through, so it reads as a tint rather than a fill.
+    pub selection: [f32; 4],
     pub ansi_colors: [[f32; 4]; 16],
     pub cube_colors: [[f32; 4]; 216],
     pub gray_colors: [[f32; 4]; 24],
@@ -13,6 +16,9 @@ pub struct TerminalPalette {
 impl TerminalPalette {
     /// Build the full palette: 16 ANSI from provided hex values,
     /// 216-color cube and 24-level grayscale computed with standard xterm formulas.
+    /// Default selection overlay: Nord "polar night" (#4C566A) at 50% alpha.
+    pub const DEFAULT_SELECTION: [f32; 4] = [76.0 / 255.0, 86.0 / 255.0, 106.0 / 255.0, 0.5];
+
     pub fn new(
         foreground: [f32; 4],
         background: [f32; 4],
@@ -49,6 +55,7 @@ impl TerminalPalette {
             foreground,
             background,
             cursor,
+            selection: Self::DEFAULT_SELECTION,
             ansi_colors,
             cube_colors,
             gray_colors,

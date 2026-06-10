@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use terminal_core::{Color, Terminal};
+use terminal_core::{Color, Selection, Terminal};
 use terminal_font::FontSystem;
 
 use crate::palette::TerminalPalette;
@@ -114,7 +114,7 @@ impl FrameBuilder {
     }
 
     pub fn prepare_full(&mut self, terminal: &Terminal, fonts: &mut FontSystem) -> PreparedFrame {
-        self.prepare_full_with_cursor(terminal, fonts, true)
+        self.prepare_full_with_cursor(terminal, fonts, true, None)
     }
 
     pub fn prepare_full_with_cursor(
@@ -122,12 +122,13 @@ impl FrameBuilder {
         terminal: &Terminal,
         fonts: &mut FontSystem,
         cursor_visual: bool,
+        selection: Option<&Selection>,
     ) -> PreparedFrame {
-        self.build_frame(terminal, fonts, RowsToRender::Full, cursor_visual)
+        self.build_frame(terminal, fonts, RowsToRender::Full, cursor_visual, selection)
     }
 
     pub fn prepare_dirty(&mut self, terminal: &Terminal, fonts: &mut FontSystem) -> PreparedFrame {
-        self.prepare_dirty_with_cursor(terminal, fonts, true)
+        self.prepare_dirty_with_cursor(terminal, fonts, true, None)
     }
 
     pub fn prepare_dirty_with_cursor(
@@ -135,8 +136,15 @@ impl FrameBuilder {
         terminal: &Terminal,
         fonts: &mut FontSystem,
         cursor_visual: bool,
+        selection: Option<&Selection>,
     ) -> PreparedFrame {
-        self.build_frame(terminal, fonts, RowsToRender::Dirty, cursor_visual)
+        self.build_frame(
+            terminal,
+            fonts,
+            RowsToRender::Dirty,
+            cursor_visual,
+            selection,
+        )
     }
 
     /// Invalidate the per-row cache so the next frame rebuilds every row. Call when the
@@ -152,6 +160,7 @@ impl FrameBuilder {
         fonts: &mut FontSystem,
         rows_to_render: RowsToRender,
         cursor_visual: bool,
+        selection: Option<&Selection>,
     ) -> PreparedFrame {
         self.reclaim_recycled_buffers();
         self.backgrounds.clear();
@@ -230,6 +239,28 @@ impl FrameBuilder {
         for row in &self.row_cache {
             self.backgrounds.extend_from_slice(&row.backgrounds);
             self.glyphs.extend_from_slice(&row.glyphs);
+        }
+
+        // Selection highlight: a translucent overlay drawn over the cell backgrounds (and
+        // beneath the glyphs, which the renderer draws in a later pass). Recomputed every
+        // frame from the current viewport mapping, so it stays anchored as the user scrolls
+        // without touching the per-row glyph cache.
+        if let Some(selection) = selection.filter(|s| !s.is_empty()) {
+            let sel_color = self.palette.selection;
+            let base = sb_len.saturating_sub(viewport_offset);
+            for row in 0..rows {
+                let logical_row = base + row;
+                if let Some((first, last)) = selection.row_span(logical_row, cols) {
+                    let x = first as f32 * cell_w;
+                    let w = (last - first + 1) as f32 * cell_w;
+                    let y = row as f32 * cell_h;
+                    self.backgrounds.push(BackgroundInstance {
+                        position: [x, y],
+                        size: [w, cell_h],
+                        color: sel_color,
+                    });
+                }
+            }
         }
 
         let cursor = terminal.cursor();

@@ -43,7 +43,7 @@ fn disabled_cursor_visual_does_not_emit_cursor_or_recolor_glyph() {
     let palette = TerminalPalette::nord();
     let expected_text_color = palette.foreground;
     let mut builder = FrameBuilder::new(palette);
-    let frame = builder.prepare_full_with_cursor(&terminal, &mut fonts, false);
+    let frame = builder.prepare_full_with_cursor(&terminal, &mut fonts, false, None);
 
     assert!(frame.cursor.is_none());
     assert_eq!(frame.glyphs.len(), 1);
@@ -62,7 +62,7 @@ fn disabling_cursor_visual_after_active_frame_restores_normal_glyph_color() {
     let _active_frame = builder.prepare_full(&terminal, &mut fonts);
 
     terminal.grid_mut().clear_dirty();
-    let inactive_frame = builder.prepare_dirty_with_cursor(&terminal, &mut fonts, false);
+    let inactive_frame = builder.prepare_dirty_with_cursor(&terminal, &mut fonts, false, None);
 
     assert!(inactive_frame.cursor.is_none());
     assert_eq!(inactive_frame.glyphs.len(), 1);

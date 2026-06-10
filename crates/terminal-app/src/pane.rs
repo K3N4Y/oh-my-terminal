@@ -7,7 +7,7 @@
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 
-use terminal_core::Terminal;
+use terminal_core::{Selection, Terminal};
 use terminal_pty::{CommandSpec, PtySession, PtySize};
 use terminal_renderer::FrameBuilder;
 use terminal_renderer::palette::TerminalPalette;
@@ -26,6 +26,8 @@ pub struct Pane {
     pub rect: PaneRect,
     pub redraw_pending: bool,
     pub full_redraw_pending: bool,
+    /// Active text selection in absolute logical coordinates, if any.
+    pub selection: Option<Selection>,
     /// Last size applied to the grid + PTY. Used to skip redundant resizes (and the
     /// `SIGWINCH` they trigger) when a window drag doesn't cross a cell boundary.
     last_size: PtySize,
@@ -66,6 +68,7 @@ impl Pane {
             rect,
             redraw_pending: true,
             full_redraw_pending: true,
+            selection: None,
             last_size: size,
         })
     }

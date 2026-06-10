@@ -98,6 +98,14 @@ impl Config {
         terminal_palette.background = background;
         terminal_palette.cursor = cursor;
         terminal_palette.ansi_colors = ansi_colors;
+        // Optional selection-overlay tint. The configured RGB is applied at the default
+        // translucent alpha so the overlay keeps reading as a tint, not an opaque fill.
+        if let Some(value) = palette.and_then(|p| p.get("selection")).and_then(|v| v.as_str())
+            && let Some(mut color) = try_hex_str_to_rgba(value)
+        {
+            color[3] = TerminalPalette::DEFAULT_SELECTION[3];
+            terminal_palette.selection = color;
+        }
         terminal_palette
     }
 }

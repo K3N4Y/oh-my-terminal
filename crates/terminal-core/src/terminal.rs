@@ -465,6 +465,51 @@ impl Terminal {
         &self.screen.scrollback
     }
 
+    /// Extract the text covered by `selection` (in absolute logical coordinates). Rows are
+    /// read from scrollback when `row < scrollback_len`, otherwise from the live grid.
+    /// Wide-character spacer cells are skipped and trailing spaces are trimmed per line.
+    /// Returns an empty string for a collapsed selection.
+    pub fn selection_text(&self, selection: &crate::selection::Selection) -> String {
+        if selection.is_empty() {
+            return String::new();
+        }
+        let cols = self.screen.grid.cols();
+        let sb_len = self.screen.scrollback.total_rows();
+        let (start, end) = selection.normalized();
+        let mut out = String::new();
+        for row in start.row..=end.row {
+            let Some((first, last)) = selection.row_span(row, cols) else {
+                continue;
+            };
+            let cells = if row < sb_len {
+                self.screen.scrollback.row(row).map(|r| r.cells.as_slice())
+            } else {
+                self.screen
+                    .grid
+                    .row(row - sb_len)
+                    .map(|r| r.cells.as_slice())
+            };
+            let Some(cells) = cells else {
+                continue;
+            };
+            let mut line = String::new();
+            for col in first..=last {
+                let Some(cell) = cells.get(col) else {
+                    break;
+                };
+                if cell.flags.contains(CellFlags::WIDE_SPACER_TAIL) {
+                    continue;
+                }
+                line.push(cell.character);
+            }
+            out.push_str(line.trim_end_matches(' '));
+            if row != end.row {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
     pub fn mouse_mode(&self) -> MouseMode {
         self.mouse_mode
     }

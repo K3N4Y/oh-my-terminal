@@ -10,7 +10,7 @@ use terminal_app::input::{
 };
 use terminal_app::layout::{LayoutState, PaneId};
 use terminal_app::pane::Pane;
-use terminal_core::{MouseMode, TerminalEvent};
+use terminal_core::{MouseMode, Selection, SelectionPoint, TerminalEvent};
 use terminal_font::FontSystem;
 use terminal_pty::{CommandSpec, PtySize};
 use terminal_renderer::{BackgroundInstance, PreparedFrame, RenderError, Renderer};
@@ -44,6 +44,9 @@ struct App {
     font_metrics: Option<terminal_font::FontMetrics>,
     last_cursor_position: Option<PhysicalPosition<f64>>,
     pressed_mouse_button: Option<u8>,
+    /// The pane currently capturing a left-drag text selection, if any. While set, mouse
+    /// motion updates that pane's selection instead of being reported to its program.
+    selecting_pane: Option<PaneId>,
     config: Option<Config>,
     /// Latest window size from a `Resized`/`ScaleFactorChanged` event, applied once
     /// per frame in `RedrawRequested`. Coalesces the flood of resize events winit
@@ -65,6 +68,7 @@ impl App {
             font_metrics: None,
             last_cursor_position: None,
             pressed_mouse_button: None,
+            selecting_pane: None,
             config: None,
             pending_resize: None,
         }
@@ -143,6 +147,8 @@ impl App {
             if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
                 pane.rect = rect;
                 pane.apply_size(pane_terminal_size(rect, metrics));
+                // The grid is reshaped on resize, invalidating absolute-row selection coords.
+                pane.selection = None;
                 pane.redraw_pending = true;
                 pane.full_redraw_pending = true;
             }
@@ -312,6 +318,107 @@ impl App {
         }
     }
 
+    /// Convert a physical cursor position to an absolute logical cell in pane `pi`, clamped
+    /// to that pane's grid. The logical row matches the renderer's mapping
+    /// (`scrollback_len - viewport_offset + visible_row`) so a selection stays anchored to
+    /// its content while the viewport is scrolled.
+    fn logical_cell_at(&self, pi: usize, pos: PhysicalPosition<f64>) -> Option<SelectionPoint> {
+        let metrics = self.font_metrics?;
+        let cell_w = metrics.cell_width as f64;
+        let cell_h = metrics.cell_height as f64;
+        if cell_w <= 0.0 || cell_h <= 0.0 {
+            return None;
+        }
+        let rect = self.panes[pi].rect;
+        let (cols, rows, sb_len, viewport_offset) = {
+            let term = self.panes[pi].terminal.lock().unwrap();
+            (
+                term.grid().cols(),
+                term.grid().rows(),
+                term.scrollback().total_rows(),
+                term.grid().viewport_offset(),
+            )
+        };
+        if cols == 0 || rows == 0 {
+            return None;
+        }
+        let lx = (pos.x - rect.x as f64).max(0.0);
+        let ly = (pos.y - rect.y as f64).max(0.0);
+        let col = ((lx / cell_w) as usize).min(cols - 1);
+        let visible_row = ((ly / cell_h) as usize).min(rows - 1);
+        let logical_row = sb_len.saturating_sub(viewport_offset) + visible_row;
+        Some(SelectionPoint::new(logical_row, col))
+    }
+
+    /// Begin a left-drag selection in pane `pi`, replacing any prior selection.
+    fn begin_selection(&mut self, pi: usize, pos: PhysicalPosition<f64>) {
+        if let Some(point) = self.logical_cell_at(pi, pos) {
+            self.panes[pi].selection = Some(Selection::new(point));
+            self.selecting_pane = Some(self.panes[pi].id);
+            self.panes[pi].redraw_pending = true;
+            self.request_redraw();
+        }
+    }
+
+    /// Extend the in-progress selection to the cursor position.
+    fn update_selection(&mut self, pos: PhysicalPosition<f64>) {
+        let Some(pane_id) = self.selecting_pane else {
+            return;
+        };
+        let Some(pi) = self.panes.iter().position(|p| p.id == pane_id) else {
+            return;
+        };
+        if let Some(point) = self.logical_cell_at(pi, pos)
+            && let Some(sel) = self.panes[pi].selection.as_mut()
+            && sel.head != point
+        {
+            sel.head = point;
+            self.panes[pi].redraw_pending = true;
+            self.request_redraw();
+        }
+    }
+
+    /// Finish an in-progress drag, copying the selection to the primary selection
+    /// (copy-on-select), matching the X11/Wayland middle-click paste convention.
+    fn finish_selection(&mut self) {
+        let Some(pane_id) = self.selecting_pane.take() else {
+            return;
+        };
+        let Some(pi) = self.panes.iter().position(|p| p.id == pane_id) else {
+            return;
+        };
+        if let Some(sel) = self.panes[pi].selection {
+            let text = self.panes[pi].terminal.lock().unwrap().selection_text(&sel);
+            if !text.is_empty() {
+                write_clipboard(&text, true);
+            }
+        }
+    }
+
+    /// Copy the active pane's selection to the system clipboard (Ctrl+Shift+C).
+    fn copy_active_selection(&mut self) {
+        let Some(ai) = self.active_index() else {
+            return;
+        };
+        if let Some(sel) = self.panes[ai].selection {
+            let text = self.panes[ai].terminal.lock().unwrap().selection_text(&sel);
+            if !text.is_empty() {
+                write_clipboard(&text, false);
+            }
+        }
+    }
+
+    /// Send `text` to pane `pi`, wrapping it for bracketed paste when the program enabled it.
+    fn paste_into_pane(&mut self, pi: usize, text: String) {
+        let bracketed = self.panes[pi].terminal.lock().unwrap().bracketed_paste();
+        let bytes = if bracketed {
+            encode_bracketed_paste(&text)
+        } else {
+            text.into_bytes()
+        };
+        let _ = self.panes[pi].runtime.send_input(bytes);
+    }
+
     /// Handle pane-management keyboard shortcuts (Ctrl+Shift+...). Returns true if the key
     /// was consumed and must not be forwarded to the PTY.
     fn handle_keybind(&mut self, event_loop: &ActiveEventLoop, key: &Key) -> bool {
@@ -330,6 +437,12 @@ impl App {
             }
             Key::Character(c) if c.eq_ignore_ascii_case("w") => {
                 self.close_pane(self.active, event_loop);
+                true
+            }
+            Key::Character(c) if c.eq_ignore_ascii_case("c") => {
+                // Copy the current selection. Always consumed so it never reaches the PTY
+                // as Ctrl+C (SIGINT); a no-op when there is no selection.
+                self.copy_active_selection();
                 true
             }
             _ => false,
@@ -469,14 +582,8 @@ impl ApplicationHandler for App {
                 if let Key::Named(NamedKey::Insert) = &event.logical_key
                     && self.modifiers.contains(ModifiersState::SHIFT)
                 {
-                    if let Some(text) = read_clipboard() {
-                        let bracketed = self.panes[ai].terminal.lock().unwrap().bracketed_paste();
-                        let bytes = if bracketed {
-                            encode_bracketed_paste(&text)
-                        } else {
-                            text.into_bytes()
-                        };
-                        let _ = self.panes[ai].runtime.send_input(bytes);
+                    if let Some(text) = read_clipboard(false) {
+                        self.paste_into_pane(ai, text);
                     }
                     return;
                 }
@@ -541,14 +648,20 @@ impl ApplicationHandler for App {
                     let mut pf = {
                         let term = pane.terminal.lock().unwrap();
                         let cursor_visual = pane.id == self.active;
+                        let selection = pane.selection.as_ref();
                         if pane.full_redraw_pending {
-                            pane.frame_builder
-                                .prepare_full_with_cursor(&term, fonts, cursor_visual)
+                            pane.frame_builder.prepare_full_with_cursor(
+                                &term,
+                                fonts,
+                                cursor_visual,
+                                selection,
+                            )
                         } else {
                             pane.frame_builder.prepare_dirty_with_cursor(
                                 &term,
                                 fonts,
                                 cursor_visual,
+                                selection,
                             )
                         }
                     };
@@ -639,6 +752,11 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.last_cursor_position = Some(position);
+                // A left-drag in progress extends the selection, even past the pane edge.
+                if self.selecting_pane.is_some() {
+                    self.update_selection(position);
+                    return;
+                }
                 let Some(pi) = self.pane_index_at(position.x, position.y) else {
                     return;
                 };
@@ -679,13 +797,10 @@ impl ApplicationHandler for App {
                     MouseButton::Right => 2,
                     _ => return,
                 };
-                if state == ElementState::Pressed {
-                    self.pressed_mouse_button = Some(btn_num);
-                }
+                let pressed = state == ElementState::Pressed;
 
                 let Some(pos) = self.last_cursor_position else {
-                    if state == ElementState::Released && self.pressed_mouse_button == Some(btn_num)
-                    {
+                    if !pressed && self.pressed_mouse_button == Some(btn_num) {
                         self.pressed_mouse_button = None;
                     }
                     return;
@@ -694,8 +809,9 @@ impl ApplicationHandler for App {
                     return;
                 };
 
-                // Clicking a pane focuses it.
-                if state == ElementState::Pressed {
+                if pressed {
+                    self.pressed_mouse_button = Some(btn_num);
+                    // Clicking a pane focuses it.
                     let clicked = self.panes[pi].id;
                     if self.active != clicked {
                         self.active = clicked;
@@ -703,23 +819,35 @@ impl ApplicationHandler for App {
                     }
                 }
 
-                let (mouse_mode, sgr_mouse, cols, rows) = {
-                    let term = self.panes[pi].terminal.lock().unwrap();
-                    (
-                        term.mouse_mode(),
-                        term.sgr_mouse(),
-                        term.grid().cols(),
-                        term.grid().rows(),
-                    )
-                };
-                if !should_report_mouse_input(mouse_mode) {
-                    if state == ElementState::Released && self.pressed_mouse_button == Some(btn_num)
-                    {
+                let mouse_mode = self.panes[pi].terminal.lock().unwrap().mouse_mode();
+                // The program receives the event only when it enabled mouse reporting and
+                // the user is not holding Shift (the override for local selection/paste).
+                let report_to_program = should_report_mouse_input(mouse_mode)
+                    && !self.modifiers.contains(ModifiersState::SHIFT);
+
+                if !report_to_program {
+                    match button {
+                        MouseButton::Left if pressed => self.begin_selection(pi, pos),
+                        MouseButton::Left => self.finish_selection(),
+                        MouseButton::Middle if pressed => {
+                            // Paste the primary selection (X11/Wayland convention).
+                            if let Some(text) = read_clipboard(true) {
+                                self.paste_into_pane(pi, text);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !pressed && self.pressed_mouse_button == Some(btn_num) {
                         self.pressed_mouse_button = None;
                     }
                     return;
                 }
+
                 if let Some(metrics) = self.font_metrics {
+                    let (sgr_mouse, cols, rows) = {
+                        let term = self.panes[pi].terminal.lock().unwrap();
+                        (term.sgr_mouse(), term.grid().cols(), term.grid().rows())
+                    };
                     let rect = self.panes[pi].rect;
                     if let Some((col, row)) = mouse_cell_position(
                         pos.x - rect.x as f64,
@@ -729,13 +857,13 @@ impl ApplicationHandler for App {
                         cols,
                         rows,
                     ) {
-                        let release = state == ElementState::Released;
+                        let release = !pressed;
                         let encoded = mouse_button_with_mods(btn_num, self.modifiers, false);
                         let seq = encode_mouse_report(sgr_mouse, encoded, col, row, release);
                         let _ = self.panes[pi].runtime.send_input(seq);
                     }
                 }
-                if state == ElementState::Released && self.pressed_mouse_button == Some(btn_num) {
+                if !pressed && self.pressed_mouse_button == Some(btn_num) {
                     self.pressed_mouse_button = None;
                 }
             }
