@@ -75,6 +75,9 @@ impl Default for Cursor {
 }
 
 pub struct Terminal {
+    // Retained only as the differential-test oracle (`advance_vte`); the production paths
+    // are now vte-free. Phase 3 removes the field and the `vte::Perform` impl entirely.
+    #[cfg_attr(not(test), allow(dead_code))]
     parser: vte::Parser,
     screen: Screen,
     cursor: Cursor,
@@ -87,6 +90,12 @@ pub struct Terminal {
     working_directory: Option<String>,
     escape_buffer: Vec<u8>,
     discarding_oversized_escape: Option<OversizedEscape>,
+    /// Bytes of an incomplete trailing UTF-8 codepoint carried over from the previous
+    /// `put_utf8_run` (a multibyte sequence split across reads / across an ASCII gap).
+    /// Mirrors vte's `partial_utf8` buffer so the vte-free decode keeps byte-for-byte
+    /// parity with the oracle on split codepoints. Max codepoint length is 4 bytes.
+    partial_utf8: [u8; 4],
+    partial_utf8_len: usize,
     pending_wrap: bool,
     autowrap: bool,
     alt_screen: Option<Screen>,
@@ -133,6 +142,8 @@ impl Terminal {
             working_directory: None,
             escape_buffer: Vec::new(),
             discarding_oversized_escape: None,
+            partial_utf8: [0; 4],
+            partial_utf8_len: 0,
             pending_wrap: false,
             autowrap: true,
             alt_screen: None,
@@ -999,12 +1010,173 @@ impl Terminal {
                     while i < bytes.len() && bytes[i] >= 0x80 {
                         i += 1;
                     }
-                    self.advance_vte(&bytes[start..i]);
+                    let run = &bytes[start..i];
+                    // Inline UTF-8 decode replaces vte on the multibyte text path. The diff
+                    // harness flips `force_vte` to route the same run through the vte oracle
+                    // for byte-for-byte comparison (see `dispatch_delimited` for the pattern).
+                    #[cfg(test)]
+                    if self.force_vte {
+                        self.advance_vte(run);
+                    } else {
+                        self.put_utf8_run(run);
+                    }
+                    #[cfg(not(test))]
+                    self.put_utf8_run(run);
                 }
             }
         }
     }
 
+    /// Decode a maximal run of bytes `>= 0x80` (gathered by [`Self::process_plain_text`]) as
+    /// UTF-8 and emit each `char` through the shared [`Performer::put_char`] width/wrap logic
+    /// — no vte. This is a faithful port of vte 0.15's ground-state UTF-8 decode
+    /// (`advance_ground` / `advance_partial_utf8`), specialised to a run that contains no
+    /// ASCII/ESC bytes (those are framed out before this is called). Parity with the oracle
+    /// must hold byte-for-byte, so the surprising-but-real vte behaviors are reproduced:
+    ///
+    /// * **Invalid (non-incomplete) UTF-8**: each maximal invalid subpart — as defined by
+    ///   std's `from_utf8` + `Utf8Error::{valid_up_to, error_len}` (the same algorithm as
+    ///   `String::from_utf8_lossy`) — becomes exactly one `U+FFFD`, *except*:
+    /// * **A single invalid byte in the C1 range (`0x80..=0x9F`)** is treated by vte as a C1
+    ///   control and routed to `execute`, NOT printed. `Performer::execute` is a no-op for
+    ///   every C1 code, so the byte is simply dropped (no cell written) — matching the oracle.
+    /// * **An incomplete codepoint at the tail of the run** is buffered in `partial_utf8`
+    ///   (emitting nothing now) and resumed on the next run, exactly like vte buffering a
+    ///   codepoint split across `advance` calls — so a multibyte char split across an ASCII
+    ///   gap or a read boundary still decodes to one char rather than two replacements.
+    ///
+    /// One `Performer` is built per run (matching the old per-run `advance_vte` cost) and
+    /// reused across every `char`. `put_utf8_run` only needs `partial_utf8*` and the
+    /// `performer()` borrow set (never `self.parser`), so the fields are split out first.
+    fn put_utf8_run(&mut self, run: &[u8]) {
+        // The partial-codepoint buffer is only 5 bytes of state; copy it out so it can be
+        // mutated freely while `performer()` holds a disjoint borrow of every other field,
+        // then write it back at the end. (Reborrowing the two fields out of `self` would
+        // clash with `performer()`'s whole-`self` reborrow.)
+        let mut partial_utf8 = self.partial_utf8;
+        let mut partial_utf8_len = self.partial_utf8_len;
+
+        // Scope the `Performer` borrow of `self` so it ends before the partial state is
+        // written back below.
+        {
+            let mut performer = self.performer();
+            let mut rest = run;
+
+            // Resume an incomplete codepoint carried over from the previous run, if any.
+            if partial_utf8_len != 0 {
+                let consumed = Self::drain_partial_utf8(
+                    &mut performer,
+                    &mut partial_utf8,
+                    &mut partial_utf8_len,
+                    rest,
+                );
+                rest = &rest[consumed..];
+            }
+
+            while !rest.is_empty() {
+                match std::str::from_utf8(rest) {
+                    Ok(valid) => {
+                        for c in valid.chars() {
+                            performer.put_char(c);
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        let valid_up_to = err.valid_up_to();
+                        // The leading valid prefix is real text; decode it directly.
+                        // SAFETY: `valid_up_to()` is by definition a valid-UTF-8 boundary.
+                        let valid =
+                            unsafe { std::str::from_utf8_unchecked(&rest[..valid_up_to]) };
+                        for c in valid.chars() {
+                            performer.put_char(c);
+                        }
+                        match err.error_len() {
+                            Some(len) => {
+                                // A complete invalid subpart. A lone C1 byte is a control (vte
+                                // routes it to `execute`, a no-op here) — everything else is
+                                // one replacement char.
+                                if !(len == 1 && rest[valid_up_to] <= 0x9F) {
+                                    performer.put_char('\u{FFFD}');
+                                }
+                                rest = &rest[valid_up_to + len..];
+                            }
+                            None => {
+                                // Incomplete codepoint at the run's tail: buffer it (no run
+                                // byte is ESC, so vte never short-circuits to U+FFFD here) and
+                                // resume next run. The run is `>= 0x80`-only, so the tail is at
+                                // most 3 bytes; copy them into the 4-byte partial buffer.
+                                let tail = &rest[valid_up_to..];
+                                partial_utf8[..tail.len()].copy_from_slice(tail);
+                                partial_utf8_len = tail.len();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Persist any carried-over partial state for the next run.
+        self.partial_utf8 = partial_utf8;
+        self.partial_utf8_len = partial_utf8_len;
+    }
+
+    /// Resume decoding an incomplete UTF-8 codepoint stashed in `partial_utf8` by appending
+    /// more bytes from `bytes`. Returns the number of `bytes` consumed. Faithful port of
+    /// vte's `advance_partial_utf8`: completes and prints the codepoint when enough bytes
+    /// arrive, prints `U+FFFD` if the completed sequence is invalid, or leaves the buffer
+    /// partially filled (consuming all of `bytes`) if it is still incomplete.
+    fn drain_partial_utf8(
+        performer: &mut Performer<'_>,
+        partial_utf8: &mut [u8; 4],
+        partial_utf8_len: &mut usize,
+        bytes: &[u8],
+    ) -> usize {
+        let old_bytes = *partial_utf8_len;
+        let to_copy = bytes.len().min(partial_utf8.len() - old_bytes);
+        partial_utf8[old_bytes..old_bytes + to_copy].copy_from_slice(&bytes[..to_copy]);
+        *partial_utf8_len += to_copy;
+
+        match std::str::from_utf8(&partial_utf8[..*partial_utf8_len]) {
+            // The whole buffer is now valid: print the (single) codepoint and continue.
+            Ok(parsed) => {
+                let c = parsed.chars().next().expect("non-empty partial buffer");
+                performer.put_char(c);
+                *partial_utf8_len = 0;
+                c.len_utf8() - old_bytes
+            }
+            Err(err) => {
+                let valid_bytes = err.valid_up_to();
+                // Some valid bytes means a second codepoint started inside the buffer; we
+                // only care about the first, so print it and drop the rest.
+                if valid_bytes > 0 {
+                    let c = {
+                        // SAFETY: `valid_up_to()` is a valid-UTF-8 boundary.
+                        let parsed =
+                            unsafe { std::str::from_utf8_unchecked(&partial_utf8[..valid_bytes]) };
+                        parsed.chars().next().expect("non-empty valid prefix")
+                    };
+                    performer.put_char(c);
+                    *partial_utf8_len = 0;
+                    return valid_bytes - old_bytes;
+                }
+                match err.error_len() {
+                    // The completed partial codepoint is invalid: one replacement char.
+                    Some(invalid_len) => {
+                        performer.put_char('\u{FFFD}');
+                        *partial_utf8_len = 0;
+                        invalid_len - old_bytes
+                    }
+                    // Still incomplete: we consumed every byte we were given.
+                    None => to_copy,
+                }
+            }
+        }
+    }
+
+    /// Differential-test oracle only: the production text/escape paths no longer route
+    /// through vte. Kept until Phase 3 removes vte entirely.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn advance_vte(&mut self, bytes: &[u8]) {
         // `performer()` borrows every field *except* `parser`, so split `parser` out of
         // `self` first and build the Performer from the disjoint remainder — keeping the
@@ -3001,6 +3173,152 @@ mod parser_diff_tests {
         ];
         for case in cases {
             check(case, &format!("esc/mixed: {:?}", String::from_utf8_lossy(case)));
+        }
+    }
+
+    #[test]
+    fn handcrafted_utf8_text_match_oracle() {
+        let cases: &[&[u8]] = &[
+            // CJK (3-byte each) — width-2 wide chars.
+            "你好世界".as_bytes(),
+            "日本語テスト".as_bytes(),
+            // Emoji (4-byte).
+            "😀🎉🚀".as_bytes(),
+            // Emoji with variation selector and ZWJ family sequence.
+            "👨‍👩‍👧".as_bytes(),
+            "❤️ \u{2764}\u{FE0F}".as_bytes(),
+            // Combining marks (zero-width) on base letters.
+            "e\u{0301}a\u{0300}o\u{0302}".as_bytes(),
+            // Standalone zero-width chars (ZWJ, ZWNJ, ZW space).
+            "a\u{200D}b\u{200C}c\u{200B}d".as_bytes(),
+            // Mixed ASCII + wide + emoji interleaved.
+            "hi 你好 :) 🎉 end".as_bytes(),
+            // 2-byte sequences (Latin-1 supplement, Cyrillic, Greek).
+            "café Ω Привет".as_bytes(),
+        ];
+        for case in cases {
+            check(case, &format!("utf8: {:?}", String::from_utf8_lossy(case)));
+        }
+    }
+
+    #[test]
+    fn handcrafted_utf8_wide_autowrap_match_oracle() {
+        // Position wide (width-2) chars so the run crosses the right edge of an 80-col grid,
+        // exercising the WIDE + pending_wrap boundary. Pad ASCII so a wide char lands on the
+        // last column (odd/even offsets) and just past it.
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        for pad in 76..=80 {
+            let mut s = vec![b'x'; pad];
+            s.extend_from_slice("你好世界".as_bytes());
+            cases.push(s);
+        }
+        // A long wide-char run with no ASCII, forcing multiple autowrap boundaries.
+        cases.push("漢字".repeat(60).into_bytes());
+        for case in &cases {
+            check(case, &format!("utf8-wrap: len {}", case.len()));
+        }
+    }
+
+    #[test]
+    fn handcrafted_invalid_utf8_match_oracle() {
+        // Each maximal invalid subpart must become exactly one U+FFFD, matching vte.
+        let cases: &[&[u8]] = &[
+            // Lone continuation byte.
+            b"\x80",
+            b"a\x80b",
+            // Truncated multibyte at end of run (no following byte).
+            b"\xE6\x97",
+            b"abc\xE6\x97",
+            // Truncated multibyte followed by ASCII (run ends at the ASCII boundary, so the
+            // truncated head is its own subpart; ASCII is processed separately).
+            b"\xE6\x97Z",
+            // Truncated 4-byte sequence.
+            b"\xF0\x9F",
+            b"\xF0\x9F\x98",
+            // Overlong encodings (invalid).
+            b"\xC0\x80",
+            b"\xE0\x80\x80",
+            b"\xF0\x80\x80\x80",
+            // Invalid lead bytes.
+            b"\xFF",
+            b"\xFE",
+            b"\xFF\xFE",
+            // Surrogate range (not valid UTF-8).
+            b"\xED\xA0\x80",
+            // Invalid bytes interleaved with valid multibyte text ("你" = E4 BD A0).
+            b"\x80\xE4\xBD\xA0\xFF",
+            // Valid emoji, then a lone continuation, then valid CJK.
+            b"\xF0\x9F\x98\x80\x80\xE4\xBD\xA0",
+            // Sequence of several bad bytes (each a separate subpart).
+            b"\xFF\xFF\xFF",
+            // Continuation byte after a valid 2-byte char (extra trailing continuation).
+            b"\xC3\xA9\xA9",
+        ];
+        for case in cases {
+            check(case, &format!("invalid-utf8: {:02x?}", case));
+        }
+    }
+
+    #[test]
+    fn handcrafted_split_utf8_across_runs_match_oracle() {
+        // A multibyte codepoint whose bytes are separated by an ASCII gap or an escape
+        // sequence is split into separate `>= 0x80` runs by the plain-text framing. The vte
+        // oracle buffers the partial codepoint across `advance` calls; `put_utf8_run` must
+        // reproduce that via its own `partial_utf8` carry-over (else it would emit two
+        // replacements instead of one decoded char). These all flow through a single
+        // `process` call so the carry-over happens run-to-run within one parse.
+        let cases: &[&[u8]] = &[
+            // "你" (E4 BD A0) split by a literal ASCII byte between the 2nd and 3rd byte.
+            b"\xE4\xBDx\xA0",
+            // Split by an escape sequence (SGR) mid-codepoint.
+            b"\xE4\xBD\x1b[1m\xA0",
+            // 4-byte emoji split: first 2 bytes, ASCII, last 2 bytes.
+            b"\xF0\x9Fok\x98\x80",
+            // Partial head that, once resumed, turns out invalid → one replacement.
+            b"\xE4\xBDx\x28",
+        ];
+        for case in cases {
+            check(case, &format!("split-utf8: {:02x?}", case));
+        }
+    }
+
+    #[test]
+    fn handcrafted_split_utf8_across_process_calls_match_oracle() {
+        // The same carry-over, but split across separate `process` calls (real PTY reads),
+        // so the partial buffer must survive between calls just like vte's parser state.
+        let chunks: &[&[&[u8]]] = &[
+            &[b"\xE4\xBD", b"\xA0"],            // "你" in two reads
+            &[b"\xF0\x9F", b"\x98", b"\x80"],   // "😀" in three reads
+            &[b"a\xE6\x97", b"b"],              // truncated head, then unrelated ASCII
+            &[b"\xC3", b"\xA9end"],             // "é" split, then more text
+        ];
+        for chunk_set in chunks {
+            let mut hand = Terminal::new(24, 80);
+            let mut oracle = Terminal::new(24, 80);
+            oracle.set_force_vte(true);
+            for chunk in *chunk_set {
+                hand.process(chunk);
+                oracle.process(chunk);
+            }
+            assert_terminals_equal(&hand, &oracle, &format!("split-process: {chunk_set:02x?}"));
+        }
+    }
+
+    #[test]
+    fn handcrafted_invalid_utf8_with_escapes_match_oracle() {
+        // Invalid bytes interleaved with escape sequences and ASCII — exercises the
+        // framing/plain-text split together with the U+FFFD replacement parity.
+        let cases: &[&[u8]] = &[
+            b"\x1b[31m\xFFred\x1b[0m",
+            b"hi\x80\x1b[1mbold\x1b[m\xE6\x97",
+            b"\x1b[H\xF0\x9F\x98\x80\x80done",
+            b"\xE4\xBD\xA0\x1b[32m\xFF\x1b[m",
+        ];
+        for case in cases {
+            check(
+                case,
+                &format!("invalid-utf8+esc: {:02x?}", case),
+            );
         }
     }
 }
