@@ -13,6 +13,9 @@ bitflags::bitflags! {
         const ITALIC = 1 << 1;
         const UNDERLINE = 1 << 2;
         const INVERSE = 1 << 3;
+        const DIM = 1 << 4;
+        const STRIKETHROUGH = 1 << 5;
+        const OVERLINE = 1 << 6;
     }
 }
 

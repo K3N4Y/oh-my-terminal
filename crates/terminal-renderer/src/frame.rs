@@ -456,8 +456,39 @@ impl FrameBuilder {
                 .attributes
                 .contains(terminal_core::Attributes::UNDERLINE)
             {
+                // Underline color (SGR 58) overrides the foreground; a default
+                // underline color falls back to the glyph's resolved fg.
+                let underline_color = match style.underline_color {
+                    Color::Default => fg_color,
+                    ref c => self.resolve_color(c, true),
+                };
                 self.row_backgrounds.push(BackgroundInstance {
                     position: [cell_x, cell_y + cell_h - underline_height],
+                    size: [cell_w, underline_height],
+                    color: underline_color,
+                });
+            }
+
+            if style
+                .attributes
+                .contains(terminal_core::Attributes::STRIKETHROUGH)
+            {
+                // Centered bar across the cell, roughly through the x-height of
+                // the glyph.
+                let strike_y = cell_y + (cell_h - underline_height) * 0.5;
+                self.row_backgrounds.push(BackgroundInstance {
+                    position: [cell_x, strike_y],
+                    size: [cell_w, underline_height],
+                    color: fg_color,
+                });
+            }
+
+            if style
+                .attributes
+                .contains(terminal_core::Attributes::OVERLINE)
+            {
+                self.row_backgrounds.push(BackgroundInstance {
+                    position: [cell_x, cell_y],
                     size: [cell_w, underline_height],
                     color: fg_color,
                 });
@@ -502,6 +533,12 @@ impl FrameBuilder {
             fg = brighten_rgba(fg);
         }
 
+        // Dim darkens the foreground. When both bold and dim are set, bold's
+        // brightening is applied first, so dim still visibly attenuates it.
+        if style.attributes.contains(terminal_core::Attributes::DIM) {
+            fg = dim_rgba(fg);
+        }
+
         (fg, bg)
     }
 }
@@ -534,6 +571,17 @@ fn brighten_rgba(color: [f32; 4]) -> [f32; 4] {
         (color[0] * 1.2 + 0.1).min(1.0),
         (color[1] * 1.2 + 0.1).min(1.0),
         (color[2] * 1.2 + 0.1).min(1.0),
+        color[3],
+    ]
+}
+
+/// Attenuate a color toward black for the SGR dim/faint attribute.
+fn dim_rgba(color: [f32; 4]) -> [f32; 4] {
+    const DIM_FACTOR: f32 = 0.6;
+    [
+        color[0] * DIM_FACTOR,
+        color[1] * DIM_FACTOR,
+        color[2] * DIM_FACTOR,
         color[3],
     ]
 }

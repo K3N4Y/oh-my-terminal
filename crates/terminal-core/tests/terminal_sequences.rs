@@ -212,6 +212,69 @@ fn sgr_reset_codes_clear_only_targeted_attributes() {
 }
 
 #[test]
+fn sgr_dim_strikethrough_overline_are_applied_and_reset() {
+    let mut terminal = Terminal::new(1, 5);
+    // A: dim, B: strikethrough, C: overline, D: dim reset (22), E: strike+overline reset.
+    terminal.process(b"\x1b[2mA\x1b[9mB\x1b[53mC\x1b[22mD\x1b[29;55mE");
+
+    let style_a = terminal.style(terminal.grid().cell(0, 0).unwrap().style_id);
+    assert!(style_a.attributes.contains(terminal_core::Attributes::DIM));
+
+    let style_b = terminal.style(terminal.grid().cell(0, 1).unwrap().style_id);
+    assert!(
+        style_b
+            .attributes
+            .contains(terminal_core::Attributes::STRIKETHROUGH)
+    );
+
+    let style_c = terminal.style(terminal.grid().cell(0, 2).unwrap().style_id);
+    assert!(
+        style_c
+            .attributes
+            .contains(terminal_core::Attributes::OVERLINE)
+    );
+
+    // SGR 22 clears dim (and bold) but leaves strikethrough/overline intact.
+    let style_d = terminal.style(terminal.grid().cell(0, 3).unwrap().style_id);
+    assert!(!style_d.attributes.contains(terminal_core::Attributes::DIM));
+    assert!(
+        style_d
+            .attributes
+            .contains(terminal_core::Attributes::STRIKETHROUGH)
+    );
+    assert!(
+        style_d
+            .attributes
+            .contains(terminal_core::Attributes::OVERLINE)
+    );
+
+    // SGR 29 and 55 clear strikethrough and overline respectively.
+    let style_e = terminal.style(terminal.grid().cell(0, 4).unwrap().style_id);
+    assert!(style_e.attributes.is_empty());
+}
+
+#[test]
+fn sgr_underline_color_indexed_and_rgb_and_reset() {
+    let mut terminal = Terminal::new(1, 3);
+    // A: indexed underline color, B: rgb underline color, C: reset (59).
+    terminal.process(b"\x1b[4;58;5;200mA\x1b[58;2;1;2;3mB\x1b[59mC");
+
+    let style_a = terminal.style(terminal.grid().cell(0, 0).unwrap().style_id);
+    assert!(
+        style_a
+            .attributes
+            .contains(terminal_core::Attributes::UNDERLINE)
+    );
+    assert_eq!(style_a.underline_color, Color::Indexed(200));
+
+    let style_b = terminal.style(terminal.grid().cell(0, 1).unwrap().style_id);
+    assert_eq!(style_b.underline_color, Color::Rgb(1, 2, 3));
+
+    let style_c = terminal.style(terminal.grid().cell(0, 2).unwrap().style_id);
+    assert_eq!(style_c.underline_color, Color::Default);
+}
+
+#[test]
 fn sgr_bright_foreground_and_background_colors_are_preserved() {
     let mut terminal = Terminal::new(1, 2);
     terminal.process(b"[90;100mA[97;107mB");
