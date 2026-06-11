@@ -1061,6 +1061,30 @@ fn sgr_mouse_mode_can_be_disabled() {
 }
 
 #[test]
+fn urxvt_mouse_mode_can_be_enabled_and_queried() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"\x1b[?1015h");
+    terminal.process(b"\x1b[?1015$p");
+    assert_eq!(terminal.take_responses(), b"\x1b[?1015;1$y");
+    assert!(terminal.urxvt_mouse());
+}
+
+#[test]
+fn urxvt_mouse_mode_can_be_disabled() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"\x1b[?1015h");
+    terminal.process(b"\x1b[?1015l");
+    assert!(!terminal.urxvt_mouse());
+}
+
+#[test]
+fn urxvt_mouse_mode_disabled_reports_2() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"\x1b[?1015$p");
+    assert_eq!(terminal.take_responses(), b"\x1b[?1015;2$y");
+}
+
+#[test]
 fn focus_reporting_can_be_enabled_and_queried() {
     let mut terminal = Terminal::new(1, 1);
     terminal.process(b"\x1b[?1004h");
@@ -1082,10 +1106,12 @@ fn ris_resets_mouse_and_focus_modes() {
     let mut terminal = Terminal::new(1, 1);
     terminal.process(b"\x1b[?1003h");
     terminal.process(b"\x1b[?1006h");
+    terminal.process(b"\x1b[?1015h");
     terminal.process(b"\x1b[?1004h");
     terminal.process(b"\x1bc");
     assert_eq!(terminal.mouse_mode(), MouseMode::None);
     assert!(!terminal.sgr_mouse());
+    assert!(!terminal.urxvt_mouse());
     assert!(!terminal.focus_reporting());
 }
 

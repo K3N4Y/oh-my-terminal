@@ -322,22 +322,45 @@ pub fn encode_x10_mouse(button: u8, col: u16, row: u16) -> Vec<u8> {
     ]
 }
 
+/// URXVT extended encoding (DEC private mode 1015): `CSI button ; col ; row M`.
+/// Like X10 the button is offset by 32, but every field is decimal text, so
+/// coordinates beyond column/row 223 are not truncated. Release always uses
+/// `M` (the button low bits carry the release sentinel `3`).
+pub fn encode_urxvt_mouse(button: u8, col: u16, row: u16) -> Vec<u8> {
+    format!(
+        "\x1b[{};{};{}M",
+        button.saturating_add(32),
+        col.saturating_add(1),
+        row.saturating_add(1),
+    )
+    .into_bytes()
+}
+
 pub fn encode_mouse_report(
     sgr_mouse: bool,
+    urxvt_mouse: bool,
     button: u8,
     col: u16,
     row: u16,
     release: bool,
 ) -> Vec<u8> {
     if sgr_mouse {
+        // SGR encoding carries press/release in the terminator, so the raw
+        // button value passes through untouched.
         encode_sgr_mouse(button, col, row, release)
     } else {
+        // X10 and URXVT both signal release by forcing the low two button bits
+        // to the sentinel value 3.
         let button = if release {
             (button & !0x03) | 0x03
         } else {
             button
         };
-        encode_x10_mouse(button, col, row)
+        if urxvt_mouse {
+            encode_urxvt_mouse(button, col, row)
+        } else {
+            encode_x10_mouse(button, col, row)
+        }
     }
 }
 

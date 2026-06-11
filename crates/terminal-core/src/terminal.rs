@@ -100,6 +100,7 @@ pub struct Terminal {
     synchronized_output: bool,
     mouse_mode: MouseMode,
     sgr_mouse: bool,
+    urxvt_mouse: bool,
     focus_reporting: bool,
     keyboard_enhancement_flags: u8,
     keyboard_enhancement_stack: Vec<u8>,
@@ -135,6 +136,7 @@ impl Terminal {
             synchronized_output: false,
             mouse_mode: MouseMode::None,
             sgr_mouse: false,
+            urxvt_mouse: false,
             focus_reporting: false,
             keyboard_enhancement_flags: 0,
             keyboard_enhancement_stack: Vec::new(),
@@ -640,6 +642,10 @@ impl Terminal {
         self.sgr_mouse
     }
 
+    pub fn urxvt_mouse(&self) -> bool {
+        self.urxvt_mouse
+    }
+
     pub fn focus_reporting(&self) -> bool {
         self.focus_reporting
     }
@@ -840,6 +846,7 @@ impl Terminal {
             synchronized_output: &mut self.synchronized_output,
             mouse_mode: &mut self.mouse_mode,
             sgr_mouse: &mut self.sgr_mouse,
+            urxvt_mouse: &mut self.urxvt_mouse,
             focus_reporting: &mut self.focus_reporting,
             keyboard_enhancement_flags: &mut self.keyboard_enhancement_flags,
             keyboard_enhancement_stack: &mut self.keyboard_enhancement_stack,
@@ -1164,6 +1171,7 @@ struct Performer<'a> {
     synchronized_output: &'a mut bool,
     mouse_mode: &'a mut MouseMode,
     sgr_mouse: &'a mut bool,
+    urxvt_mouse: &'a mut bool,
     focus_reporting: &'a mut bool,
     keyboard_enhancement_flags: &'a mut u8,
     keyboard_enhancement_stack: &'a mut Vec<u8>,
@@ -1291,6 +1299,7 @@ impl Performer<'_> {
         *self.synchronized_output = false;
         *self.mouse_mode = MouseMode::None;
         *self.sgr_mouse = false;
+        *self.urxvt_mouse = false;
         *self.focus_reporting = false;
         *self.keyboard_enhancement_flags = 0;
         self.keyboard_enhancement_stack.clear();
@@ -1424,6 +1433,7 @@ impl Performer<'_> {
             }
             1004 => *self.focus_reporting = enabled,
             1006 => *self.sgr_mouse = enabled,
+            1015 => *self.urxvt_mouse = enabled,
             1047 if enabled => self.enter_alternate_screen_without_cursor_save(),
             1047 => self.leave_alternate_screen_without_cursor_restore(),
             1048 if enabled => self.save_cursor_state(),
@@ -1447,6 +1457,7 @@ impl Performer<'_> {
             1003 if *self.mouse_mode == MouseMode::AnyEvent => 1,
             1004 if *self.focus_reporting => 1,
             1006 if *self.sgr_mouse => 1,
+            1015 if *self.urxvt_mouse => 1,
             1049 if self.alt_screen.is_some() => 1,
             2004 if *self.bracketed_paste => 1,
             2026 if *self.synchronized_output => 1,

@@ -854,11 +854,12 @@ impl ApplicationHandler for App {
                 if !self.panes[pi].content_rect.contains(position.x, position.y) {
                     return;
                 }
-                let (mouse_mode, sgr_mouse, cols, rows) = {
+                let (mouse_mode, sgr_mouse, urxvt_mouse, cols, rows) = {
                     let term = self.panes[pi].terminal.lock().unwrap();
                     (
                         term.mouse_mode(),
                         term.sgr_mouse(),
+                        term.urxvt_mouse(),
                         term.grid().cols(),
                         term.grid().rows(),
                     )
@@ -880,7 +881,7 @@ impl ApplicationHandler for App {
                         return;
                     };
                     let encoded = mouse_button_with_mods(button, self.modifiers, true);
-                    let seq = encode_mouse_report(sgr_mouse, encoded, col, row, false);
+                    let seq = encode_mouse_report(sgr_mouse, urxvt_mouse, encoded, col, row, false);
                     self.send_input_to_pane(pi, seq);
                 }
             }
@@ -952,9 +953,14 @@ impl ApplicationHandler for App {
                 }
 
                 if let Some(metrics) = self.font_metrics {
-                    let (sgr_mouse, cols, rows) = {
+                    let (sgr_mouse, urxvt_mouse, cols, rows) = {
                         let term = self.panes[pi].terminal.lock().unwrap();
-                        (term.sgr_mouse(), term.grid().cols(), term.grid().rows())
+                        (
+                            term.sgr_mouse(),
+                            term.urxvt_mouse(),
+                            term.grid().cols(),
+                            term.grid().rows(),
+                        )
                     };
                     let rect = self.panes[pi].content_rect;
                     if let Some((col, row)) = mouse_cell_position(
@@ -967,7 +973,8 @@ impl ApplicationHandler for App {
                     ) {
                         let release = !pressed;
                         let encoded = mouse_button_with_mods(btn_num, self.modifiers, false);
-                        let seq = encode_mouse_report(sgr_mouse, encoded, col, row, release);
+                        let seq =
+                            encode_mouse_report(sgr_mouse, urxvt_mouse, encoded, col, row, release);
                         self.send_input_to_pane(pi, seq);
                     }
                 }
@@ -1027,9 +1034,14 @@ impl ApplicationHandler for App {
                     }
                 };
                 if let Some(metrics) = self.font_metrics {
-                    let (sgr_mouse, cols, rows) = {
+                    let (sgr_mouse, urxvt_mouse, cols, rows) = {
                         let term = self.panes[pi].terminal.lock().unwrap();
-                        (term.sgr_mouse(), term.grid().cols(), term.grid().rows())
+                        (
+                            term.sgr_mouse(),
+                            term.urxvt_mouse(),
+                            term.grid().cols(),
+                            term.grid().rows(),
+                        )
                     };
                     let rect = self.panes[pi].content_rect;
                     let Some((col, row)) = mouse_cell_position(
@@ -1042,7 +1054,7 @@ impl ApplicationHandler for App {
                     ) else {
                         return;
                     };
-                    let seq = encode_mouse_report(sgr_mouse, button, col, row, false);
+                    let seq = encode_mouse_report(sgr_mouse, urxvt_mouse, button, col, row, false);
                     self.send_input_to_pane(pi, seq);
                 }
             }
