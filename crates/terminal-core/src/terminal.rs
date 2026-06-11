@@ -1056,13 +1056,20 @@ fn sgr_apply_impl(current_style: &mut Style, params: &[u16]) {
         match params[i] {
             0 => *current_style = Style::default(),
             1 => current_style.attributes |= Attributes::BOLD,
+            2 => current_style.attributes |= Attributes::DIM,
             3 => current_style.attributes |= Attributes::ITALIC,
             4 => current_style.attributes |= Attributes::UNDERLINE,
             7 => current_style.attributes |= Attributes::INVERSE,
-            22 => current_style.attributes.remove(Attributes::BOLD),
+            9 => current_style.attributes |= Attributes::STRIKETHROUGH,
+            // SGR 22 clears both bold and dim per ECMA-48 (they share the
+            // intensity attribute).
+            22 => current_style
+                .attributes
+                .remove(Attributes::BOLD | Attributes::DIM),
             23 => current_style.attributes.remove(Attributes::ITALIC),
             24 => current_style.attributes.remove(Attributes::UNDERLINE),
             27 => current_style.attributes.remove(Attributes::INVERSE),
+            29 => current_style.attributes.remove(Attributes::STRIKETHROUGH),
             30..=37 => {
                 current_style.foreground = Color::Indexed((params[i] - 30) as u8);
             }
@@ -1107,6 +1114,26 @@ fn sgr_apply_impl(current_style: &mut Style, params: &[u16]) {
                 _ => {}
             },
             49 => current_style.background = Color::Default,
+            // SGR 58: set underline color (same sub-parameter grammar as 38/48).
+            58 if i + 1 < params.len() => match params[i + 1] {
+                5 if i + 2 < params.len() => {
+                    current_style.underline_color = Color::Indexed(params[i + 2] as u8);
+                    i += 2;
+                }
+                2 if i + 4 < params.len() => {
+                    current_style.underline_color = Color::Rgb(
+                        params[i + 2] as u8,
+                        params[i + 3] as u8,
+                        params[i + 4] as u8,
+                    );
+                    i += 4;
+                }
+                _ => {}
+            },
+            // SGR 59: reset underline color to follow the foreground.
+            59 => current_style.underline_color = Color::Default,
+            53 => current_style.attributes |= Attributes::OVERLINE,
+            55 => current_style.attributes.remove(Attributes::OVERLINE),
             _ => {}
         }
         i += 1;

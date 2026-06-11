@@ -104,6 +104,56 @@ fn underline_adds_decoration_background() {
 }
 
 #[test]
+fn strikethrough_adds_decoration_background() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"\x1b[9mX\x1b[0m");
+
+    let mut fonts = FontSystem::load_default("monospace", 14.0).unwrap();
+    let palette = TerminalPalette::nord();
+    let mut builder = FrameBuilder::new(palette);
+    let frame = builder.prepare_full(&terminal, &mut fonts);
+
+    let cell = terminal.grid().cell(0, 0).unwrap();
+    let style = terminal.style(cell.style_id);
+    assert!(style.attributes.contains(Attributes::STRIKETHROUGH));
+    assert_eq!(frame.glyphs.len(), 1);
+    assert_eq!(frame.backgrounds.len(), 1);
+}
+
+#[test]
+fn overline_adds_decoration_background() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"\x1b[53mX\x1b[0m");
+
+    let mut fonts = FontSystem::load_default("monospace", 14.0).unwrap();
+    let palette = TerminalPalette::nord();
+    let mut builder = FrameBuilder::new(palette);
+    let frame = builder.prepare_full(&terminal, &mut fonts);
+
+    let cell = terminal.grid().cell(0, 0).unwrap();
+    let style = terminal.style(cell.style_id);
+    assert!(style.attributes.contains(Attributes::OVERLINE));
+    assert_eq!(frame.glyphs.len(), 1);
+    assert_eq!(frame.backgrounds.len(), 1);
+}
+
+#[test]
+fn colored_underline_uses_its_own_color() {
+    let mut terminal = Terminal::new(1, 1);
+    // Underline with an explicit RGB underline color distinct from the fg.
+    terminal.process(b"\x1b[4;58;2;255;0;0m_\x1b[0m");
+
+    let mut fonts = FontSystem::load_default("monospace", 14.0).unwrap();
+    let palette = TerminalPalette::nord();
+    let mut builder = FrameBuilder::new(palette);
+    let frame = builder.prepare_full(&terminal, &mut fonts);
+
+    assert_eq!(frame.backgrounds.len(), 1);
+    // The underline decoration is drawn in the requested red, not the fg color.
+    assert_eq!(frame.backgrounds[0].color, [1.0, 0.0, 0.0, 1.0]);
+}
+
+#[test]
 fn bold_renders_glyph() {
     let mut terminal = Terminal::new(1, 1);
     terminal.process(b"\x1b[1mB\x1b[0m");

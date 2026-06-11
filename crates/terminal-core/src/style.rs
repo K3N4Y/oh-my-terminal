@@ -5,6 +5,9 @@ use std::hash::{Hash, Hasher};
 pub struct Style {
     pub foreground: Color,
     pub background: Color,
+    /// Explicit underline color (SGR 58). `Color::Default` means the underline
+    /// inherits the foreground color, matching the common terminal behavior.
+    pub underline_color: Color,
     pub attributes: Attributes,
 }
 
@@ -13,6 +16,7 @@ impl Default for Style {
         Style {
             foreground: Color::Default,
             background: Color::Default,
+            underline_color: Color::Default,
             attributes: Attributes::empty(),
         }
     }
@@ -22,6 +26,7 @@ impl Hash for Style {
     fn hash<H: Hasher>(&self, state: &mut H) {
         hash_color(&self.foreground, state);
         hash_color(&self.background, state);
+        hash_color(&self.underline_color, state);
         self.attributes.bits().hash(state);
     }
 }
@@ -65,6 +70,7 @@ const TOMBSTONE: u16 = u16::MAX;
 const DEFAULT_STYLE: Style = Style {
     foreground: Color::Default,
     background: Color::Default,
+    underline_color: Color::Default,
     attributes: Attributes::empty(),
 };
 
@@ -314,6 +320,7 @@ mod tests {
         let s1 = Style {
             foreground: Color::Indexed(1),
             background: Color::Default,
+            underline_color: Color::Default,
             attributes: Attributes::BOLD,
         };
         let id1 = table.lookup_or_insert(s1.clone());
@@ -328,11 +335,13 @@ mod tests {
         let sa = Style {
             foreground: Color::Indexed(1),
             background: Color::Default,
+            underline_color: Color::Default,
             attributes: Attributes::empty(),
         };
         let sb = Style {
             foreground: Color::Indexed(2),
             background: Color::Default,
+            underline_color: Color::Default,
             attributes: Attributes::empty(),
         };
         let id_a = table.lookup_or_insert(sa);
@@ -346,6 +355,7 @@ mod tests {
         let style = Style {
             foreground: Color::Indexed(10),
             background: Color::Rgb(1, 2, 3),
+            underline_color: Color::Default,
             attributes: Attributes::ITALIC,
         };
         let id = table.lookup_or_insert(style.clone());
@@ -375,6 +385,7 @@ mod tests {
             let style = Style {
                 foreground: Color::Indexed(i as u8),
                 background: Color::Default,
+                underline_color: Color::Default,
                 attributes: Attributes::empty(),
             };
             let id = table.lookup_or_insert(style);
@@ -404,6 +415,7 @@ mod tests {
             let style = Style {
                 foreground: Color::Rgb((i & 0xFF) as u8, ((i >> 8) & 0xFF) as u8, 0),
                 background: Color::Rgb(0, ((i >> 4) & 0xFF) as u8, (i & 0xFF) as u8),
+                underline_color: Color::Default,
                 attributes: Attributes::empty(),
             };
             let id = table.lookup_or_insert(style);
@@ -436,6 +448,7 @@ mod tests {
                     ((i >> 16) & 0xFF) as u8,
                 ),
                 background: Color::Default,
+                underline_color: Color::Default,
                 attributes: Attributes::empty(),
             };
             let id = table.lookup_or_insert(style);
@@ -453,6 +466,7 @@ mod tests {
         let probe = Style {
             foreground: Color::Rgb(7, 0, 0),
             background: Color::Default,
+            underline_color: Color::Default,
             attributes: Attributes::empty(),
         };
         let id = table.lookup_or_insert(probe.clone());
