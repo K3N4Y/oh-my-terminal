@@ -879,6 +879,165 @@ fn margins_reset_on_ris_full_reset() {
 }
 
 #[test]
+fn declrmm_mode_69_can_be_enabled_and_queried() {
+    let mut terminal = Terminal::new(2, 8);
+    terminal.process(b"\x1b[?69$p");
+    assert_eq!(terminal.take_responses(), b"\x1b[?69;2$y");
+    terminal.process(b"\x1b[?69h");
+    terminal.process(b"\x1b[?69$p");
+    assert_eq!(terminal.take_responses(), b"\x1b[?69;1$y");
+}
+
+#[test]
+fn csi_s_saves_cursor_when_margin_mode_off() {
+    let mut terminal = Terminal::new(3, 6);
+    terminal.process(b"\x1b[2;3H"); // cursor at (1, 2)
+    terminal.process(b"\x1b[s"); // save cursor (DECLRMM off → not DECSLRM)
+    terminal.process(b"\x1b[1;1H"); // move away
+    terminal.process(b"\x1b[u"); // restore
+    assert_eq!(terminal.cursor().row, 1);
+    assert_eq!(terminal.cursor().col, 2);
+}
+
+#[test]
+fn decslrm_clamps_cursor_forward_and_back_to_margins() {
+    let mut terminal = Terminal::new(3, 10);
+    terminal.process(b"\x1b[?69h");
+    terminal.process(b"\x1b[3;7s"); // left margin idx2, right margin idx6
+    assert_eq!(terminal.cursor().col, 0); // DECSLRM homes the cursor
+    terminal.process(b"\x1b[100C"); // CUF clamps to right margin
+    assert_eq!(terminal.cursor().col, 6);
+    terminal.process(b"\x1b[100D"); // CUB clamps to left margin
+    assert_eq!(terminal.cursor().col, 2);
+}
+
+#[test]
+fn carriage_return_moves_to_left_margin() {
+    let mut terminal = Terminal::new(2, 10);
+    terminal.process(b"\x1b[?69h\x1b[4;8s"); // left idx3, right idx7
+    terminal.process(b"\x1b[1;6H"); // absolute column idx5
+    terminal.process(b"\r");
+    assert_eq!(terminal.cursor().col, 3);
+}
+
+#[test]
+fn autowrap_respects_left_right_margins() {
+    let mut terminal = Terminal::new(3, 10);
+    terminal.process(b"\x1b[?69h\x1b[3;6s"); // left idx2, right idx5
+    terminal.process(b"\x1b[1;3H"); // cursor to left margin (idx2)
+    terminal.process(b"ABCDE");
+    assert_eq!(terminal.grid().cell(0, 2).unwrap().character, 'A');
+    assert_eq!(terminal.grid().cell(0, 5).unwrap().character, 'D'); // right margin
+    assert_eq!(terminal.grid().cell(1, 2).unwrap().character, 'E'); // wrapped to left margin
+}
+
+#[test]
+fn scroll_up_within_left_right_margins_preserves_outside_columns() {
+    let mut terminal = Terminal::new(3, 6);
+    terminal.process(b"\x1b[?69h\x1b[2;4s"); // left idx1, right idx3
+    terminal.process(b"\x1b[1;1HX"); // (0,0) outside band
+    terminal.process(b"\x1b[1;2HY"); // (0,1) inside band
+    terminal.process(b"\x1b[2;2HZ"); // (1,1) inside band
+    terminal.process(b"\x1b[S"); // scroll region up 1 within band
+    assert_eq!(terminal.grid().cell(0, 0).unwrap().character, 'X'); // untouched
+    assert_eq!(terminal.grid().cell(0, 1).unwrap().character, 'Z'); // shifted up
+    assert_eq!(terminal.grid().cell(1, 1).unwrap().character, ' '); // vacated
+}
+
+#[test]
+fn insert_line_shifts_only_within_left_right_margins() {
+    let mut terminal = Terminal::new(3, 6);
+    terminal.process(b"\x1b[?69h\x1b[2;4s"); // left idx1, right idx3
+    terminal.process(b"\x1b[1;1HA"); // (0,0) outside band
+    terminal.process(b"\x1b[1;2HB"); // (0,1) inside band
+    terminal.process(b"\x1b[1;2H"); // cursor inside band
+    terminal.process(b"\x1b[L"); // insert line
+    assert_eq!(terminal.grid().cell(0, 0).unwrap().character, 'A'); // untouched
+    assert_eq!(terminal.grid().cell(0, 1).unwrap().character, ' '); // cleared
+    assert_eq!(terminal.grid().cell(1, 1).unwrap().character, 'B'); // pushed down
+}
+
+#[test]
+fn insert_line_is_noop_outside_horizontal_margins() {
+    let mut terminal = Terminal::new(3, 6);
+    terminal.process(b"\x1b[?69h\x1b[2;4s");
+    terminal.process(b"\x1b[1;2HB"); // (0,1) inside band
+    terminal.process(b"\x1b[1;1H"); // cursor at (0,0), left of left margin
+    terminal.process(b"\x1b[L"); // insert line → no-op
+    assert_eq!(terminal.grid().cell(0, 1).unwrap().character, 'B');
+}
+
+#[test]
+fn insert_chars_bounded_by_right_margin() {
+    let mut terminal = Terminal::new(1, 8);
+    terminal.process(b"\x1b[?69h\x1b[1;5s"); // left idx0, right idx4
+    terminal.process(b"\x1b[1;6HZ"); // Z beyond the right margin (idx5)
+    terminal.process(b"\x1b[1;1Habcde"); // a..e fill idx0..4
+    terminal.process(b"\x1b[1;2H\x1b[@"); // insert one cell at idx1
+    assert_eq!(terminal.grid().cell(0, 0).unwrap().character, 'a');
+    assert_eq!(terminal.grid().cell(0, 1).unwrap().character, ' ');
+    assert_eq!(terminal.grid().cell(0, 2).unwrap().character, 'b');
+    assert_eq!(terminal.grid().cell(0, 4).unwrap().character, 'd'); // 'e' pushed out
+    assert_eq!(terminal.grid().cell(0, 5).unwrap().character, 'Z'); // untouched
+}
+
+#[test]
+fn delete_chars_bounded_by_right_margin() {
+    let mut terminal = Terminal::new(1, 8);
+    terminal.process(b"\x1b[?69h\x1b[1;5s"); // left idx0, right idx4
+    terminal.process(b"\x1b[1;6HZ"); // Z beyond the right margin (idx5)
+    terminal.process(b"\x1b[1;1Habcde"); // a..e fill idx0..4
+    terminal.process(b"\x1b[1;1H\x1b[P"); // delete one cell at idx0
+    assert_eq!(terminal.grid().cell(0, 0).unwrap().character, 'b');
+    assert_eq!(terminal.grid().cell(0, 3).unwrap().character, 'e');
+    assert_eq!(terminal.grid().cell(0, 4).unwrap().character, ' '); // filled at right margin
+    assert_eq!(terminal.grid().cell(0, 5).unwrap().character, 'Z'); // untouched
+}
+
+#[test]
+fn origin_mode_cup_column_relative_to_left_margin() {
+    let mut terminal = Terminal::new(4, 10);
+    terminal.process(b"\x1b[?69h\x1b[3;7s"); // left idx2, right idx6
+    terminal.process(b"\x1b[?6h"); // origin mode
+    terminal.process(b"\x1b[1;1H"); // home → (scroll_top, left margin)
+    assert_eq!(terminal.cursor().row, 0);
+    assert_eq!(terminal.cursor().col, 2);
+    terminal.process(b"\x1b[1;3H"); // column 3 → left margin + 2
+    assert_eq!(terminal.cursor().col, 4);
+    terminal.process(b"\x1b[1;100H"); // clamps to right margin
+    assert_eq!(terminal.cursor().col, 6);
+}
+
+#[test]
+fn disabling_margin_mode_resets_margins_to_full_width() {
+    let mut terminal = Terminal::new(2, 10);
+    terminal.process(b"\x1b[?69h\x1b[3;7s");
+    terminal.process(b"\x1b[?69l"); // disabling DECLRMM resets margins
+    terminal.process(b"\x1b[100C");
+    assert_eq!(terminal.cursor().col, 9);
+}
+
+#[test]
+fn left_right_margins_reset_on_ris() {
+    let mut terminal = Terminal::new(2, 10);
+    terminal.process(b"\x1b[?69h\x1b[3;7s");
+    terminal.process(b"\x1bc"); // RIS
+    terminal.process(b"\x1b[100C");
+    assert_eq!(terminal.cursor().col, 9);
+    terminal.process(b"\x1b[?69$p");
+    assert_eq!(terminal.take_responses(), b"\x1b[?69;2$y");
+}
+
+#[test]
+fn left_right_margins_reset_on_resize() {
+    let mut terminal = Terminal::new(3, 10);
+    terminal.process(b"\x1b[?69h\x1b[3;7s");
+    terminal.resize(3, 8);
+    terminal.process(b"\x1b[100C");
+    assert_eq!(terminal.cursor().col, 7);
+}
+
+#[test]
 fn scroll_up_zero_is_noop() {
     let mut terminal = Terminal::new(3, 3);
     terminal.process(b"111\n222\n333");
