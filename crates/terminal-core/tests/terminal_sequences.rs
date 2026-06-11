@@ -397,6 +397,66 @@ fn reports_private_mode_state() {
 }
 
 #[test]
+fn kitty_keyboard_protocol_enables_csi_u_key_encoding() {
+    let mut terminal = Terminal::new(1, 1);
+    assert_eq!(
+        terminal.keyboard_encoding_mode(),
+        terminal_core::KeyboardEncodingMode::Legacy
+    );
+
+    terminal.process(b"\x1b[>1u");
+    assert_eq!(
+        terminal.keyboard_encoding_mode(),
+        terminal_core::KeyboardEncodingMode::CsiU
+    );
+
+    terminal.process(b"\x1b[<u");
+    assert_eq!(
+        terminal.keyboard_encoding_mode(),
+        terminal_core::KeyboardEncodingMode::Legacy
+    );
+}
+
+#[test]
+fn modify_other_keys_enables_xterm_key_encoding() {
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"\x1b[>4;2m");
+    assert_eq!(
+        terminal.keyboard_encoding_mode(),
+        terminal_core::KeyboardEncodingMode::ModifyOtherKeys
+    );
+
+    terminal.process(b"\x1b[>4;0m");
+    assert_eq!(
+        terminal.keyboard_encoding_mode(),
+        terminal_core::KeyboardEncodingMode::Legacy
+    );
+}
+
+#[test]
+fn autowrap_mode_can_be_disabled_and_reenabled() {
+    let mut terminal = Terminal::new(2, 3);
+    terminal.process(b"\x1b[?7labcd");
+    assert_eq!(terminal.text(), ["abd", "   "]);
+
+    terminal.process(b"\x1b[?7h\x1b[2J\x1b[Habcd");
+    assert_eq!(terminal.text(), ["abc", "d  "]);
+}
+
+#[test]
+fn autowrap_mode_reports_state_and_resets_on_ris() {
+    let mut terminal = Terminal::new(1, 3);
+    terminal.process(b"\x1b[?7$p");
+    assert_eq!(terminal.take_responses(), b"\x1b[?7;1$y");
+
+    terminal.process(b"\x1b[?7l\x1b[?7$p");
+    assert_eq!(terminal.take_responses(), b"\x1b[?7;2$y");
+
+    terminal.process(b"\x1bc\x1b[?7$p");
+    assert_eq!(terminal.take_responses(), b"\x1b[?7;1$y");
+}
+
+#[test]
 fn bracketed_paste_mode_can_be_enabled_and_queried() {
     let mut terminal = Terminal::new(1, 1);
     terminal.process(b"\x1b[?2004h\x1b[?2004$p");
@@ -410,6 +470,42 @@ fn full_reset_clears_screen_and_modes() {
     assert_eq!(terminal.text(), ["  ", "  "]);
     assert!(terminal.cursor().visible);
     assert_eq!(terminal.take_responses(), b"");
+}
+
+#[test]
+fn dec_private_1048_saves_and_restores_cursor_without_alt_screen() {
+    let mut terminal = Terminal::new(2, 4);
+    terminal.process(b"ab\x1b[?1048h\x1b[2;4H\x1b[?1048lX");
+
+    assert_eq!(terminal.text(), ["abX ", "    "]);
+    assert_eq!(terminal.cursor().row, 0);
+    assert_eq!(terminal.cursor().col, 3);
+}
+
+#[test]
+fn dec_private_1048_does_not_switch_or_clear_screen() {
+    let mut terminal = Terminal::new(2, 4);
+    terminal.process(b"main\x1b[?1048h\x1b[2;1Hzz\x1b[?1048l");
+
+    assert_eq!(terminal.text(), ["main", "zz  "]);
+}
+
+#[test]
+fn dec_private_1047_switches_alt_screen_without_restoring_cursor() {
+    let mut terminal = Terminal::new(2, 4);
+    terminal.process(b"ab\x1b[?1047hxy\x1b[2;4H\x1b[?1047lZ");
+
+    assert_eq!(terminal.text(), ["ab  ", "   Z"]);
+    assert_eq!(terminal.cursor().row, 1);
+    assert_eq!(terminal.cursor().col, 3);
+}
+
+#[test]
+fn dec_private_1047_alt_screen_does_not_preserve_alt_content() {
+    let mut terminal = Terminal::new(2, 4);
+    terminal.process(b"main\x1b[?1047halt\x1b[?1047l");
+
+    assert_eq!(terminal.text(), ["main", "    "]);
 }
 
 #[test]

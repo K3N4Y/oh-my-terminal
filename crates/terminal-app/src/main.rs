@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 use terminal_app::config::Config;
 use terminal_app::geometry::{PaneRect, pane_content_rect, pane_terminal_size};
 use terminal_app::input::{
-    encode_bracketed_paste, encode_mouse_report, encode_named, encode_text_with_modifiers,
-    motion_report_button, mouse_button_with_mods, mouse_cell_position, read_clipboard,
-    should_report_mouse_input, write_clipboard,
+    encode_bracketed_paste, encode_mouse_report, encode_named_with_mode,
+    encode_text_with_modifiers, motion_report_button, mouse_button_with_mods, mouse_cell_position,
+    read_clipboard, should_report_mouse_input, write_clipboard,
 };
 use terminal_app::layout::{LayoutState, PaneId};
 use terminal_app::pane::Pane;
@@ -106,6 +106,15 @@ impl App {
     fn request_redraw(&self) {
         if let Some(window) = &self.window {
             window.request_redraw();
+        }
+    }
+
+    fn send_input_to_pane(&self, pane_index: usize, bytes: Vec<u8>) {
+        let Some(pane) = self.panes.get(pane_index) else {
+            return;
+        };
+        if let Err(error) = pane.runtime.send_input(bytes) {
+            tracing::warn!(pane_id = pane.id, %error, "failed to send input to pane");
         }
     }
 
@@ -467,7 +476,7 @@ impl App {
         } else {
             text.into_bytes()
         };
-        let _ = self.panes[pi].runtime.send_input(bytes);
+        self.send_input_to_pane(pi, bytes);
     }
 
     /// Handle pane-management keyboard shortcuts (Ctrl+Shift+...). Returns true if the key
@@ -648,20 +657,25 @@ impl ApplicationHandler for App {
 
                 match &event.logical_key {
                     Key::Named(named) => {
-                        let application_cursor = self.panes[ai]
-                            .terminal
-                            .lock()
-                            .unwrap()
-                            .application_cursor_mode();
-                        if let Some(bytes) =
-                            encode_named(*named, self.modifiers, application_cursor)
-                        {
-                            let _ = self.panes[ai].runtime.send_input(bytes);
+                        let (application_cursor, keyboard_mode) = {
+                            let terminal = self.panes[ai].terminal.lock().unwrap();
+                            (
+                                terminal.application_cursor_mode(),
+                                terminal.keyboard_encoding_mode(),
+                            )
+                        };
+                        if let Some(bytes) = encode_named_with_mode(
+                            *named,
+                            self.modifiers,
+                            application_cursor,
+                            keyboard_mode,
+                        ) {
+                            self.send_input_to_pane(ai, bytes);
                         }
                     }
                     Key::Character(text) => {
                         let bytes = encode_text_with_modifiers(text, self.modifiers);
-                        let _ = self.panes[ai].runtime.send_input(bytes);
+                        self.send_input_to_pane(ai, bytes);
                     }
                     _ => {}
                 }
@@ -818,7 +832,7 @@ impl ApplicationHandler for App {
                     let focus_active = self.panes[ai].terminal.lock().unwrap().focus_reporting();
                     if focus_active {
                         let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
-                        let _ = self.panes[ai].runtime.send_input(seq.to_vec());
+                        self.send_input_to_pane(ai, seq.to_vec());
                     }
                 }
             }
@@ -867,7 +881,7 @@ impl ApplicationHandler for App {
                     };
                     let encoded = mouse_button_with_mods(button, self.modifiers, true);
                     let seq = encode_mouse_report(sgr_mouse, encoded, col, row, false);
-                    let _ = self.panes[pi].runtime.send_input(seq);
+                    self.send_input_to_pane(pi, seq);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -954,7 +968,7 @@ impl ApplicationHandler for App {
                         let release = !pressed;
                         let encoded = mouse_button_with_mods(btn_num, self.modifiers, false);
                         let seq = encode_mouse_report(sgr_mouse, encoded, col, row, release);
-                        let _ = self.panes[pi].runtime.send_input(seq);
+                        self.send_input_to_pane(pi, seq);
                     }
                 }
                 if !pressed {
@@ -1029,7 +1043,7 @@ impl ApplicationHandler for App {
                         return;
                     };
                     let seq = encode_mouse_report(sgr_mouse, button, col, row, false);
-                    let _ = self.panes[pi].runtime.send_input(seq);
+                    self.send_input_to_pane(pi, seq);
                 }
             }
             _ => {}

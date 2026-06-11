@@ -123,7 +123,7 @@ fn shutdown_terminates_long_running_child_without_hanging() {
 }
 
 #[test]
-fn input_queue_returns_queue_full_when_capacity_exceeded() {
+fn try_send_input_returns_queue_full_when_capacity_exceeded() {
     let transport = ScriptedTransport::blocking();
     let terminal = Arc::new(Mutex::new(Terminal::new(24, 80)));
     let runtime = Runtime::start_for_test(
@@ -138,7 +138,7 @@ fn input_queue_returns_queue_full_when_capacity_exceeded() {
     std::thread::sleep(Duration::from_millis(50));
     let mut got_queue_full = false;
     for _ in 0..200 {
-        let result = runtime.send_input(b"overflow".to_vec());
+        let result = runtime.try_send_input(b"overflow".to_vec());
         if let Err(RuntimeError::QueueFull) = result {
             got_queue_full = true;
             break;
@@ -147,8 +147,85 @@ fn input_queue_returns_queue_full_when_capacity_exceeded() {
     }
     assert!(
         got_queue_full,
-        "expected QueueFull error when input capacity exceeded"
+        "expected QueueFull error from non-blocking input send when input capacity exceeded"
     );
+}
+
+#[test]
+fn send_input_waits_for_temporarily_backpressured_queue() {
+    struct TemporarilyBackpressuredTransport {
+        written: Arc<Mutex<Vec<Vec<u8>>>>,
+        first_write_delay: Duration,
+    }
+
+    impl Read for TemporarilyBackpressuredTransport {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "no data",
+            ))
+        }
+    }
+
+    impl Write for TemporarilyBackpressuredTransport {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let is_first_write = self.written.lock().unwrap().is_empty();
+            if is_first_write {
+                std::thread::sleep(self.first_write_delay);
+            }
+            self.written.lock().unwrap().push(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let transport = TemporarilyBackpressuredTransport {
+        written: Arc::clone(&written),
+        first_write_delay: Duration::from_millis(100),
+    };
+    let terminal = Arc::new(Mutex::new(Terminal::new(24, 80)));
+    let mut runtime = Runtime::start_for_test(
+        transport,
+        terminal,
+        RuntimeConfig {
+            output_capacity: 2,
+            input_capacity: 1,
+            read_buffer_size: 4096,
+        },
+    );
+
+    runtime.send_input(b"first".to_vec()).unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    runtime.send_input(b"second".to_vec()).unwrap();
+
+    let start = Instant::now();
+    runtime.send_input(b"third".to_vec()).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "send_input should wait for temporary capacity, not block indefinitely"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if written.lock().unwrap().len() >= 3 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for input writes"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        *written.lock().unwrap(),
+        vec![b"first".to_vec(), b"second".to_vec(), b"third".to_vec()]
+    );
+    runtime.shutdown().unwrap();
 }
 
 #[test]

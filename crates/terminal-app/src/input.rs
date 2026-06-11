@@ -1,4 +1,4 @@
-use terminal_core::MouseMode;
+use terminal_core::{KeyboardEncodingMode, MouseMode};
 use winit::keyboard::{ModifiersState, NamedKey};
 
 pub fn encode_text(text: &str) -> Vec<u8> {
@@ -131,6 +131,10 @@ fn csi_modified_u(code: u8, modifiers: ModifiersState) -> Vec<u8> {
     format!("\x1b[{code};{}u", modifier_param(modifiers)).into_bytes()
 }
 
+fn modify_other_keys_sequence(code: u8, modifiers: ModifiersState) -> Vec<u8> {
+    format!("\x1b[27;{};{code}~", modifier_param(modifiers)).into_bytes()
+}
+
 type KeySeqSet<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8], &'a [u8], &'a [u8]);
 
 fn encode_named_unmodified(key: NamedKey, application_cursor: bool) -> Option<Vec<u8>> {
@@ -167,10 +171,45 @@ fn encode_named_unmodified(key: NamedKey, application_cursor: bool) -> Option<Ve
     }
 }
 
-pub fn encode_named(
+fn alt_prefix(mut bytes: Vec<u8>, modifiers: ModifiersState) -> Vec<u8> {
+    if modifiers.contains(ModifiersState::ALT) {
+        let mut prefixed = vec![0x1b];
+        prefixed.append(&mut bytes);
+        prefixed
+    } else {
+        bytes
+    }
+}
+
+fn encode_legacy_modified_named(key: NamedKey, mods: ModifiersState) -> Option<Vec<u8>> {
+    match key {
+        NamedKey::Enter => Some(alt_prefix(b"\r".to_vec(), mods)),
+        NamedKey::Backspace => {
+            let byte = if mods.contains(ModifiersState::CONTROL) {
+                b'\x08'
+            } else {
+                b'\x7f'
+            };
+            Some(alt_prefix(vec![byte], mods))
+        }
+        NamedKey::Tab if mods.contains(ModifiersState::SHIFT) => {
+            Some(alt_prefix(b"\x1b[Z".to_vec(), mods))
+        }
+        NamedKey::Tab => Some(alt_prefix(b"\t".to_vec(), mods)),
+        NamedKey::Space if mods.contains(ModifiersState::CONTROL) => {
+            Some(alt_prefix(vec![0x00], mods))
+        }
+        NamedKey::Space => Some(alt_prefix(b" ".to_vec(), mods)),
+        NamedKey::Escape => Some(alt_prefix(b"\x1b".to_vec(), mods)),
+        _ => None,
+    }
+}
+
+pub fn encode_named_with_mode(
     key: NamedKey,
     modifiers: ModifiersState,
     application_cursor: bool,
+    keyboard_mode: KeyboardEncodingMode,
 ) -> Option<Vec<u8>> {
     let mods = encoding_modifiers(modifiers);
     if mods.is_empty() {
@@ -178,12 +217,42 @@ pub fn encode_named(
     }
 
     match key {
-        NamedKey::Enter => Some(csi_modified_u(13, mods)),
-        NamedKey::Backspace => Some(csi_modified_u(127, mods)),
-        NamedKey::Tab => Some(csi_modified_u(9, mods)),
+        NamedKey::Enter if keyboard_mode == KeyboardEncodingMode::CsiU => {
+            Some(csi_modified_u(13, mods))
+        }
+        NamedKey::Enter if keyboard_mode == KeyboardEncodingMode::ModifyOtherKeys => {
+            Some(modify_other_keys_sequence(13, mods))
+        }
+        NamedKey::Backspace if keyboard_mode == KeyboardEncodingMode::CsiU => {
+            Some(csi_modified_u(127, mods))
+        }
+        NamedKey::Backspace if keyboard_mode == KeyboardEncodingMode::ModifyOtherKeys => {
+            Some(modify_other_keys_sequence(127, mods))
+        }
+        NamedKey::Tab if keyboard_mode == KeyboardEncodingMode::CsiU => {
+            Some(csi_modified_u(9, mods))
+        }
+        NamedKey::Tab if keyboard_mode == KeyboardEncodingMode::ModifyOtherKeys => {
+            Some(modify_other_keys_sequence(9, mods))
+        }
         NamedKey::Space if mods == ModifiersState::CONTROL => Some(vec![0x00]),
-        NamedKey::Space => Some(csi_modified_u(32, mods)),
-        NamedKey::Escape => Some(csi_modified_u(27, mods)),
+        NamedKey::Space if keyboard_mode == KeyboardEncodingMode::CsiU => {
+            Some(csi_modified_u(32, mods))
+        }
+        NamedKey::Space if keyboard_mode == KeyboardEncodingMode::ModifyOtherKeys => {
+            Some(modify_other_keys_sequence(32, mods))
+        }
+        NamedKey::Escape if keyboard_mode == KeyboardEncodingMode::CsiU => {
+            Some(csi_modified_u(27, mods))
+        }
+        NamedKey::Escape if keyboard_mode == KeyboardEncodingMode::ModifyOtherKeys => {
+            Some(modify_other_keys_sequence(27, mods))
+        }
+        NamedKey::Enter
+        | NamedKey::Backspace
+        | NamedKey::Tab
+        | NamedKey::Space
+        | NamedKey::Escape => encode_legacy_modified_named(key, mods),
         NamedKey::ArrowUp => Some(csi_modified_letter(b'A', mods)),
         NamedKey::ArrowDown => Some(csi_modified_letter(b'B', mods)),
         NamedKey::ArrowRight => Some(csi_modified_letter(b'C', mods)),
@@ -196,6 +265,19 @@ pub fn encode_named(
         NamedKey::Insert => Some(csi_modified_tilde(2, mods)),
         _ => None,
     }
+}
+
+pub fn encode_named(
+    key: NamedKey,
+    modifiers: ModifiersState,
+    application_cursor: bool,
+) -> Option<Vec<u8>> {
+    encode_named_with_mode(
+        key,
+        modifiers,
+        application_cursor,
+        KeyboardEncodingMode::Legacy,
+    )
 }
 
 pub fn encode_text_with_modifiers(text: &str, modifiers: ModifiersState) -> Vec<u8> {

@@ -1,5 +1,6 @@
 use terminal_app::geometry::terminal_size;
 use terminal_app::input::*;
+use terminal_core::KeyboardEncodingMode;
 use terminal_font::FontMetrics;
 use terminal_pty::PtySize;
 use winit::dpi::PhysicalSize;
@@ -221,18 +222,69 @@ fn encodes_nothing_for_unsupported_key() {
 }
 
 #[test]
-fn encodes_shift_enter() {
+fn default_modified_enter_uses_legacy_encoding_instead_of_unnegotiated_csi_u() {
     assert_eq!(
         encode_named(NamedKey::Enter, ModifiersState::SHIFT, false),
-        Some(b"\x1b[13;2u".to_vec())
+        Some(b"\r".to_vec())
     );
 }
 
 #[test]
-fn encodes_ctrl_backspace() {
+fn default_modified_backspace_uses_legacy_encoding_instead_of_unnegotiated_csi_u() {
     assert_eq!(
         encode_named(NamedKey::Backspace, ModifiersState::CONTROL, false),
+        Some(b"\x08".to_vec())
+    );
+}
+
+#[test]
+fn default_alt_enter_uses_escape_prefixed_legacy_encoding() {
+    assert_eq!(
+        encode_named(NamedKey::Enter, ModifiersState::ALT, false),
+        Some(b"\x1b\r".to_vec())
+    );
+}
+
+#[test]
+fn negotiated_csi_u_mode_encodes_modified_enter_and_backspace() {
+    assert_eq!(
+        encode_named_with_mode(
+            NamedKey::Enter,
+            ModifiersState::SHIFT,
+            false,
+            KeyboardEncodingMode::CsiU,
+        ),
+        Some(b"\x1b[13;2u".to_vec())
+    );
+    assert_eq!(
+        encode_named_with_mode(
+            NamedKey::Backspace,
+            ModifiersState::CONTROL,
+            false,
+            KeyboardEncodingMode::CsiU,
+        ),
         Some(b"\x1b[127;5u".to_vec())
+    );
+}
+
+#[test]
+fn modify_other_keys_mode_encodes_modified_enter_with_xterm_sequence() {
+    assert_eq!(
+        encode_named_with_mode(
+            NamedKey::Enter,
+            ModifiersState::SHIFT,
+            false,
+            KeyboardEncodingMode::ModifyOtherKeys,
+        ),
+        Some(b"\x1b[27;2;13~".to_vec())
+    );
+}
+
+#[test]
+fn default_shift_tab_uses_legacy_backtab_sequence() {
+    assert_eq!(
+        encode_named(NamedKey::Tab, ModifiersState::SHIFT, false),
+        Some(b"\x1b[Z".to_vec())
     );
 }
 

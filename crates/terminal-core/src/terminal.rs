@@ -12,6 +12,14 @@ pub enum MouseMode {
     AnyEvent,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyboardEncodingMode {
+    #[default]
+    Legacy,
+    CsiU,
+    ModifyOtherKeys,
+}
+
 /// A side-effect requested by the running program that the host application (window,
 /// OS clipboard, …) must carry out. Parsed out of OSC sequences and drained by the
 /// runtime via [`Terminal::take_events`]. These are distinct from `pending_responses`,
@@ -79,6 +87,7 @@ pub struct Terminal {
     escape_buffer: Vec<u8>,
     discarding_oversized_escape: Option<OversizedEscape>,
     pending_wrap: bool,
+    autowrap: bool,
     alt_screen: Option<Screen>,
     alt_saved_cursor: Option<Cursor>,
     alt_origin_mode: Option<bool>,
@@ -92,6 +101,9 @@ pub struct Terminal {
     mouse_mode: MouseMode,
     sgr_mouse: bool,
     focus_reporting: bool,
+    keyboard_enhancement_flags: u8,
+    keyboard_enhancement_stack: Vec<u8>,
+    modify_other_keys: bool,
 }
 
 impl Terminal {
@@ -110,6 +122,7 @@ impl Terminal {
             escape_buffer: Vec::new(),
             discarding_oversized_escape: None,
             pending_wrap: false,
+            autowrap: true,
             alt_screen: None,
             alt_saved_cursor: None,
             alt_origin_mode: None,
@@ -123,6 +136,9 @@ impl Terminal {
             mouse_mode: MouseMode::None,
             sgr_mouse: false,
             focus_reporting: false,
+            keyboard_enhancement_flags: 0,
+            keyboard_enhancement_stack: Vec::new(),
+            modify_other_keys: false,
         }
     }
 
@@ -636,6 +652,16 @@ impl Terminal {
         self.application_cursor_mode
     }
 
+    pub fn keyboard_encoding_mode(&self) -> KeyboardEncodingMode {
+        if self.keyboard_enhancement_flags != 0 {
+            KeyboardEncodingMode::CsiU
+        } else if self.modify_other_keys {
+            KeyboardEncodingMode::ModifyOtherKeys
+        } else {
+            KeyboardEncodingMode::Legacy
+        }
+    }
+
     pub fn text(&self) -> Vec<String> {
         let mut result = Vec::with_capacity(self.screen.grid.rows());
         for r in 0..self.screen.grid.rows() {
@@ -677,8 +703,12 @@ impl Terminal {
             return;
         }
         if width == 2 && self.cursor.col + 1 >= cols {
-            self.pending_wrap = true;
-            self.wrap_if_needed();
+            if self.autowrap {
+                self.pending_wrap = true;
+                self.wrap_if_needed();
+            } else {
+                return;
+            }
         }
 
         let row = self.cursor.row;
@@ -708,7 +738,7 @@ impl Terminal {
 
         if self.cursor.col + width < cols {
             self.cursor.col += width;
-        } else {
+        } else if self.autowrap {
             self.pending_wrap = true;
         }
     }
@@ -793,6 +823,7 @@ impl Terminal {
             current_style: &mut self.current_style,
             current_style_id: &mut self.current_style_id,
             pending_wrap: &mut self.pending_wrap,
+            autowrap: &mut self.autowrap,
             alt_screen: &mut self.alt_screen,
             alt_saved_cursor: &mut self.alt_saved_cursor,
             alt_origin_mode: &mut self.alt_origin_mode,
@@ -810,6 +841,9 @@ impl Terminal {
             mouse_mode: &mut self.mouse_mode,
             sgr_mouse: &mut self.sgr_mouse,
             focus_reporting: &mut self.focus_reporting,
+            keyboard_enhancement_flags: &mut self.keyboard_enhancement_flags,
+            keyboard_enhancement_stack: &mut self.keyboard_enhancement_stack,
+            modify_other_keys: &mut self.modify_other_keys,
         };
         self.parser.advance(&mut performer, bytes);
     }
@@ -1086,6 +1120,7 @@ struct Performer<'a> {
     current_style: &'a mut Style,
     current_style_id: &'a mut u16,
     pending_wrap: &'a mut bool,
+    autowrap: &'a mut bool,
     alt_screen: &'a mut Option<Screen>,
     alt_saved_cursor: &'a mut Option<Cursor>,
     alt_origin_mode: &'a mut Option<bool>,
@@ -1103,6 +1138,9 @@ struct Performer<'a> {
     mouse_mode: &'a mut MouseMode,
     sgr_mouse: &'a mut bool,
     focus_reporting: &'a mut bool,
+    keyboard_enhancement_flags: &'a mut u8,
+    keyboard_enhancement_stack: &'a mut Vec<u8>,
+    modify_other_keys: &'a mut bool,
 }
 
 fn push_response(buf: &mut Vec<u8>, response: &[u8]) {
@@ -1139,8 +1177,12 @@ impl Performer<'_> {
             return;
         }
         if width == 2 && self.cursor.col + 1 >= cols {
-            *self.pending_wrap = true;
-            self.wrap_if_needed();
+            if *self.autowrap {
+                *self.pending_wrap = true;
+                self.wrap_if_needed();
+            } else {
+                return;
+            }
         }
 
         let row = self.cursor.row;
@@ -1170,7 +1212,7 @@ impl Performer<'_> {
 
         if self.cursor.col + width < cols {
             self.cursor.col += width;
-        } else {
+        } else if *self.autowrap {
             *self.pending_wrap = true;
         }
     }
@@ -1209,6 +1251,7 @@ impl Performer<'_> {
         *self.current_style = Style::default();
         *self.current_style_id = 0;
         *self.pending_wrap = false;
+        *self.autowrap = true;
         *self.alt_screen = None;
         *self.alt_saved_cursor = None;
         *self.alt_origin_mode = None;
@@ -1222,6 +1265,9 @@ impl Performer<'_> {
         *self.mouse_mode = MouseMode::None;
         *self.sgr_mouse = false;
         *self.focus_reporting = false;
+        *self.keyboard_enhancement_flags = 0;
+        self.keyboard_enhancement_stack.clear();
+        *self.modify_other_keys = false;
         // RIS returns to power-on state, so drop the tracked title/cwd. Already-queued
         // host events (pending_events) are left intact — they were requested before the
         // reset and dropping them would surprise the program.
@@ -1229,13 +1275,40 @@ impl Performer<'_> {
         *self.working_directory = None;
     }
 
+    fn save_cursor_state(&mut self) {
+        *self.saved_cursor = self.cursor.clone();
+    }
+
+    fn restore_cursor_state(&mut self) {
+        self.cursor.row = self.saved_cursor.row.min(self.screen.grid.rows() - 1);
+        self.cursor.col = self.saved_cursor.col.min(self.screen.grid.cols() - 1);
+        self.cursor.visible = self.saved_cursor.visible;
+        self.cursor.shape = self.saved_cursor.shape;
+        self.cursor.blink = self.saved_cursor.blink;
+        *self.pending_wrap = false;
+    }
+
     fn enter_alternate_screen(&mut self) {
+        self.enter_alternate_screen_impl(true);
+    }
+
+    fn enter_alternate_screen_without_cursor_save(&mut self) {
+        self.enter_alternate_screen_impl(false);
+    }
+
+    fn enter_alternate_screen_impl(&mut self, save_cursor: bool) {
         if self.alt_screen.is_some() {
             return;
         }
-        *self.alt_saved_cursor = Some(self.cursor.clone());
-        *self.alt_origin_mode = Some(*self.origin_mode);
-        *self.alt_application_cursor_mode = Some(*self.application_cursor_mode);
+        if save_cursor {
+            *self.alt_saved_cursor = Some(self.cursor.clone());
+            *self.alt_origin_mode = Some(*self.origin_mode);
+            *self.alt_application_cursor_mode = Some(*self.application_cursor_mode);
+        } else {
+            *self.alt_saved_cursor = None;
+            *self.alt_origin_mode = None;
+            *self.alt_application_cursor_mode = None;
+        }
         let rows = self.screen.grid.rows();
         let cols = self.screen.grid.cols();
         let mut fresh = Screen::new(rows, cols);
@@ -1255,6 +1328,14 @@ impl Performer<'_> {
     }
 
     fn leave_alternate_screen(&mut self) {
+        self.leave_alternate_screen_impl(true);
+    }
+
+    fn leave_alternate_screen_without_cursor_restore(&mut self) {
+        self.leave_alternate_screen_impl(false);
+    }
+
+    fn leave_alternate_screen_impl(&mut self, restore_cursor: bool) {
         if let Some(alt) = self.alt_screen.take() {
             self.screen.release_all_cells();
             *self.screen = alt;
@@ -1262,15 +1343,24 @@ impl Performer<'_> {
                 .screen
                 .styles
                 .lookup_or_insert(self.current_style.clone());
-            if let Some(saved) = self.alt_saved_cursor.take() {
-                *self.cursor = saved;
+            if restore_cursor {
+                if let Some(saved) = self.alt_saved_cursor.take() {
+                    *self.cursor = saved;
+                }
+                if let Some(saved) = self.alt_origin_mode.take() {
+                    *self.origin_mode = saved;
+                }
+                if let Some(saved) = self.alt_application_cursor_mode.take() {
+                    *self.application_cursor_mode = saved;
+                }
+            } else {
+                self.alt_saved_cursor.take();
+                self.alt_origin_mode.take();
+                self.alt_application_cursor_mode.take();
+                self.cursor.row = self.cursor.row.min(self.screen.grid.rows() - 1);
+                self.cursor.col = self.cursor.col.min(self.screen.grid.cols() - 1);
             }
-            if let Some(saved) = self.alt_origin_mode.take() {
-                *self.origin_mode = saved;
-            }
-            if let Some(saved) = self.alt_application_cursor_mode.take() {
-                *self.application_cursor_mode = saved;
-            }
+            *self.pending_wrap = false;
         }
     }
 
@@ -1284,6 +1374,7 @@ impl Performer<'_> {
                     self.cursor.col = 0;
                 }
             }
+            7 => *self.autowrap = enabled,
             12 => self.cursor.blink = enabled,
             25 => self.cursor.visible = enabled,
             1000 if enabled => {
@@ -1306,6 +1397,10 @@ impl Performer<'_> {
             }
             1004 => *self.focus_reporting = enabled,
             1006 => *self.sgr_mouse = enabled,
+            1047 if enabled => self.enter_alternate_screen_without_cursor_save(),
+            1047 => self.leave_alternate_screen_without_cursor_restore(),
+            1048 if enabled => self.save_cursor_state(),
+            1048 => self.restore_cursor_state(),
             1049 if enabled => self.enter_alternate_screen(),
             1049 => self.leave_alternate_screen(),
             2004 => *self.bracketed_paste = enabled,
@@ -1318,6 +1413,7 @@ impl Performer<'_> {
         let value = match mode {
             1 if *self.application_cursor_mode => 1,
             6 if *self.origin_mode => 1,
+            7 if *self.autowrap => 1,
             25 if self.cursor.visible => 1,
             1000 if *self.mouse_mode == MouseMode::Normal => 1,
             1002 if *self.mouse_mode == MouseMode::ButtonEvent => 1,
@@ -1333,6 +1429,75 @@ impl Performer<'_> {
             self.pending_responses,
             format!("\x1b[?{mode};{value}$y").as_bytes(),
         );
+    }
+
+    fn set_keyboard_enhancement_flags(&mut self, flags: u16, mode: u16) {
+        let flags = (flags & 0xff) as u8;
+        match mode {
+            2 => *self.keyboard_enhancement_flags |= flags,
+            3 => *self.keyboard_enhancement_flags &= !flags,
+            _ => *self.keyboard_enhancement_flags = flags,
+        }
+    }
+
+    fn push_keyboard_enhancement_flags(&mut self, flags: u16) {
+        const MAX_KEYBOARD_STACK_DEPTH: usize = 32;
+        if self.keyboard_enhancement_stack.len() == MAX_KEYBOARD_STACK_DEPTH {
+            self.keyboard_enhancement_stack.remove(0);
+        }
+        self.keyboard_enhancement_stack
+            .push(*self.keyboard_enhancement_flags);
+        *self.keyboard_enhancement_flags = (flags & 0xff) as u8;
+    }
+
+    fn pop_keyboard_enhancement_flags(&mut self, count: u16) {
+        let count = count.max(1) as usize;
+        let mut restored = None;
+        for _ in 0..count {
+            restored = self.keyboard_enhancement_stack.pop();
+            if restored.is_none() {
+                break;
+            }
+        }
+        *self.keyboard_enhancement_flags = restored.unwrap_or(0);
+    }
+
+    fn handle_keyboard_protocol(
+        &mut self,
+        params: &[u16],
+        intermediates: &[u8],
+        action: char,
+    ) -> bool {
+        match (intermediates, action) {
+            (b"=", 'u') => {
+                let flags = params.first().copied().unwrap_or(0);
+                let mode = params.get(1).copied().unwrap_or(1);
+                self.set_keyboard_enhancement_flags(flags, mode);
+                true
+            }
+            (b">", 'u') => {
+                let flags = params.first().copied().unwrap_or(0);
+                self.push_keyboard_enhancement_flags(flags);
+                true
+            }
+            (b"<", 'u') => {
+                let count = params.first().copied().unwrap_or(1);
+                self.pop_keyboard_enhancement_flags(count);
+                true
+            }
+            (b"?", 'u') => {
+                push_response(
+                    self.pending_responses,
+                    format!("\x1b[?{}u", *self.keyboard_enhancement_flags).as_bytes(),
+                );
+                true
+            }
+            (b">", 'm') if params.first() == Some(&4) => {
+                *self.modify_other_keys = params.get(1).copied().unwrap_or(0) != 0;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn handle_query(&mut self, params: &[u16], intermediates: &[u8], action: char) {
@@ -1411,6 +1576,10 @@ impl vte::Perform for Performer<'_> {
     ) {
         *self.pending_wrap = false;
         let params: Vec<u16> = params.iter().flat_map(|sub| sub.iter().copied()).collect();
+        if self.handle_keyboard_protocol(&params, intermediates, action) {
+            return;
+        }
+
         if intermediates == b"?" {
             match action {
                 'h' => {

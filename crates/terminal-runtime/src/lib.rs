@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 
+const DEFAULT_INPUT_SEND_TIMEOUT: Duration = Duration::from_millis(250);
+
 #[cfg(target_os = "linux")]
 use terminal_pty::{PtyChild, PtySession};
 
@@ -341,6 +343,22 @@ impl Runtime {
     }
 
     pub fn send_input(&self, bytes: Vec<u8>) -> Result<(), RuntimeError> {
+        self.send_input_timeout(bytes, DEFAULT_INPUT_SEND_TIMEOUT)
+    }
+
+    pub fn send_input_timeout(
+        &self,
+        bytes: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<(), RuntimeError> {
+        let tx = self.input_tx.as_ref().ok_or(RuntimeError::ChannelClosed)?;
+        tx.send_timeout(bytes, timeout).map_err(|e| match e {
+            crossbeam_channel::SendTimeoutError::Timeout(_) => RuntimeError::QueueFull,
+            crossbeam_channel::SendTimeoutError::Disconnected(_) => RuntimeError::ChannelClosed,
+        })
+    }
+
+    pub fn try_send_input(&self, bytes: Vec<u8>) -> Result<(), RuntimeError> {
         let tx = self.input_tx.as_ref().ok_or(RuntimeError::ChannelClosed)?;
         tx.try_send(bytes).map_err(|e| match e {
             crossbeam_channel::TrySendError::Full(_) => RuntimeError::QueueFull,

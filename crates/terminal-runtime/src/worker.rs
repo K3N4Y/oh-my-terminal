@@ -2,12 +2,15 @@ use std::io::{Read, Write};
 use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use terminal_core::Terminal;
 
 use crate::{PtyTransport, RuntimeConfig, RuntimeEvent};
+
+const RESPONSE_SEND_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const RESPONSE_SEND_MAX_WAIT: Duration = Duration::from_millis(500);
 
 pub(crate) struct SharedTransport<T>(pub(crate) Arc<Mutex<T>>);
 
@@ -136,8 +139,10 @@ fn reader_loop<T: PtyTransport>(
                     let events = term.take_events();
                     let should_redraw = term.take_redraw_request();
                     drop(term);
-                    if !responses.is_empty() {
-                        let _ = input_tx.try_send(responses);
+                    if !responses.is_empty()
+                        && !send_terminal_response(&input_tx, &shutdown_rx, responses)
+                    {
+                        break;
                     }
                     // Enqueue the redraw signal before the host events so a burst of OSC
                     // events can't starve it out of the bounded channel and freeze the view.
@@ -180,8 +185,10 @@ fn reader_loop<T: PtyTransport>(
                 let events = term.take_events();
                 let should_redraw = term.take_redraw_request();
                 drop(term);
-                if !responses.is_empty() {
-                    let _ = input_tx.try_send(responses);
+                if !responses.is_empty()
+                    && !send_terminal_response(&input_tx, &shutdown_rx, responses)
+                {
+                    break;
                 }
                 // Enqueue the redraw signal before the host events so a burst of OSC
                 // events can't starve it out of the bounded channel and freeze the view.
@@ -193,6 +200,26 @@ fn reader_loop<T: PtyTransport>(
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(_) => break,
+        }
+    }
+}
+
+fn send_terminal_response(
+    input_tx: &Sender<Vec<u8>>,
+    shutdown_rx: &Receiver<()>,
+    mut response: Vec<u8>,
+) -> bool {
+    let deadline = Instant::now() + RESPONSE_SEND_MAX_WAIT;
+    loop {
+        match input_tx.send_timeout(response, RESPONSE_SEND_RETRY_INTERVAL) {
+            Ok(()) => return true,
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+            Err(crossbeam_channel::SendTimeoutError::Timeout(returned_response)) => {
+                if shutdown_rx.try_recv().is_ok() || Instant::now() >= deadline {
+                    return false;
+                }
+                response = returned_response;
+            }
         }
     }
 }
@@ -252,5 +279,105 @@ fn writer_loop<T: Write>(mut transport: T, input_rx: Receiver<Vec<u8>>) {
         if transport.write_all(&bytes).is_err() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crossbeam_channel::bounded;
+    use terminal_core::Terminal;
+
+    use super::reader_loop;
+    use crate::{PtyTransport, RuntimeConfig};
+
+    struct ScriptedReadTransport {
+        chunks: VecDeque<Vec<u8>>,
+    }
+
+    impl ScriptedReadTransport {
+        fn new(chunks: Vec<Vec<u8>>) -> Self {
+            Self {
+                chunks: chunks.into(),
+            }
+        }
+    }
+
+    impl Read for ScriptedReadTransport {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(chunk) = self.chunks.pop_front() {
+                let len = chunk.len().min(buf.len());
+                buf[..len].copy_from_slice(&chunk[..len]);
+                if len < chunk.len() {
+                    self.chunks.push_front(chunk[len..].to_vec());
+                }
+                return Ok(len);
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "no data",
+            ))
+        }
+    }
+
+    impl Write for ScriptedReadTransport {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl PtyTransport for ScriptedReadTransport {
+        fn try_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.read(buf)
+        }
+
+        fn mark_shutdown(&self) {}
+
+        #[cfg(target_os = "linux")]
+        fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            -1
+        }
+    }
+
+    #[test]
+    fn terminal_generated_responses_wait_for_temporarily_full_input_queue() {
+        let terminal = Arc::new(Mutex::new(Terminal::new(24, 80)));
+        let (event_tx, _event_rx) = bounded(RuntimeConfig::default().output_capacity);
+        let (input_tx, input_rx) = bounded(1);
+        let (shutdown_tx, shutdown_rx) = bounded(1);
+        input_tx.send(b"queued user input".to_vec()).unwrap();
+
+        let reader = std::thread::spawn({
+            let terminal = Arc::clone(&terminal);
+            move || {
+                reader_loop(
+                    ScriptedReadTransport::new(vec![b"\x1b[5n".to_vec()]),
+                    terminal,
+                    event_tx,
+                    input_tx,
+                    shutdown_rx,
+                    4096,
+                    #[cfg(target_os = "linux")]
+                    None,
+                );
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(input_rx.recv().unwrap(), b"queued user input".to_vec());
+        let response = input_rx.recv_timeout(Duration::from_millis(500));
+
+        let _ = shutdown_tx.try_send(());
+        reader.join().unwrap();
+
+        assert_eq!(response.unwrap(), b"\x1b[0n".to_vec());
     }
 }
