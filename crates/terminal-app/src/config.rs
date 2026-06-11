@@ -28,7 +28,7 @@ pub struct PaneChromeConfig {
 
 impl Config {
     /// Load config from `~/.config/oh-my-terminal/config.toml`.
-    /// Falls back to Nord + Iosevka 14pt if the file is missing or malformed.
+    /// Falls back to Nord + JetBrains Mono 14pt if the file is missing or malformed.
     pub fn load() -> Self {
         let path = config_path();
         match std::fs::read_to_string(&path) {
@@ -54,7 +54,7 @@ impl Config {
             .and_then(|f| f.get("family"))
             .and_then(|v| v.as_str())
             .or_else(|| parsed.get("font-family").and_then(|v| v.as_str()))
-            .unwrap_or("Iosevka")
+            .unwrap_or("JetBrains Mono")
             .to_string();
 
         let font_size = parsed
@@ -206,7 +206,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             palette: TerminalPalette::nord(),
-            font_family: "Iosevka".to_string(),
+            font_family: "JetBrains Mono".to_string(),
             font_size: 14.0,
             window: WindowChromeConfig::default(),
             panes: PaneChromeConfig::default(),
@@ -296,7 +296,7 @@ mod tests {
     #[test]
     fn defaults_without_file() {
         let config = Config::default();
-        assert_eq!(config.font_family, "Iosevka");
+        assert_eq!(config.font_family, "JetBrains Mono");
         assert_eq!(config.font_size, 14.0);
         assert_eq!(config.palette.foreground, hex_str_to_rgba("#D8DEE9"));
         assert_eq!(config.palette.background, hex_str_to_rgba("#2E3440"));
@@ -465,6 +465,6 @@ focused_alpha = 1.2
     #[test]
     fn malformed_toml_falls_back() {
         let config = Config::parse("this is not toml {{{");
-        assert_eq!(config.font_family, "Iosevka");
+        assert_eq!(config.font_family, "JetBrains Mono");
     }
 }
