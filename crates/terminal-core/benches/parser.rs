@@ -38,6 +38,50 @@ fn colored_text_fixture() -> Vec<u8> {
     out
 }
 
+/// ~512 KiB dominated by CSI escape sequences: cursor-positioning (`\x1b[row;colH`) and
+/// 256-color SGR (`\x1b[38;5;Nm` / `\x1b[0m`) interleaved with short ASCII text runs.
+/// Represents TUI apps (vim, htop, ncurses) whose output is mostly control sequences.
+fn csi_heavy_fixture() -> Vec<u8> {
+    let mut out = Vec::with_capacity(512 * 1024 + 64);
+    let mut n = 0u8;
+    let mut row = 1u8;
+    let mut col = 1u8;
+    while out.len() < 512 * 1024 {
+        // cursor position
+        out.extend_from_slice(b"\x1b[");
+        out.extend_from_slice(row.to_string().as_bytes());
+        out.push(b';');
+        out.extend_from_slice(col.to_string().as_bytes());
+        out.push(b'H');
+        // 256-color foreground SGR
+        out.extend_from_slice(b"\x1b[38;5;");
+        out.extend_from_slice(n.to_string().as_bytes());
+        out.push(b'm');
+        // short text payload
+        out.extend_from_slice(b"hi");
+        // SGR reset
+        out.extend_from_slice(b"\x1b[0m");
+        n = n.wrapping_add(1);
+        col = (col % 120) + 1;
+        if col == 1 {
+            row = (row % 40) + 1;
+        }
+    }
+    out
+}
+
+/// ~512 KiB of multibyte UTF-8 text (CJK characters and emoji) with newlines.
+/// Represents the multibyte decode path seen when streaming CJK or emoji-heavy output.
+fn utf8_heavy_fixture() -> Vec<u8> {
+    const LINE: &str = "日本語中文한국어 🚀🎉✨🔥💡 العربية 日本語中文한국어 🌍🦀🎯\n";
+    let line_bytes = LINE.as_bytes();
+    let mut out = Vec::with_capacity(512 * 1024 + line_bytes.len());
+    while out.len() < 512 * 1024 {
+        out.extend_from_slice(line_bytes);
+    }
+    out
+}
+
 fn throughput(c: &mut Criterion) {
     let mut group = c.benchmark_group("throughput");
 
@@ -57,6 +101,26 @@ fn throughput(c: &mut Criterion) {
         b.iter_batched_ref(
             || Terminal::new(40, 120),
             |terminal| terminal.process(std::hint::black_box(&colored)),
+            BatchSize::SmallInput,
+        );
+    });
+
+    let csi = csi_heavy_fixture();
+    group.throughput(Throughput::Bytes(csi.len() as u64));
+    group.bench_function("csi_heavy", |b| {
+        b.iter_batched_ref(
+            || Terminal::new(40, 120),
+            |terminal| terminal.process(std::hint::black_box(&csi)),
+            BatchSize::SmallInput,
+        );
+    });
+
+    let utf8 = utf8_heavy_fixture();
+    group.throughput(Throughput::Bytes(utf8.len() as u64));
+    group.bench_function("utf8_heavy", |b| {
+        b.iter_batched_ref(
+            || Terminal::new(40, 120),
+            |terminal| terminal.process(std::hint::black_box(&utf8)),
             BatchSize::SmallInput,
         );
     });
