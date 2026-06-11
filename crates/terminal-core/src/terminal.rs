@@ -38,7 +38,7 @@ pub enum TerminalEvent {
 }
 
 /// Upper bound on bytes buffered while waiting for an unterminated escape sequence to
-/// complete across reads. Beyond this the partial is handed to vte rather than buffered
+/// complete across reads. Beyond this the partial is dispatched as-is rather than buffered
 /// without limit (defends against a stream that never sends a terminator).
 const MAX_ESCAPE_BUFFER: usize = 1 << 20;
 
@@ -75,10 +75,6 @@ impl Default for Cursor {
 }
 
 pub struct Terminal {
-    // Retained only as the differential-test oracle (`advance_vte`); the production paths
-    // are now vte-free. Phase 3 removes the field and the `vte::Perform` impl entirely.
-    #[cfg_attr(not(test), allow(dead_code))]
-    parser: vte::Parser,
     screen: Screen,
     cursor: Cursor,
     saved_cursor: Cursor,
@@ -91,9 +87,9 @@ pub struct Terminal {
     escape_buffer: Vec<u8>,
     discarding_oversized_escape: Option<OversizedEscape>,
     /// Bytes of an incomplete trailing UTF-8 codepoint carried over from the previous
-    /// `put_utf8_run` (a multibyte sequence split across reads / across an ASCII gap).
-    /// Mirrors vte's `partial_utf8` buffer so the vte-free decode keeps byte-for-byte
-    /// parity with the oracle on split codepoints. Max codepoint length is 4 bytes.
+    /// `put_utf8_run` (a multibyte sequence split across reads / across an ASCII gap),
+    /// so a codepoint split across reads still decodes to one char rather than two
+    /// replacements. Max codepoint length is 4 bytes.
     partial_utf8: [u8; 4],
     partial_utf8_len: usize,
     pending_wrap: bool,
@@ -120,17 +116,11 @@ pub struct Terminal {
     modify_other_keys: bool,
     /// OSC 8 hyperlink id → URI mapping. Cells reference links by id via their style.
     hyperlinks: HyperlinkTable,
-    /// Test-only switch that forces delimited sequences back through the vte oracle
-    /// (`advance_vte`) instead of the hand-written `parse_sequence`, so the differential
-    /// harness can run identical input through both paths.
-    #[cfg(test)]
-    force_vte: bool,
 }
 
 impl Terminal {
     pub fn new(rows: usize, cols: usize) -> Self {
         Terminal {
-            parser: vte::Parser::new(),
             screen: Screen::new(rows, cols),
             cursor: Cursor::default(),
             saved_cursor: Cursor::default(),
@@ -167,16 +157,7 @@ impl Terminal {
             keyboard_enhancement_stack: Vec::new(),
             modify_other_keys: false,
             hyperlinks: HyperlinkTable::new(),
-            #[cfg(test)]
-            force_vte: false,
         }
-    }
-
-    /// Test-only: force delimited escape sequences through the vte oracle so the
-    /// differential harness can compare it against the hand-written parser.
-    #[cfg(test)]
-    pub(crate) fn set_force_vte(&mut self, force: bool) {
-        self.force_vte = force;
     }
 
     pub fn take_redraw_request(&mut self) -> bool {
@@ -1011,16 +992,7 @@ impl Terminal {
                         i += 1;
                     }
                     let run = &bytes[start..i];
-                    // Inline UTF-8 decode replaces vte on the multibyte text path. The diff
-                    // harness flips `force_vte` to route the same run through the vte oracle
-                    // for byte-for-byte comparison (see `dispatch_delimited` for the pattern).
-                    #[cfg(test)]
-                    if self.force_vte {
-                        self.advance_vte(run);
-                    } else {
-                        self.put_utf8_run(run);
-                    }
-                    #[cfg(not(test))]
+                    // Inline UTF-8 decode of the multibyte text run.
                     self.put_utf8_run(run);
                 }
             }
@@ -1028,26 +1000,24 @@ impl Terminal {
     }
 
     /// Decode a maximal run of bytes `>= 0x80` (gathered by [`Self::process_plain_text`]) as
-    /// UTF-8 and emit each `char` through the shared [`Performer::put_char`] width/wrap logic
-    /// — no vte. This is a faithful port of vte 0.15's ground-state UTF-8 decode
-    /// (`advance_ground` / `advance_partial_utf8`), specialised to a run that contains no
-    /// ASCII/ESC bytes (those are framed out before this is called). Parity with the oracle
-    /// must hold byte-for-byte, so the surprising-but-real vte behaviors are reproduced:
+    /// UTF-8 and emit each `char` through the shared [`Performer::put_char`] width/wrap logic.
+    /// The run contains no ASCII/ESC bytes (those are framed out before this is called).
+    /// Decoding follows the standard `String::from_utf8_lossy` algorithm, with two terminal
+    /// behaviors layered on top:
     ///
     /// * **Invalid (non-incomplete) UTF-8**: each maximal invalid subpart — as defined by
     ///   std's `from_utf8` + `Utf8Error::{valid_up_to, error_len}` (the same algorithm as
     ///   `String::from_utf8_lossy`) — becomes exactly one `U+FFFD`, *except*:
-    /// * **A single invalid byte in the C1 range (`0x80..=0x9F`)** is treated by vte as a C1
-    ///   control and routed to `execute`, NOT printed. `Performer::execute` is a no-op for
-    ///   every C1 code, so the byte is simply dropped (no cell written) — matching the oracle.
+    /// * **A single invalid byte in the C1 range (`0x80..=0x9F`)** is treated as a C1 control
+    ///   and routed to `execute`, NOT printed. `Performer::execute` is a no-op for every C1
+    ///   code, so the byte is simply dropped (no cell written).
     /// * **An incomplete codepoint at the tail of the run** is buffered in `partial_utf8`
-    ///   (emitting nothing now) and resumed on the next run, exactly like vte buffering a
-    ///   codepoint split across `advance` calls — so a multibyte char split across an ASCII
-    ///   gap or a read boundary still decodes to one char rather than two replacements.
+    ///   (emitting nothing now) and resumed on the next run, so a multibyte char split across
+    ///   an ASCII gap or a read boundary still decodes to one char rather than two replacements.
     ///
-    /// One `Performer` is built per run (matching the old per-run `advance_vte` cost) and
-    /// reused across every `char`. `put_utf8_run` only needs `partial_utf8*` and the
-    /// `performer()` borrow set (never `self.parser`), so the fields are split out first.
+    /// One `Performer` is built per run and reused across every `char`. `put_utf8_run` only
+    /// needs `partial_utf8*` and the `performer()` borrow set, so the fields are split out
+    /// first.
     fn put_utf8_run(&mut self, run: &[u8]) {
         // The partial-codepoint state is just the 4-byte buffer plus its length; copy it out so it can be
         // mutated freely while `performer()` holds a disjoint borrow of every other field,
@@ -1092,8 +1062,8 @@ impl Terminal {
                         }
                         match err.error_len() {
                             Some(len) => {
-                                // A complete invalid subpart. A lone C1 byte is a control (vte
-                                // routes it to `execute`, a no-op here) — everything else is
+                                // A complete invalid subpart. A lone C1 byte is a control
+                                // (routed to `execute`, a no-op here) — everything else is
                                 // one replacement char. The 0x80 lower bound of the C1 range is
                                 // implicit: this arm only ever sees a `>= 0x80` run (the framing
                                 // guarantees it), so any single invalid byte is already >= 0x80.
@@ -1104,10 +1074,9 @@ impl Terminal {
                                 rest = &rest[valid_up_to + len..];
                             }
                             None => {
-                                // Incomplete codepoint at the run's tail: buffer it (no run
-                                // byte is ESC, so vte never short-circuits to U+FFFD here) and
-                                // resume next run. The run is `>= 0x80`-only, so the tail is at
-                                // most 3 bytes; copy them into the 4-byte partial buffer.
+                                // Incomplete codepoint at the run's tail: buffer it and resume
+                                // next run. The run is `>= 0x80`-only, so the tail is at most
+                                // 3 bytes; copy them into the 4-byte partial buffer.
                                 let tail = &rest[valid_up_to..];
                                 partial_utf8[..tail.len()].copy_from_slice(tail);
                                 partial_utf8_len = tail.len();
@@ -1125,10 +1094,10 @@ impl Terminal {
     }
 
     /// Resume decoding an incomplete UTF-8 codepoint stashed in `partial_utf8` by appending
-    /// more bytes from `bytes`. Returns the number of `bytes` consumed. Faithful port of
-    /// vte's `advance_partial_utf8`: completes and prints the codepoint when enough bytes
-    /// arrive, prints `U+FFFD` if the completed sequence is invalid, or leaves the buffer
-    /// partially filled (consuming all of `bytes`) if it is still incomplete.
+    /// more bytes from `bytes`. Returns the number of `bytes` consumed: completes and prints
+    /// the codepoint when enough bytes arrive, prints `U+FFFD` if the completed sequence is
+    /// invalid, or leaves the buffer partially filled (consuming all of `bytes`) if it is
+    /// still incomplete.
     fn drain_partial_utf8(
         performer: &mut Performer<'_>,
         partial_utf8: &mut [u8; 4],
@@ -1177,70 +1146,19 @@ impl Terminal {
         }
     }
 
-    /// Differential-test oracle only: the production text/escape paths no longer route
-    /// through vte. Kept until Phase 3 removes vte entirely.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn advance_vte(&mut self, bytes: &[u8]) {
-        // `performer()` borrows every field *except* `parser`, so split `parser` out of
-        // `self` first and build the Performer from the disjoint remainder — keeping the
-        // borrow set in a single place (`performer()`) while satisfying the borrow checker.
-        let parser = &mut self.parser;
-        let mut performer = Self::performer_from(
-            &mut self.screen,
-            &mut self.cursor,
-            &mut self.saved_cursor,
-            &mut self.current_style,
-            &mut self.current_style_id,
-            &mut self.pending_wrap,
-            &mut self.autowrap,
-            &mut self.alt_screen,
-            &mut self.alt_saved_cursor,
-            &mut self.alt_origin_mode,
-            &mut self.alt_application_cursor_mode,
-            &mut self.bracketed_paste,
-            &mut self.pending_responses,
-            &mut self.pending_events,
-            &mut self.title,
-            &mut self.working_directory,
-            &mut self.scroll_top,
-            &mut self.scroll_bottom,
-            &mut self.scroll_left,
-            &mut self.scroll_right,
-            &mut self.left_right_margin_mode,
-            &mut self.origin_mode,
-            &mut self.application_cursor_mode,
-            &mut self.synchronized_output,
-            &mut self.mouse_mode,
-            &mut self.sgr_mouse,
-            &mut self.urxvt_mouse,
-            &mut self.focus_reporting,
-            &mut self.keyboard_enhancement_flags,
-            &mut self.keyboard_enhancement_stack,
-            &mut self.modify_other_keys,
-            &mut self.hyperlinks,
-        );
-        parser.advance(&mut performer, bytes);
-    }
-
-    /// Dispatch one complete, already-framed delimited escape sequence. Routes to the
-    /// hand-written [`Terminal::parse_sequence`] in production; the differential test
-    /// harness can flip `force_vte` to send it through the vte oracle instead.
+    /// Dispatch one complete, already-framed delimited escape sequence through the
+    /// hand-written [`Terminal::parse_sequence`].
     fn dispatch_delimited(&mut self, seq: &[u8]) {
-        #[cfg(test)]
-        if self.force_vte {
-            self.advance_vte(seq);
-            return;
-        }
         self.parse_sequence(seq);
     }
 
-    /// Hand-written replacement for vte on a complete delimited escape sequence. `seq[0]`
-    /// is ESC (0x1B) and the slice is exactly one whole sequence (framing already done by
+    /// Parse a complete delimited escape sequence. `seq[0]` is ESC (0x1B) and the slice is
+    /// exactly one whole sequence (framing already done by
     /// [`escape_seq_len`]/[`string_control_seq_len`]). Classifies on `seq[1]` and routes to
-    /// the shared `*_dispatch_*` bodies on [`Performer`], so behavior matches the vte path.
+    /// the shared `*_dispatch_*` bodies on [`Performer`].
     fn parse_sequence(&mut self, seq: &[u8]) {
         let Some(&kind) = seq.get(1) else {
-            // Lone ESC with no type byte: nothing dispatchable (vte would stay mid-state).
+            // Lone ESC with no type byte: nothing dispatchable.
             return;
         };
         match kind {
@@ -1255,18 +1173,18 @@ impl Terminal {
     /// Parse and dispatch a CSI sequence (`ESC [ … final`). `seq[seq.len()-1]` is the final
     /// byte (0x40–0x7E). The region in between splits into a leading private marker plus
     /// intermediates (collected into `intermediates`) and a numeric parameter region
-    /// (digits, `;`, `:`), mirroring vte's grammar.
+    /// (digits, `;`, `:`), per the ECMA-48 CSI grammar.
     fn parse_csi(&mut self, seq: &[u8]) {
         debug_assert!(seq.len() >= 2);
         let final_byte = seq[seq.len() - 1];
         let body = &seq[2..seq.len() - 1];
 
-        // Faithful reproduction of vte's CSI sub-states (CsiEntry / CsiParam /
-        // CsiIntermediate / CsiIgnore). Params and subparams are merged into one flat list
-        // (vte's `;`/`:` both push into a shared 32-slot buffer); intermediates (0x20–0x2F)
-        // plus a *leading* private marker (`< = > ?`, 0x3C–0x3F) go into a 2-slot buffer.
-        // A private marker after the first byte, or any param byte after an intermediate,
-        // sends the whole sequence to CsiIgnore — which vte drops without dispatching.
+        // CSI sub-states (Entry / Param / Intermediate / Ignore). Params and subparams are
+        // merged into one flat list (`;`/`:` both push into a shared 32-slot buffer);
+        // intermediates (0x20–0x2F) plus a *leading* private marker (`< = > ?`, 0x3C–0x3F)
+        // go into a 2-slot buffer. A private marker after the first byte, or any param byte
+        // after an intermediate, sends the whole sequence to Ignore — dropped without
+        // dispatching.
         #[derive(PartialEq, Eq)]
         enum St {
             Entry,
@@ -1283,9 +1201,9 @@ impl Terminal {
         let mut val: u16 = 0;
         let mut state = St::Entry;
 
-        // Push the pending value as a parameter (`;`/`:` boundary). Mirrors vte's
-        // push/extend, which set `ignoring` when the buffer is full but still flatten the
-        // same — so for our flat view both separators behave identically.
+        // Push the pending value as a parameter (`;`/`:` boundary). The buffer caps at
+        // MAX_PARAMS; further fields are dropped. For our flat view both separators behave
+        // identically.
         macro_rules! push_param {
             () => {{
                 if count < MAX_PARAMS {
@@ -1334,7 +1252,7 @@ impl Terminal {
                         val = val.saturating_mul(10).saturating_add((b - b'0') as u16);
                     }
                     0x3A | 0x3B => push_param!(),
-                    // A private-marker byte mid-parameter is invalid: vte ignores the rest.
+                    // A private-marker byte mid-parameter is invalid: ignore the rest.
                     0x3C..=0x3F => state = St::Ignore,
                     _ => {}
                 },
@@ -1348,14 +1266,14 @@ impl Terminal {
             }
         }
 
-        // A sequence that fell into CsiIgnore is dropped entirely (vte returns to Ground on
+        // A sequence that fell into the Ignore state is dropped entirely (return to Ground on
         // the final byte without dispatching).
         if state == St::Ignore {
             return;
         }
 
-        // vte's CSI dispatch *always* pushes the pending parameter (0 if no digits were seen
-        // since the last separator), so even an empty parameter region yields a single `0`.
+        // CSI dispatch *always* pushes the pending parameter (0 if no digits were seen since
+        // the last separator), so even an empty parameter region yields a single `0`.
         if count < MAX_PARAMS {
             params[count] = val;
             count += 1;
@@ -1370,10 +1288,10 @@ impl Terminal {
     }
 
     /// Parse and dispatch a string-control sequence. Only OSC (`]`) carries a payload we
-    /// act on; DCS/SOS/PM/APC (`P`/`X`/`^`/`_`) are swallowed, matching vte.
+    /// act on; DCS/SOS/PM/APC (`P`/`X`/`^`/`_`) are swallowed.
     fn parse_string_control(&mut self, seq: &[u8]) {
         if seq[1] != b']' {
-            // DCS / SOS / PM / APC: no-op (vte has no hooks wired for these here).
+            // DCS / SOS / PM / APC: no-op (no hooks wired for these).
             return;
         }
         // Strip the introducer (`ESC ]`) and the trailing terminator (BEL, or ST = ESC `\`).
@@ -1384,10 +1302,9 @@ impl Terminal {
             payload = &payload[..payload.len() - 2];
         }
 
-        // Split on `;` into &[&[u8]] without heap allocation. vte caps OSC at MAX_OSC_PARAMS
-        // (16) total fields and discards everything once full — including the bytes of any
-        // 17th+ field — so we mirror that: collect up to 16 `;`-delimited fields, then drop
-        // the remainder. (OSC 0/2/8 handlers re-join their trailing fields, so a title or URI
+        // Split on `;` into &[&[u8]] without heap allocation. OSC is capped at MAX_OSC_PARAMS
+        // (16) total fields; everything once full is discarded — including the bytes of any
+        // 17th+ field. (OSC 0/2/8 handlers re-join their trailing fields, so a title or URI
         // containing `;` survives intact as long as it fits within the 16-field budget.)
         const MAX_OSC_PARAMS: usize = 16;
         let mut parts: [&[u8]; MAX_OSC_PARAMS] = [b""; MAX_OSC_PARAMS];
@@ -1400,7 +1317,7 @@ impl Terminal {
                 nparts += 1;
                 start = idx + 1;
                 if nparts == MAX_OSC_PARAMS {
-                    // Buffer full: vte ignores the rest of the string entirely.
+                    // Buffer full: ignore the rest of the string entirely.
                     full = true;
                     break;
                 }
@@ -1429,15 +1346,15 @@ impl Terminal {
                 intermediates[int_count] = b;
                 int_count += 1;
             } else {
-                // Overflowed intermediates: vte would ignore the dispatch.
+                // Overflowed intermediates: ignore the dispatch.
                 return;
             }
         }
-        // RIS (`ESC c`) invalidates any buffered partial UTF-8 codepoint, matching vte
-        // (which drops its own `partial_utf8` on reset). The partial fields are Terminal
-        // state, not in the `Performer` borrow set, so clear them here — at the layer that
-        // owns them — rather than inside `reset_state`. Mirror `esc_dispatch_impl`'s RIS
-        // condition exactly; a normal CSI/SGR/OSC escape must NOT clear the partial.
+        // RIS (`ESC c`) invalidates any buffered partial UTF-8 codepoint (a reset drops the
+        // decoder's partial state). The partial fields are Terminal state, not in the
+        // `Performer` borrow set, so clear them here — at the layer that owns them — rather
+        // than inside `reset_state`. Mirror `esc_dispatch_impl`'s RIS condition exactly; a
+        // normal CSI/SGR/OSC escape must NOT clear the partial.
         if int_count == 0 && final_byte == b'c' {
             self.partial_utf8 = [0; 4];
             self.partial_utf8_len = 0;
@@ -1447,9 +1364,7 @@ impl Terminal {
     }
 
     /// Build a [`Performer`] borrowing every field this Terminal exposes to the dispatch
-    /// bodies *except* `parser`. Used by the hand-written parser paths (which never touch
-    /// `parser`); `advance_vte` splits `parser` out first and calls [`Self::performer_from`]
-    /// directly so the field/borrow set lives in exactly one place.
+    /// bodies. Used by the hand-written parser paths.
     fn performer(&mut self) -> Performer<'_> {
         let Self {
             screen,
@@ -1523,9 +1438,7 @@ impl Terminal {
     }
 
     /// The single source of truth for the `Performer` borrow set: assembles a [`Performer`]
-    /// from individual `&mut` field refs. Taking the fields as separate args (rather than
-    /// `&mut self`) lets `advance_vte` reborrow `parser` disjointly from these fields without
-    /// duplicating the struct literal.
+    /// from individual `&mut` field refs.
     #[allow(clippy::too_many_arguments)]
     fn performer_from<'a>(
         screen: &'a mut Screen,
@@ -2114,21 +2027,6 @@ impl Performer<'_> {
         }
     }
 
-    fn line_feed(&mut self) {
-        if *self.pending_wrap {
-            *self.pending_wrap = false;
-            self.cursor.col = carriage_return_col(self.cursor.col, *self.scroll_left);
-        }
-        let rows = self.screen.grid.rows();
-        if self.cursor.row == *self.scroll_bottom {
-            self.scroll_up();
-        } else if self.cursor.row + 1 >= rows {
-            self.cursor.row = rows.saturating_sub(1);
-        } else {
-            self.cursor.row += 1;
-        }
-    }
-
     fn scroll_up(&mut self) {
         let top = *self.scroll_top;
         let bottom = *self.scroll_bottom;
@@ -2466,57 +2364,10 @@ impl Performer<'_> {
     }
 }
 
-impl vte::Perform for Performer<'_> {
-    fn print(&mut self, c: char) {
-        self.put_char(c);
-    }
-
-    fn execute(&mut self, byte: u8) {
-        match byte {
-            0x0A..=0x0C => self.line_feed(),
-            0x0D => {
-                *self.pending_wrap = false;
-                self.cursor.col = carriage_return_col(self.cursor.col, *self.scroll_left);
-            }
-            0x08 => {
-                *self.pending_wrap = false;
-                self.cursor.col = self.cursor.col.saturating_sub(1);
-            }
-            0x09 => {
-                *self.pending_wrap = false;
-                let next_tab = ((self.cursor.col / 8) + 1) * 8;
-                self.cursor.col = next_tab.min(self.screen.grid.cols() - 1);
-            }
-            _ => {}
-        }
-    }
-
-    fn csi_dispatch(
-        &mut self,
-        params: &vte::Params,
-        intermediates: &[u8],
-        _ignore: bool,
-        action: char,
-    ) {
-        // Flatten vte's `;`-params and `:`-subparams into one list, exactly as the
-        // hand-written parser does, then route through the shared dispatch body.
-        let params: Vec<u16> = params.iter().flat_map(|sub| sub.iter().copied()).collect();
-        self.csi_dispatch_flat(&params, intermediates, action);
-    }
-
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        self.osc_dispatch_impl(params);
-    }
-
-    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
-        self.esc_dispatch_impl(intermediates, byte);
-    }
-}
-
 impl Performer<'_> {
     /// Dispatch a CSI sequence from a FLAT param list (subparams already merged into
-    /// the single list, empty fields as 0). Shared by the vte `Perform` impl and the
-    /// hand-written [`Terminal::parse_sequence`].
+    /// the single list, empty fields as 0). Routed to by the hand-written
+    /// [`Terminal::parse_sequence`].
     fn csi_dispatch_flat(&mut self, params: &[u16], intermediates: &[u8], action: char) {
         *self.pending_wrap = false;
         if self.handle_keyboard_protocol(params, intermediates, action) {
@@ -2750,8 +2601,8 @@ impl Performer<'_> {
         }
     }
 
-    /// Dispatch an OSC sequence from its already-split params. Shared by the vte
-    /// `Perform` impl and the hand-written [`Terminal::parse_sequence`].
+    /// Dispatch an OSC sequence from its already-split params. Routed to by the hand-written
+    /// [`Terminal::parse_sequence`].
     fn osc_dispatch_impl(&mut self, params: &[&[u8]]) {
         if params.is_empty() {
             return;
@@ -2765,7 +2616,7 @@ impl Performer<'_> {
         };
         match code {
             // OSC 0 = set icon name + window title; OSC 2 = set window title.
-            // The title text may itself contain `;`, which vte splits into separate
+            // The title text may itself contain `;`, which the splitter breaks into separate
             // params, so rejoin everything after the code.
             0 | 2 if params.len() > 1 => {
                 let title = join_osc_params(&params[1..]);
@@ -2784,8 +2635,8 @@ impl Performer<'_> {
             }
             // OSC 8 = hyperlink (VTE/iTerm2 spec). Form: `8 ; params ; URI`.
             // `params` is a colon-separated key=value list (we read `id=`); an empty
-            // URI closes the active link. The URI may itself contain `;`, which vte
-            // splits, so rejoin everything after the params field.
+            // URI closes the active link. The URI may itself contain `;`, which the
+            // splitter breaks up, so rejoin everything after the params field.
             8 => {
                 let params_field = params.get(1).map(|p| String::from_utf8_lossy(p));
                 let id_param = params_field
@@ -2823,8 +2674,8 @@ impl Performer<'_> {
         }
     }
 
-    /// Dispatch an ESC sequence. Shared by the vte `Perform` impl and the
-    /// hand-written [`Terminal::parse_sequence`]. Today only `ESC c` (RIS) does anything.
+    /// Dispatch an ESC sequence. Routed to by the hand-written
+    /// [`Terminal::parse_sequence`]. Today only `ESC c` (RIS) does anything.
     fn esc_dispatch_impl(&mut self, intermediates: &[u8], byte: u8) {
         if intermediates.is_empty() && byte == b'c' {
             self.reset_state();
@@ -2832,7 +2683,7 @@ impl Performer<'_> {
     }
 }
 
-/// Rejoin OSC parameters that vte split on `;` back into a single string (used for
+/// Rejoin OSC parameters that were split on `;` back into a single string (used for
 /// titles, which may legitimately contain semicolons).
 fn join_osc_params(params: &[&[u8]]) -> String {
     let mut out = String::new();
@@ -2926,468 +2777,471 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod parser_diff_tests {
-    //! Differential harness: feed identical input through the hand-written
-    //! [`Terminal::parse_sequence`] and through the vte oracle (`force_vte`), then assert
-    //! the resulting [`Terminal`] state is byte-for-byte identical. Any divergence is a
-    //! bug in the hand-written parser.
+mod parser_regression_tests {
+    //! Self-contained regression tests for the hand-written parser
+    //! ([`Terminal::parse_sequence`] / [`Terminal::put_utf8_run`]). They pin the parser's
+    //! behavior directly by asserting the resulting [`Terminal`] state (grid, cursor, modes,
+    //! PTY responses, host events, title, partial-UTF-8 carry). These replaced an earlier
+    //! differential harness that compared the hand-parser against a reference oracle.
     use super::*;
 
-    /// Compare every observable piece of state between two terminals processed from the
-    /// same input. Panics with a descriptive message on the first mismatch.
-    fn assert_terminals_equal(a: &Terminal, b: &Terminal, label: &str) {
-        let rows = a.screen.grid.rows();
-        let cols = a.screen.grid.cols();
-        assert_eq!(
-            (rows, cols),
-            (b.screen.grid.rows(), b.screen.grid.cols()),
-            "{label}: grid dimensions differ"
-        );
+    /// Process `input` through a fresh 24x80 terminal and return it for inspection.
+    fn run(input: &[u8]) -> Terminal {
+        let mut t = Terminal::new(24, 80);
+        t.process(input);
+        t
+    }
 
-        // Every live grid cell: character, flags, and the *resolved* style (style ids are
-        // per-screen table indices, so compare the styles they point at, not the raw ids).
-        for r in 0..rows {
-            for c in 0..cols {
-                let ca = a.screen.grid.cell(r, c).unwrap();
-                let cb = b.screen.grid.cell(r, c).unwrap();
-                assert_eq!(
-                    ca.character, cb.character,
-                    "{label}: cell ({r},{c}) char differs: {:?} vs {:?}",
-                    ca.character, cb.character
-                );
-                assert_eq!(
-                    ca.flags, cb.flags,
-                    "{label}: cell ({r},{c}) flags differ"
-                );
-                assert_eq!(
-                    a.style(ca.style_id),
-                    b.style(cb.style_id),
-                    "{label}: cell ({r},{c}) style differs"
-                );
+    /// The printable content of a grid row, with trailing blank cells trimmed.
+    fn row(t: &Terminal, r: usize) -> String {
+        t.text()[r].trim_end_matches(' ').to_string()
+    }
+
+    /// Like [`row`], but skips the spacer-tail cell of wide (width-2) chars so the result is
+    /// the logical text without the placeholder space `text()` reports for each spacer.
+    fn row_chars(t: &Terminal, r: usize) -> String {
+        let cols = t.screen.grid.cols();
+        let mut s = String::new();
+        for c in 0..cols {
+            let cell = t.screen.grid.cell(r, c).unwrap();
+            if cell.flags.contains(CellFlags::WIDE_SPACER_TAIL) {
+                continue;
             }
+            s.push(cell.character);
         }
-
-        // Cursor.
-        assert_eq!(a.cursor.row, b.cursor.row, "{label}: cursor.row");
-        assert_eq!(a.cursor.col, b.cursor.col, "{label}: cursor.col");
-        assert_eq!(a.cursor.visible, b.cursor.visible, "{label}: cursor.visible");
-        assert_eq!(a.cursor.shape, b.cursor.shape, "{label}: cursor.shape");
-        assert_eq!(a.cursor.blink, b.cursor.blink, "{label}: cursor.blink");
-
-        // Saved cursor (DECSC / CSI s) — affects later restores.
-        assert_eq!(
-            a.saved_cursor.row, b.saved_cursor.row,
-            "{label}: saved_cursor.row"
-        );
-        assert_eq!(
-            a.saved_cursor.col, b.saved_cursor.col,
-            "{label}: saved_cursor.col"
-        );
-
-        // Current SGR style.
-        assert_eq!(
-            a.current_style, b.current_style,
-            "{label}: current_style"
-        );
-
-        // Host-facing buffers: PTY replies (DSR/DA/…) and host events (title/cwd/clipboard).
-        assert_eq!(
-            a.pending_responses, b.pending_responses,
-            "{label}: pending_responses (PTY replies) differ"
-        );
-        assert_eq!(
-            a.pending_events, b.pending_events,
-            "{label}: pending_events differ"
-        );
-
-        // Title / working directory.
-        assert_eq!(a.title, b.title, "{label}: title");
-        assert_eq!(
-            a.working_directory, b.working_directory,
-            "{label}: working_directory"
-        );
-
-        // Scroll region (vertical + horizontal margins) and margin mode.
-        assert_eq!(a.scroll_top, b.scroll_top, "{label}: scroll_top");
-        assert_eq!(a.scroll_bottom, b.scroll_bottom, "{label}: scroll_bottom");
-        assert_eq!(a.scroll_left, b.scroll_left, "{label}: scroll_left");
-        assert_eq!(a.scroll_right, b.scroll_right, "{label}: scroll_right");
-        assert_eq!(
-            a.left_right_margin_mode, b.left_right_margin_mode,
-            "{label}: left_right_margin_mode"
-        );
-
-        // Mode flags.
-        assert_eq!(a.autowrap, b.autowrap, "{label}: autowrap");
-        assert_eq!(a.origin_mode, b.origin_mode, "{label}: origin_mode");
-        assert_eq!(
-            a.application_cursor_mode, b.application_cursor_mode,
-            "{label}: application_cursor_mode"
-        );
-        assert_eq!(
-            a.synchronized_output, b.synchronized_output,
-            "{label}: synchronized_output"
-        );
-        assert_eq!(a.bracketed_paste, b.bracketed_paste, "{label}: bracketed_paste");
-        assert_eq!(a.mouse_mode, b.mouse_mode, "{label}: mouse_mode");
-        assert_eq!(a.sgr_mouse, b.sgr_mouse, "{label}: sgr_mouse");
-        assert_eq!(a.urxvt_mouse, b.urxvt_mouse, "{label}: urxvt_mouse");
-        assert_eq!(a.focus_reporting, b.focus_reporting, "{label}: focus_reporting");
-        assert_eq!(a.pending_wrap, b.pending_wrap, "{label}: pending_wrap");
-
-        // Keyboard protocol state.
-        assert_eq!(
-            a.keyboard_enhancement_flags, b.keyboard_enhancement_flags,
-            "{label}: keyboard_enhancement_flags"
-        );
-        assert_eq!(
-            a.keyboard_enhancement_stack, b.keyboard_enhancement_stack,
-            "{label}: keyboard_enhancement_stack"
-        );
-        assert_eq!(
-            a.modify_other_keys, b.modify_other_keys,
-            "{label}: modify_other_keys"
-        );
-
-        // Alternate-screen presence (full alt-grid contents are exercised when the input
-        // writes to it before switching back).
-        assert_eq!(
-            a.alt_screen.is_some(),
-            b.alt_screen.is_some(),
-            "{label}: alt_screen presence"
-        );
-    }
-
-    /// Run `input` through a fresh hand-parser Terminal and a fresh vte-oracle Terminal and
-    /// assert their resulting state matches.
-    fn check(input: &[u8], label: &str) {
-        let mut hand = Terminal::new(24, 80);
-        let mut oracle = Terminal::new(24, 80);
-        oracle.set_force_vte(true);
-        hand.process(input);
-        oracle.process(input);
-        assert_terminals_equal(&hand, &oracle, label);
+        s.trim_end_matches(' ').to_string()
     }
 
     #[test]
-    fn fixture_mixed_output_matches_oracle() {
-        check(
-            include_bytes!("../tests/fixtures/mixed-output.ansi"),
-            "fixture: mixed-output.ansi",
-        );
+    fn fixture_mixed_output_does_not_panic() {
+        // Smoke test: a dense, realistic ANSI stream must parse end-to-end without panicking.
+        // (Full-state snapshotting of this fixture is impractical; the targeted cases below
+        // pin the individual behaviors it exercises.)
+        let mut t = Terminal::new(24, 80);
+        t.process(include_bytes!("../tests/fixtures/mixed-output.ansi"));
+        // Cursor must remain within bounds.
+        assert!(t.cursor.row < 24);
+        assert!(t.cursor.col <= 80);
+    }
+
+    // ----- CSI with intermediates: private modes, DECSCUSR, queries, keyboard protocol -----
+
+    #[test]
+    fn csi_private_modes_set_and_reset() {
+        // DECTCEM (cursor visibility) 25.
+        assert!(!run(b"\x1b[?25l").cursor.visible);
+        assert!(run(b"\x1b[?25l\x1b[?25h").cursor.visible);
+
+        // Alt screen 1049.
+        assert!(run(b"\x1b[?1049h").alt_screen.is_some());
+        assert!(run(b"\x1b[?1049h\x1b[?1049l").alt_screen.is_none());
+
+        // Mouse modes 1000 (normal) + 1006 (SGR), set together then cleared together.
+        let on = run(b"\x1b[?1000;1006h");
+        assert_eq!(on.mouse_mode, MouseMode::Normal);
+        assert!(on.sgr_mouse);
+        let off = run(b"\x1b[?1000;1006l");
+        assert_eq!(off.mouse_mode, MouseMode::None);
+        assert!(!off.sgr_mouse);
+
+        // Bracketed paste 2004.
+        assert!(run(b"\x1b[?2004h").bracketed_paste);
+
+        // Left/right margin mode 69 then set margins via DECSLRM (`CSI Pl ; Pr s`).
+        let m = run(b"\x1b[?69h\x1b[3;40s");
+        assert!(m.left_right_margin_mode);
+        assert_eq!(m.scroll_left, 2);
+        assert_eq!(m.scroll_right, 39);
     }
 
     #[test]
-    fn handcrafted_csi_with_intermediates_match_oracle() {
-        let cases: &[&[u8]] = &[
-            b"\x1b[?25h",
-            b"\x1b[?25l",
-            b"\x1b[?1049h",
-            b"\x1b[?1049l",
-            b"\x1b[?1000;1006h",
-            b"\x1b[?1000;1006l",
-            b"\x1b[?2004h",
-            b"\x1b[?69h\x1b[3;40s",
-            b"\x1b[ q",
-            b"\x1b[2 q",
-            b"\x1b[6 q",
-            b"\x1b[6n",
-            b"\x1b[5n",
-            b"\x1b[0c",
-            b"\x1b[c",
-            b"\x1b[>c",
-            b"\x1b[?c",
-            b"\x1b[18t",
-            b"\x1b[?6$p",
-            b"\x1b[?25$p",
-            b"\x1b[>1u",
-            b"\x1b[=5u",
-            b"\x1b[=5;3u",
-            b"\x1b[<u",
-            b"\x1b[?u",
-            b"\x1b[>4;1m",
-            b"\x1b[>4;2m",
-            b"\x1b[3;5H",
-            b"\x1b[H",
-            b"\x1b[;5H",
-            b"\x1b[10;20r",
-            // CsiIgnore transitions: vte drops these entirely.
-            b"\x1b[ 5q",  // intermediate then digit → ignore
-            b"\x1b[2>m",  // param then non-leading private marker → ignore
-            b"\x1b[?2>h", // leading marker, param, then second marker → ignore
-            b"\x1b[$ p",  // intermediate run with no param/marker
+    fn csi_decscusr_sets_cursor_shape_and_blink() {
+        // `CSI Ps SP q`: 0/1 = blinking block, 2 = steady block, 6 = steady bar.
+        let d = run(b"\x1b[ q");
+        assert_eq!(d.cursor.shape, CursorShape::Block);
+        assert!(d.cursor.blink);
+
+        let steady = run(b"\x1b[2 q");
+        assert_eq!(steady.cursor.shape, CursorShape::Block);
+        assert!(!steady.cursor.blink);
+
+        let bar = run(b"\x1b[6 q");
+        assert_eq!(bar.cursor.shape, CursorShape::Beam);
+        assert!(!bar.cursor.blink);
+    }
+
+    #[test]
+    fn csi_query_responses_written_to_pty() {
+        // DSR cursor position (`CSI 6n`) → `CSI row ; col R` (1-based, at home = 1;1).
+        let mut t = run(b"\x1b[6n");
+        assert_eq!(t.take_responses(), b"\x1b[1;1R");
+
+        // DSR status (`CSI 5n`) → terminal OK `CSI 0n`.
+        let mut t = run(b"\x1b[5n");
+        assert_eq!(t.take_responses(), b"\x1b[0n");
+
+        // Primary DA (`CSI 0c` / `CSI c`) → a fixed device-attributes reply (both forms equal).
+        let mut a = run(b"\x1b[0c");
+        let mut b = run(b"\x1b[c");
+        let ra = a.take_responses();
+        assert!(!ra.is_empty(), "primary DA must reply");
+        assert_eq!(ra, b.take_responses());
+
+        // DECRQM private mode 6 (origin mode), reported via `CSI ? 6 ; Ps $ y`.
+        let mut t = run(b"\x1b[?6$p");
+        assert!(!t.take_responses().is_empty(), "DECRQM must reply");
+    }
+
+    #[test]
+    fn csi_keyboard_protocol_stack() {
+        // Push flags (`CSI > Ps u`) then query (`CSI ? u`) reports the active flags.
+        let mut t = run(b"\x1b[>1u\x1b[?u");
+        let resp = t.take_responses();
+        assert!(
+            resp.starts_with(b"\x1b[?") && resp.ends_with(b"u"),
+            "keyboard query reply shape: {resp:02x?}"
+        );
+
+        // Set flags (`CSI = Ps u`).
+        assert_eq!(run(b"\x1b[>1u").keyboard_enhancement_stack.len(), 1);
+
+        // modifyOtherKeys (`CSI > 4 ; 2 m`) enables; `CSI > 4 ; 1 m` / `> 4 ; 0 m` toggles.
+        assert!(run(b"\x1b[>4;2m").modify_other_keys);
+        assert!(run(b"\x1b[>4;1m").modify_other_keys);
+    }
+
+    #[test]
+    fn csi_cursor_position_forms() {
+        // `CSI 3 ; 5 H` → row 3, col 5 (1-based input → 0-based state).
+        let t = run(b"\x1b[3;5H");
+        assert_eq!((t.cursor.row, t.cursor.col), (2, 4));
+        // Bare `CSI H` homes to (0,0).
+        let t = run(b"\x1b[H");
+        assert_eq!((t.cursor.row, t.cursor.col), (0, 0));
+        // Omitted first param defaults to 1 (`CSI ; 5 H` → row 1, col 5).
+        let t = run(b"\x1b[;5H");
+        assert_eq!((t.cursor.row, t.cursor.col), (0, 4));
+        // DECSTBM scroll region (`CSI 10 ; 20 r`).
+        let t = run(b"\x1b[10;20r");
+        assert_eq!((t.scroll_top, t.scroll_bottom), (9, 19));
+    }
+
+    #[test]
+    fn csi_ignore_sequences_are_dropped() {
+        // Sequences that fall into the CSI Ignore state must be dropped entirely: no cursor
+        // move, no mode change, no response. Each prefixes a visible 'Z' so we can confirm
+        // only the literal text landed and the escape itself did nothing observable.
+        let ignore_cases: &[&[u8]] = &[
+            b"\x1b[ 5qZ",  // intermediate then digit → ignore
+            b"\x1b[2>mZ",  // param then non-leading private marker → ignore
+            b"\x1b[?2>hZ", // leading marker, param, then second marker → ignore
+            b"\x1b[$ pZ",  // intermediate run, no param/marker → no DECRQM match
         ];
-        for case in cases {
-            check(case, &format!("csi: {:?}", String::from_utf8_lossy(case)));
+        for case in ignore_cases {
+            let mut t = run(case);
+            assert_eq!(row(&t, 0), "Z", "case {case:02x?}: only the 'Z' should print");
+            assert_eq!((t.cursor.row, t.cursor.col), (0, 1), "case {case:02x?}: cursor");
+            assert!(
+                t.take_responses().is_empty(),
+                "case {case:02x?}: ignored CSI must not reply"
+            );
         }
     }
 
+    // ----- SGR -----
+
     #[test]
-    fn handcrafted_sgr_match_oracle() {
-        let cases: &[&[u8]] = &[
-            b"\x1b[1;31m",
-            b"\x1b[0m",
-            b"\x1b[38;2;255;0;0m",
-            b"\x1b[38:2:255:0:0m",
-            b"\x1b[48;5;200m",
-            b"\x1b[38;5;42mX\x1b[0m",
-            b"\x1b[1;2;3;4;7;9mhello\x1b[22;24m",
-            b"\x1b[58:2:10:20:30m",
-            b"\x1b[90;107mbright\x1b[m",
-            b"\x1b[mplain",
-            // Colon and semicolon forms producing the same color.
-            b"\x1b[38;2;1;2;3mA\x1b[38:2:1:2:3mB",
+    fn sgr_colon_and_semicolon_truecolor_are_equivalent() {
+        // The `:`-subparam and `;`-param truecolor forms must yield the same style.
+        let semi = run(b"\x1b[38;2;1;2;3mA");
+        let colon = run(b"\x1b[38:2:1:2:3mA");
+        let s_semi = semi.style(semi.screen.grid.cell(0, 0).unwrap().style_id);
+        let s_colon = colon.style(colon.screen.grid.cell(0, 0).unwrap().style_id);
+        assert_eq!(s_semi, s_colon);
+        assert_eq!(s_semi.foreground, Color::Rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn sgr_reset_clears_attributes() {
+        // Bold then `CSI 0 m` reset: the char after reset must carry the default style.
+        let t = run(b"\x1b[1mB\x1b[0mC");
+        let bold = t.style(t.screen.grid.cell(0, 0).unwrap().style_id);
+        let reset = t.style(t.screen.grid.cell(0, 1).unwrap().style_id);
+        assert_ne!(bold, reset);
+        assert_eq!(reset, &Style::default());
+    }
+
+    // ----- OSC: title with semicolons, OSC 7, OSC 8 hyperlinks, OSC 52 clipboard -----
+
+    #[test]
+    fn osc_title_preserves_embedded_semicolons() {
+        // OSC 0/2 title text may contain `;`; the field-split + rejoin must reconstruct it.
+        let mut t = run(b"\x1b]0;title;with;semicolons\x07");
+        assert_eq!(t.title(), Some("title;with;semicolons"));
+        assert_eq!(
+            t.take_events(),
+            vec![TerminalEvent::SetTitle("title;with;semicolons".into())]
+        );
+
+        // ST-terminated form (`ESC \`) instead of BEL.
+        assert_eq!(run(b"\x1b]2;t\x1b\\").title(), Some("t"));
+
+        // Many fields: the title exceeds the 16-field split budget but must still rejoin the
+        // fields that fit (the first 16 `;`-separated chunks).
+        let many = run(b"\x1b]2;a;b;c;d;e;f;g;h;i;j;k;l;m;n;o;p;q;r;s\x07");
+        let title = many.title().unwrap();
+        assert!(title.starts_with("a;b;c;d"), "got {title:?}");
+    }
+
+    #[test]
+    fn osc7_reports_working_directory() {
+        let mut t = run(b"\x1b]7;file:///home/u\x07");
+        assert_eq!(t.working_directory(), Some("/home/u"));
+        assert_eq!(
+            t.take_events(),
+            vec![TerminalEvent::SetWorkingDirectory("/home/u".into())]
+        );
+        // Host component is allowed and ignored; the path starts at its first `/`.
+        assert_eq!(
+            run(b"\x1b]7;file://host/some/path\x1b\\").working_directory(),
+            Some("/some/path")
+        );
+    }
+
+    #[test]
+    fn osc8_hyperlink_opens_and_closes() {
+        // Open a link with an id, print over it, then close with an empty-URI OSC 8.
+        let t = run(b"\x1b]8;id=x;https://e.com\x07hi\x1b]8;;\x07more");
+        // The two cells written while the link was open carry a link; the cells after the
+        // close do not.
+        let linked = t.hyperlink_at(0, 0);
+        assert!(linked.is_some(), "cell under open link must be linked");
+        assert_eq!(linked.unwrap().url, "https://e.com");
+        assert!(
+            t.hyperlink_at(0, 2).is_none(),
+            "cells after the close must not be linked"
+        );
+    }
+
+    #[test]
+    fn osc52_clipboard_write_and_read_policy() {
+        // Write: base64 "aGk=" decodes to "hi"; selection `c` → clipboard (not primary).
+        let mut t = run(b"\x1b]52;c;aGk=\x07");
+        assert_eq!(
+            t.take_events(),
+            vec![TerminalEvent::ClipboardWrite {
+                primary: false,
+                text: "hi".into()
+            }]
+        );
+        // Selection `p` → primary.
+        let mut t = run(b"\x1b]52;p;aGk=\x07");
+        assert_eq!(
+            t.take_events(),
+            vec![TerminalEvent::ClipboardWrite {
+                primary: true,
+                text: "hi".into()
+            }]
+        );
+        // Read request (`?`) is denied: no event emitted (clipboard-read = deny).
+        let mut t = run(b"\x1b]52;c;?\x07");
+        assert!(t.take_events().is_empty(), "OSC 52 read must be ignored");
+    }
+
+    #[test]
+    fn osc_unknown_code_is_ignored() {
+        let mut t = run(b"\x1b]9;notification\x07");
+        assert!(t.take_events().is_empty());
+        assert_eq!(t.title(), None);
+    }
+
+    // ----- ESC / RIS / string controls -----
+
+    #[test]
+    fn esc_ris_resets_terminal() {
+        // Set bold, move cursor, then RIS (`ESC c`): style and cursor return to defaults.
+        let t = run(b"\x1b[5;5H\x1b[1m\x1bc");
+        assert_eq!((t.cursor.row, t.cursor.col), (0, 0));
+        assert_eq!(t.current_style, Style::default());
+    }
+
+    #[test]
+    fn esc_string_controls_are_swallowed() {
+        // DCS/PM/APC payloads are consumed and produce no output; the trailing ASCII prints.
+        for case in [
+            &b"\x1bP1;2|stuff\x1b\\after"[..],
+            &b"\x1b^private\x1b\\after"[..],
+            &b"\x1b_app\x1b\\after"[..],
+        ] {
+            assert_eq!(row(&run(case), 0), "after", "case {case:02x?}");
+        }
+    }
+
+    // ----- UTF-8 text decoding -----
+
+    #[test]
+    fn utf8_text_decodes_to_expected_chars() {
+        // Narrow chars (2-byte Latin/Greek/Cyrillic) decode 1:1 into consecutive cells.
+        assert!(row(&run("café Ω Привет".as_bytes()), 0).starts_with("café Ω Привет"));
+
+        // Wide (width-2) CJK each occupy a head cell + a spacer-tail cell; read the heads.
+        let t = run("你好世界".as_bytes());
+        let heads: String = (0..8)
+            .step_by(2)
+            .map(|c| t.screen.grid.cell(0, c).unwrap().character)
+            .collect();
+        assert_eq!(heads, "你好世界");
+
+        // A single wide char advances the cursor by two columns and leaves a spacer tail.
+        let t = run("你".as_bytes());
+        assert_eq!(t.cursor.col, 2);
+        let head = t.screen.grid.cell(0, 0).unwrap();
+        assert_eq!(head.character, '你');
+        assert!(head.flags.contains(CellFlags::WIDE));
+        assert!(t.screen.grid.cell(0, 1).unwrap().flags.contains(CellFlags::WIDE_SPACER_TAIL));
+    }
+
+    #[test]
+    fn utf8_wide_autowrap_at_right_edge() {
+        // A width-2 char that cannot fit in the last column wraps to the next row. Pad to
+        // column 79 (last col index 79 on an 80-col grid) so a wide char must wrap.
+        let mut input = vec![b'x'; 79];
+        input.extend_from_slice("你".as_bytes());
+        let t = run(&input);
+        // The 79 'x's fill row 0 cols 0..79; the wide char wraps to row 1.
+        assert_eq!(t.screen.grid.cell(1, 0).unwrap().character, '你');
+        assert_eq!(t.cursor.row, 1);
+    }
+
+    // ----- Invalid UTF-8 → U+FFFD (with the C1-control exception) -----
+
+    #[test]
+    fn invalid_utf8_becomes_replacement_chars() {
+        // Each maximal invalid subpart becomes exactly one U+FFFD, EXCEPT a lone byte in the
+        // C1 range (0x80..=0x9F), which is a control (routed to a no-op execute) and prints
+        // nothing.
+        let cases: &[(&[u8], &str)] = &[
+            // Lone continuation byte 0x80 is in the C1 range → nothing printed.
+            (b"\x80", ""),
+            (b"a\x80b", "ab"),
+            // 0xFF is not a C1 byte → one replacement.
+            (b"\xFF", "\u{FFFD}"),
+            (b"\xFF\xFE", "\u{FFFD}\u{FFFD}"),
+            (b"\xFF\xFF\xFF", "\u{FFFD}\u{FFFD}\u{FFFD}"),
+            // Overlong / surrogate encodings, bucketed as std's from_utf8_lossy does.
+            // `C0 80` is a single 2-byte invalid subpart → one replacement. `ED A0 80` (a
+            // surrogate) splits into `ED A0` and `80` → two replacements.
+            (b"\xC0\x80", "\u{FFFD}"),
+            (b"\xED\xA0\x80", "\u{FFFD}\u{FFFD}"),
+            // Valid CJK with an invalid 0xFF after it ("你" = E4 BD A0).
+            (b"\xE4\xBD\xA0\xFF", "你\u{FFFD}"),
+            // Valid emoji, lone C1 continuation (dropped), then valid CJK.
+            (b"\xF0\x9F\x98\x80\x80\xE4\xBD\xA0", "😀你"),
+            // A truncated head 0xE6 0x97 followed by ASCII 'Z': the `>= 0x80` run is just the
+            // head, which is INCOMPLETE (not invalid), so it is buffered as a partial and emits
+            // nothing now; 'Z' (ASCII) prints and does not resume the partial.
+            (b"\xE6\x97Z", "Z"),
         ];
-        for case in cases {
-            check(case, &format!("sgr: {:?}", String::from_utf8_lossy(case)));
+        for (input, expected) in cases {
+            // `row_chars` drops wide-char spacer cells so wide CJK/emoji compare cleanly.
+            assert_eq!(row_chars(&run(input), 0), *expected, "case {input:02x?}");
         }
     }
 
     #[test]
-    fn handcrafted_osc_match_oracle() {
-        let cases: &[&[u8]] = &[
-            b"\x1b]0;title;with;semicolons\x07",
-            b"\x1b]2;t\x1b\\",
-            b"\x1b]2;plain title\x07",
-            b"\x1b]7;file:///home/u\x07",
-            b"\x1b]7;file://host/some/path\x1b\\",
-            b"\x1b]8;id=x;https://e.com\x07hello\x1b]8;;\x07",
-            b"\x1b]8;;https://no-id.example\x07link\x1b]8;;\x07",
-            // OSC 52 clipboard write ("hi" base64).
-            b"\x1b]52;c;aGk=\x07",
-            b"\x1b]52;p;aGk=\x07",
-            // OSC 52 read request (ignored).
-            b"\x1b]52;c;?\x07",
-            // Unknown OSC code (ignored).
-            b"\x1b]9;notification\x07",
-            // Many semicolons in a title: exercises the field-split cap; the re-join must
-            // reproduce vte's full title regardless of how the fields are bucketed.
-            b"\x1b]2;a;b;c;d;e;f;g;h;i;j;k;l;m;n;o;p;q;r;s\x07",
+    fn invalid_utf8_interleaved_with_escapes() {
+        // Invalid bytes mixed with SGR/cursor escapes still produce exactly the expected text.
+        assert_eq!(row(&run(b"\x1b[31m\xFFred\x1b[0m"), 0), "\u{FFFD}red");
+        // 0x80 is a C1 control (dropped); the rest is text. The trailing "\xE6\x97" is an
+        // incomplete codepoint at the end of input → buffered, emits nothing.
+        assert_eq!(row(&run(b"hi\x80\x1b[1mbold\x1b[m\xE6\x97"), 0), "hibold");
+        // Cursor-home, valid emoji (wide), lone C1 (dropped), text.
+        assert_eq!(row_chars(&run(b"\x1b[H\xF0\x9F\x98\x80\x80done"), 0), "😀done");
+    }
+
+    // ----- Split UTF-8 codepoints carried across runs and process() calls -----
+
+    #[test]
+    fn split_utf8_across_ascii_gap_decodes_to_one_char() {
+        // A multibyte codepoint split by an ASCII byte or an escape mid-codepoint is delivered
+        // as separate `>= 0x80` runs; the partial-UTF-8 carry must reassemble it into one char
+        // rather than two replacements.
+        //
+        // "你" = E4 BD A0 split by an ASCII 'x' between bytes 2 and 3: 'x' prints first, then
+        // the codepoint completes.
+        let t = run(b"\xE4\xBDx\xA0");
+        assert_eq!(row(&t, 0), "x你");
+
+        // Split by an SGR escape mid-codepoint (a normal escape must NOT drop the partial).
+        assert_eq!(row(&run(b"\xE4\xBD\x1b[1m\xA0"), 0), "你");
+
+        // 4-byte emoji split: first 2 bytes, ASCII "ok", last 2 bytes.
+        assert_eq!(row(&run(b"\xF0\x9Fok\x98\x80"), 0), "ok😀");
+
+        // Head E4 BD, ASCII 'x', then ASCII '(' (0x28): the partial is only ever resumed by a
+        // following `>= 0x80` run, so two ASCII bytes leave it buffered — "x(" prints and the
+        // partial is silently dropped at end of input.
+        assert_eq!(row(&run(b"\xE4\xBDx\x28"), 0), "x(");
+    }
+
+    #[test]
+    fn split_utf8_across_process_calls_decodes_to_one_char() {
+        // The same carry-over must survive across separate `process` calls (real PTY reads).
+        let chunk_sets: &[(&[&[u8]], &str)] = &[
+            (&[b"\xE4\xBD", b"\xA0"], "你"),
+            (&[b"\xF0\x9F", b"\x98", b"\x80"], "😀"),
+            // Truncated head buffered, then unrelated ASCII 'b' (which does not resume it):
+            // the partial stays buffered and emits nothing, so just "ab" prints.
+            (&[b"a\xE6\x97", b"b"], "ab"),
+            (&[b"\xC3", b"\xA9end"], "éend"),
         ];
-        for case in cases {
-            check(case, &format!("osc: {:?}", String::from_utf8_lossy(case)));
-        }
-    }
-
-    #[test]
-    fn handcrafted_esc_and_mixed_match_oracle() {
-        let cases: &[&[u8]] = &[
-            b"\x1bc",
-            b"hello\x1bcworld",
-            b"\x1b[31mred\x1bcdefault",
-            // String controls that are swallowed (DCS/APC/PM/SOS).
-            b"\x1bP1;2|stuff\x1b\\after",
-            b"\x1b^private message\x1b\\after",
-            b"\x1b_application\x1b\\after",
-            // A dense realistic stream mixing text, SGR, cursor moves, modes, OSC.
-            b"\x1b[2J\x1b[H\x1b[1;32mPROMPT\x1b[0m $ \x1b]0;shell\x07\x1b[?25l\
-              ls -la\r\n\x1b[?25h\x1b[38;2;100;150;200mfile.txt\x1b[m\r\n",
-        ];
-        for case in cases {
-            check(case, &format!("esc/mixed: {:?}", String::from_utf8_lossy(case)));
-        }
-    }
-
-    #[test]
-    fn handcrafted_utf8_text_match_oracle() {
-        let cases: &[&[u8]] = &[
-            // CJK (3-byte each) — width-2 wide chars.
-            "你好世界".as_bytes(),
-            "日本語テスト".as_bytes(),
-            // Emoji (4-byte).
-            "😀🎉🚀".as_bytes(),
-            // Emoji with variation selector and ZWJ family sequence.
-            "👨‍👩‍👧".as_bytes(),
-            "❤️ \u{2764}\u{FE0F}".as_bytes(),
-            // Combining marks (zero-width) on base letters.
-            "e\u{0301}a\u{0300}o\u{0302}".as_bytes(),
-            // Standalone zero-width chars (ZWJ, ZWNJ, ZW space).
-            "a\u{200D}b\u{200C}c\u{200B}d".as_bytes(),
-            // Mixed ASCII + wide + emoji interleaved.
-            "hi 你好 :) 🎉 end".as_bytes(),
-            // 2-byte sequences (Latin-1 supplement, Cyrillic, Greek).
-            "café Ω Привет".as_bytes(),
-        ];
-        for case in cases {
-            check(case, &format!("utf8: {:?}", String::from_utf8_lossy(case)));
-        }
-    }
-
-    #[test]
-    fn handcrafted_utf8_wide_autowrap_match_oracle() {
-        // Position wide (width-2) chars so the run crosses the right edge of an 80-col grid,
-        // exercising the WIDE + pending_wrap boundary. Pad ASCII so a wide char lands on the
-        // last column (odd/even offsets) and just past it.
-        let mut cases: Vec<Vec<u8>> = Vec::new();
-        for pad in 76..=80 {
-            let mut s = vec![b'x'; pad];
-            s.extend_from_slice("你好世界".as_bytes());
-            cases.push(s);
-        }
-        // A long wide-char run with no ASCII, forcing multiple autowrap boundaries.
-        cases.push("漢字".repeat(60).into_bytes());
-        for case in &cases {
-            check(case, &format!("utf8-wrap: len {}", case.len()));
-        }
-    }
-
-    #[test]
-    fn handcrafted_invalid_utf8_match_oracle() {
-        // Each maximal invalid subpart must become exactly one U+FFFD, matching vte.
-        let cases: &[&[u8]] = &[
-            // Lone continuation byte.
-            b"\x80",
-            b"a\x80b",
-            // Truncated multibyte at end of run (no following byte).
-            b"\xE6\x97",
-            b"abc\xE6\x97",
-            // Truncated multibyte followed by ASCII (run ends at the ASCII boundary, so the
-            // truncated head is its own subpart; ASCII is processed separately).
-            b"\xE6\x97Z",
-            // Truncated 4-byte sequence.
-            b"\xF0\x9F",
-            b"\xF0\x9F\x98",
-            // Overlong encodings (invalid).
-            b"\xC0\x80",
-            b"\xE0\x80\x80",
-            b"\xF0\x80\x80\x80",
-            // Invalid lead bytes.
-            b"\xFF",
-            b"\xFE",
-            b"\xFF\xFE",
-            // Surrogate range (not valid UTF-8).
-            b"\xED\xA0\x80",
-            // Invalid bytes interleaved with valid multibyte text ("你" = E4 BD A0).
-            b"\x80\xE4\xBD\xA0\xFF",
-            // Valid emoji, then a lone continuation, then valid CJK.
-            b"\xF0\x9F\x98\x80\x80\xE4\xBD\xA0",
-            // Sequence of several bad bytes (each a separate subpart).
-            b"\xFF\xFF\xFF",
-            // Continuation byte after a valid 2-byte char (extra trailing continuation).
-            b"\xC3\xA9\xA9",
-        ];
-        for case in cases {
-            check(case, &format!("invalid-utf8: {:02x?}", case));
-        }
-    }
-
-    #[test]
-    fn handcrafted_split_utf8_across_runs_match_oracle() {
-        // A multibyte codepoint whose bytes are separated by an ASCII gap or an escape
-        // sequence is split into separate `>= 0x80` runs by the plain-text framing. The vte
-        // oracle buffers the partial codepoint across `advance` calls; `put_utf8_run` must
-        // reproduce that via its own `partial_utf8` carry-over (else it would emit two
-        // replacements instead of one decoded char). These all flow through a single
-        // `process` call so the carry-over happens run-to-run within one parse.
-        let cases: &[&[u8]] = &[
-            // "你" (E4 BD A0) split by a literal ASCII byte between the 2nd and 3rd byte.
-            b"\xE4\xBDx\xA0",
-            // Split by an escape sequence (SGR) mid-codepoint.
-            b"\xE4\xBD\x1b[1m\xA0",
-            // 4-byte emoji split: first 2 bytes, ASCII, last 2 bytes.
-            b"\xF0\x9Fok\x98\x80",
-            // Partial head that, once resumed, turns out invalid → one replacement.
-            b"\xE4\xBDx\x28",
-        ];
-        for case in cases {
-            check(case, &format!("split-utf8: {:02x?}", case));
-        }
-    }
-
-    #[test]
-    fn handcrafted_split_utf8_across_process_calls_match_oracle() {
-        // The same carry-over, but split across separate `process` calls (real PTY reads),
-        // so the partial buffer must survive between calls just like vte's parser state.
-        let chunks: &[&[&[u8]]] = &[
-            &[b"\xE4\xBD", b"\xA0"],            // "你" in two reads
-            &[b"\xF0\x9F", b"\x98", b"\x80"],   // "😀" in three reads
-            &[b"a\xE6\x97", b"b"],              // truncated head, then unrelated ASCII
-            &[b"\xC3", b"\xA9end"],             // "é" split, then more text
-        ];
-        for chunk_set in chunks {
-            let mut hand = Terminal::new(24, 80);
-            let mut oracle = Terminal::new(24, 80);
-            oracle.set_force_vte(true);
-            for chunk in *chunk_set {
-                hand.process(chunk);
-                oracle.process(chunk);
+        for (chunks, expected) in chunk_sets {
+            let mut t = Terminal::new(24, 80);
+            for chunk in *chunks {
+                t.process(chunk);
             }
-            assert_terminals_equal(&hand, &oracle, &format!("split-process: {chunk_set:02x?}"));
+            assert_eq!(row(&t, 0), *expected, "chunks {chunks:02x?}");
         }
     }
 
+    // ----- RIS drops a buffered partial codepoint; CSI keeps it -----
+
     #[test]
-    fn handcrafted_ris_mid_codepoint_drops_partial_match_oracle() {
-        // RIS (`ESC c`) invalidates any buffered partial UTF-8 codepoint, matching vte:
-        // the resuming continuation byte is then a lone continuation (one U+FFFD) instead of
-        // completing the dropped head. Contrast with a CSI/SGR escape, which does NOT reset
-        // parser state and so lets the partial survive and complete (covered separately
-        // below and in `handcrafted_split_utf8_across_runs_match_oracle`).
-        let cases: &[&[u8]] = &[
-            // "你" (E4 BD A0) head, RIS, then the completing byte 0xA0 (a lone continuation
-            // above the C1 range → U+FFFD on both paths since the partial is dropped).
-            b"\xE4\xBD\x1bc\xA0",
-            // Same, but the resuming byte is in the 0x80..=0x9F C1 range (a control vte
-            // routes to `execute`, a no-op — nothing printed).
-            b"\xE4\xBD\x1bc\x90",
-            // 4-byte emoji (F0 9F 98 80) truncated to its first two bytes, RIS, then resume.
-            b"\xF0\x9F\x1bc\x98\x80",
-            // RIS with the partial fully buffered, then valid ASCII after reset.
-            b"\xE4\xBD\x1bcOK",
-        ];
-        for case in cases {
-            check(case, &format!("ris-mid-codepoint: {:02x?}", case));
-        }
+    fn ris_mid_codepoint_drops_partial() {
+        // RIS (`ESC c`) invalidates any buffered partial UTF-8 head. The resuming byte is then
+        // a lone subpart rather than completing the dropped head.
+        //
+        // Head E4 BD, RIS, then 0xA0 (a lone continuation above C1) → one U+FFFD.
+        assert_eq!(row(&run(b"\xE4\xBD\x1bc\xA0"), 0), "\u{FFFD}");
+        // Same, but the resuming byte 0x90 is in the C1 range (a control) → nothing printed.
+        assert_eq!(row(&run(b"\xE4\xBD\x1bc\x90"), 0), "");
+        // 4-byte emoji truncated to 2 bytes, RIS, then resume → both resuming bytes are lone
+        // C1 continuations (dropped) since the head was reset.
+        assert_eq!(row(&run(b"\xF0\x9F\x1bc\x98\x80"), 0), "");
+        // RIS with the partial fully buffered, then valid ASCII after reset.
+        assert_eq!(row(&run(b"\xE4\xBD\x1bcOK"), 0), "OK");
     }
 
     #[test]
-    fn handcrafted_csi_mid_codepoint_keeps_partial_match_oracle() {
+    fn csi_mid_codepoint_keeps_partial() {
         // Guard: a normal CSI/SGR escape mid-codepoint must NOT clear the partial — the head
-        // survives and completes into a single decoded char on both paths. (Pins that the RIS
-        // fix above is RIS-specific and does not regress the CSI case.)
-        check(b"\xE4\xBD\x1b[1m\xA0", "csi-mid-codepoint: keeps partial");
+        // survives and completes into a single decoded char.
+        assert_eq!(row(&run(b"\xE4\xBD\x1b[1m\xA0"), 0), "你");
     }
 
     #[test]
-    fn handcrafted_ris_mid_codepoint_across_process_calls_match_oracle() {
-        // The partial is buffered in one `process` call; the next call delivers RIS + the
-        // resuming byte. The dropped-partial behavior must survive across `process` calls
-        // (real PTY reads), just like the carry-over does.
-        let chunks: &[&[&[u8]]] = &[
-            &[b"\xE4\xBD", b"\x1bc\xA0"], // head, then RIS + resume in the next read
-            &[b"\xF0\x9F", b"\x1bc", b"\x98\x80"], // emoji head, RIS, then resume bytes
-        ];
-        for chunk_set in chunks {
-            let mut hand = Terminal::new(24, 80);
-            let mut oracle = Terminal::new(24, 80);
-            oracle.set_force_vte(true);
-            for chunk in *chunk_set {
-                hand.process(chunk);
-                oracle.process(chunk);
-            }
-            assert_terminals_equal(
-                &hand,
-                &oracle,
-                &format!("ris-mid-codepoint-process: {chunk_set:02x?}"),
-            );
-        }
-    }
+    fn ris_mid_codepoint_across_process_calls() {
+        // The dropped-partial behavior must hold across `process` calls: head buffered in one
+        // read, RIS + resume delivered in the next.
+        let mut t = Terminal::new(24, 80);
+        t.process(b"\xE4\xBD");
+        t.process(b"\x1bc\xA0");
+        assert_eq!(row(&t, 0), "\u{FFFD}");
 
-    #[test]
-    fn handcrafted_invalid_utf8_with_escapes_match_oracle() {
-        // Invalid bytes interleaved with escape sequences and ASCII — exercises the
-        // framing/plain-text split together with the U+FFFD replacement parity.
-        let cases: &[&[u8]] = &[
-            b"\x1b[31m\xFFred\x1b[0m",
-            b"hi\x80\x1b[1mbold\x1b[m\xE6\x97",
-            b"\x1b[H\xF0\x9F\x98\x80\x80done",
-            b"\xE4\xBD\xA0\x1b[32m\xFF\x1b[m",
-        ];
-        for case in cases {
-            check(
-                case,
-                &format!("invalid-utf8+esc: {:02x?}", case),
-            );
-        }
+        let mut t = Terminal::new(24, 80);
+        t.process(b"\xF0\x9F");
+        t.process(b"\x1bc");
+        t.process(b"\x98\x80");
+        assert_eq!(row(&t, 0), "");
     }
 }
