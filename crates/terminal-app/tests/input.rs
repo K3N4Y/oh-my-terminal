@@ -406,20 +406,59 @@ fn encodes_x10_mouse_reports_cells_up_to_222() {
 }
 
 #[test]
+fn encodes_urxvt_mouse_left_press() {
+    // button 0 + 32 = 32, coords 1-based, terminator always 'M'.
+    let result = encode_urxvt_mouse(0, 10, 5);
+    assert_eq!(result, b"\x1b[32;11;6M");
+}
+
+#[test]
+fn encodes_urxvt_mouse_release_button_code() {
+    // button 3 (release sentinel) + 32 = 35.
+    let result = encode_urxvt_mouse(3, 0, 0);
+    assert_eq!(result, b"\x1b[35;1;1M");
+}
+
+#[test]
+fn encodes_urxvt_mouse_reports_coordinates_beyond_x10_limit() {
+    // Decimal text means large coordinates are not truncated as in X10.
+    let result = encode_urxvt_mouse(0, 500, 400);
+    assert_eq!(result, b"\x1b[32;501;401M");
+}
+
+#[test]
 fn chooses_sgr_mouse_encoding_when_enabled() {
-    let result = encode_mouse_report(true, 0, 10, 5, false);
+    let result = encode_mouse_report(true, false, 0, 10, 5, false);
     assert_eq!(result, b"\x1b[<0;11;6M");
 }
 
 #[test]
+fn sgr_takes_precedence_over_urxvt_when_both_enabled() {
+    let result = encode_mouse_report(true, true, 0, 10, 5, false);
+    assert_eq!(result, b"\x1b[<0;11;6M");
+}
+
+#[test]
+fn chooses_urxvt_mouse_encoding_when_enabled() {
+    let result = encode_mouse_report(false, true, 0, 10, 5, false);
+    assert_eq!(result, b"\x1b[32;11;6M");
+}
+
+#[test]
+fn urxvt_mouse_release_uses_release_button_code() {
+    let result = encode_mouse_report(false, true, 0, 0, 0, true);
+    assert_eq!(result, b"\x1b[35;1;1M");
+}
+
+#[test]
 fn chooses_x10_mouse_encoding_when_sgr_disabled() {
-    let result = encode_mouse_report(false, 0, 10, 5, false);
+    let result = encode_mouse_report(false, false, 0, 10, 5, false);
     assert_eq!(result, b"\x1b[M +&");
 }
 
 #[test]
 fn x10_mouse_release_uses_release_button_code() {
-    let result = encode_mouse_report(false, 0, 0, 0, true);
+    let result = encode_mouse_report(false, false, 0, 0, 0, true);
     assert_eq!(result, b"\x1b[M#!!");
 }
 
