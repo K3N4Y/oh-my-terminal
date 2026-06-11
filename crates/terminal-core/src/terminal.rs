@@ -860,6 +860,53 @@ impl Terminal {
         }
     }
 
+    /// Write a run of printable ASCII bytes (all width-1) starting at the cursor, bulk-writing
+    /// one row-segment at a time and wrapping between segments. Mirrors the semantics of
+    /// calling [`Terminal::put_char_fast`] for each byte, but amortizes the per-character
+    /// overhead across the whole run.
+    fn put_ascii_run(&mut self, mut run: &[u8]) {
+        while !run.is_empty() {
+            self.wrap_if_needed();
+            let cols = self.screen.grid.cols();
+            if cols == 0 {
+                return;
+            }
+            let row = self.cursor.row;
+            let col = self.cursor.col;
+            if col >= cols {
+                // Defensive: cursor parked past the last column without pending_wrap. Let the
+                // per-char path re-establish a valid position, then resume bulk writing.
+                self.put_char_fast(run[0] as char);
+                run = &run[1..];
+                continue;
+            }
+            let (right_edge, _) = wrap_bounds(col, cols, self.scroll_left, self.scroll_right);
+            let capacity = right_edge + 1 - col;
+            let n = capacity.min(run.len());
+            write_ascii_cells(&mut self.screen, row, col, &run[..n], self.current_style_id);
+
+            if col + n - 1 < right_edge {
+                // Run ended before the wrap column: advance and stop (no pending wrap).
+                self.cursor.col = col + n;
+            } else if self.autowrap {
+                // Filled through the wrap column: park at the edge and arm autowrap, exactly
+                // as the per-char path does after writing the last fitting cell.
+                self.cursor.col = right_edge;
+                self.pending_wrap = true;
+            } else if run.len() > n {
+                // No autowrap: every further character overwrites the last column, so only
+                // the final byte of the run survives there.
+                let last = run[run.len() - 1];
+                write_ascii_cells(&mut self.screen, row, right_edge, &[last], self.current_style_id);
+                self.cursor.col = right_edge;
+                return;
+            } else {
+                self.cursor.col = right_edge;
+            }
+            run = &run[n..];
+        }
+    }
+
     fn line_feed_fast(&mut self) {
         if self.pending_wrap {
             self.pending_wrap = false;
@@ -897,8 +944,15 @@ impl Terminal {
             let b = bytes[i];
             match b {
                 0x20..=0x7E => {
-                    self.put_char_fast(b as char);
-                    i += 1;
+                    // Bulk-write the maximal run of printable ASCII (all width-1) instead of
+                    // dispatching one character at a time. This is the dominant plain-text
+                    // case and the per-char path's overhead (width lookup, wide-cell scan,
+                    // double wrap_bounds, repeated bounds checks) dwarfs the actual cell write.
+                    let start = i;
+                    while i < bytes.len() && matches!(bytes[i], 0x20..=0x7E) {
+                        i += 1;
+                    }
+                    self.put_ascii_run(&bytes[start..i]);
                 }
                 0x0A..=0x0C => {
                     self.line_feed_fast();
@@ -993,6 +1047,37 @@ fn write_cell(
     if let Some(cell) = screen.grid.cell_mut(row, col) {
         cell.flags = flags;
     }
+}
+
+/// Bulk-write a run of printable ASCII cells, clearing any wide-cell pair that straddles the
+/// run's boundaries first (the interior is fully overwritten, so only the two edges can leave
+/// an orphaned wide head or tail).
+fn write_ascii_cells(screen: &mut Screen, row: usize, col: usize, bytes: &[u8], style_id: u16) {
+    let n = bytes.len();
+    if n == 0 {
+        return;
+    }
+    let cols = screen.grid.cols();
+    // Left edge: overwriting a wide-spacer tail orphans its head one cell to the left.
+    if col > 0
+        && screen
+            .grid
+            .cell(row, col)
+            .is_some_and(|c| c.flags.contains(CellFlags::WIDE_SPACER_TAIL))
+    {
+        screen.erase_range(row, row + 1, col - 1, col);
+    }
+    // Right edge: overwriting a wide head orphans its tail one cell to the right.
+    let last = col + n - 1;
+    if last + 1 < cols
+        && screen
+            .grid
+            .cell(row, last)
+            .is_some_and(|c| c.flags.contains(CellFlags::WIDE))
+    {
+        screen.erase_range(row, row + 1, last + 1, last + 2);
+    }
+    screen.set_ascii_cells(row, col, bytes, style_id);
 }
 
 fn erase_overlapped_wide_cells(screen: &mut Screen, row: usize, col: usize, width: usize) {

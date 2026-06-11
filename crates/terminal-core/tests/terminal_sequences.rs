@@ -1417,6 +1417,63 @@ fn grapheme_cluster_treated_as_single_unit() {
     assert_eq!(grid.cell(0, 2).unwrap().character, 'a');
 }
 
+#[test]
+fn ascii_run_overwriting_wide_head_clears_orphan_tail() {
+    // '中' occupies cols 0-1 (head at 0, tail at 1). Writing a single ASCII char over the
+    // head must clear the now-orphaned tail so no WIDE_SPACER_TAIL is left behind.
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process("\u{4e2d}".as_bytes());
+    terminal.process(b"\x1b[1;1HX"); // home, overwrite the head
+    let grid = terminal.grid();
+    assert_eq!(grid.cell(0, 0).unwrap().character, 'X');
+    assert!(grid.cell(0, 0).unwrap().flags.is_empty());
+    assert_eq!(grid.cell(0, 1).unwrap().character, ' ');
+    assert!(
+        grid.cell(0, 1).unwrap().flags.is_empty(),
+        "orphaned wide tail must be cleared"
+    );
+}
+
+#[test]
+fn ascii_run_overwriting_wide_tail_clears_orphan_head() {
+    // Writing over the tail (col 1) must clear the orphaned head one cell to the left.
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process("\u{4e2d}".as_bytes());
+    terminal.process(b"\x1b[1;2HX"); // move to col 1 (the tail), overwrite it
+    let grid = terminal.grid();
+    assert_eq!(grid.cell(0, 1).unwrap().character, 'X');
+    assert!(grid.cell(0, 1).unwrap().flags.is_empty());
+    assert_eq!(grid.cell(0, 0).unwrap().character, ' ');
+    assert!(
+        grid.cell(0, 0).unwrap().flags.is_empty(),
+        "orphaned wide head must be cleared"
+    );
+}
+
+#[test]
+fn ascii_run_autowraps_across_rows() {
+    // A run longer than the row width wraps within the bulk path exactly like per-char output.
+    let mut terminal = Terminal::new(2, 3);
+    terminal.process(b"ABCDEF");
+    let grid = terminal.grid();
+    let row0: String = (0..3).map(|c| grid.cell(0, c).unwrap().character).collect();
+    let row1: String = (0..3).map(|c| grid.cell(1, c).unwrap().character).collect();
+    assert_eq!(row0, "ABC");
+    assert_eq!(row1, "DEF");
+}
+
+#[test]
+fn ascii_run_longer_than_screen_scrolls() {
+    // Run spanning more rows than exist scrolls the top line away, matching per-char behavior.
+    let mut terminal = Terminal::new(2, 3);
+    terminal.process(b"ABCDEFGHI"); // 3 rows worth into a 2-row screen
+    let grid = terminal.grid();
+    let row0: String = (0..3).map(|c| grid.cell(0, c).unwrap().character).collect();
+    let row1: String = (0..3).map(|c| grid.cell(1, c).unwrap().character).collect();
+    assert_eq!(row0, "DEF");
+    assert_eq!(row1, "GHI");
+}
+
 // --- OSC sequences (Phase 1) ---
 
 use terminal_core::TerminalEvent;

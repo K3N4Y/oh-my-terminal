@@ -41,6 +41,33 @@ impl Screen {
         }
     }
 
+    /// Write a run of printable ASCII bytes into `[col, col + bytes.len())` on `row`, all
+    /// with `style_id` and no flags. This is the bulk counterpart of [`Screen::set_cell_style`]
+    /// for the plain-text fast path: it marks the row dirty once and only touches the style
+    /// table for cells whose style actually changes (none, for unstyled default text). The
+    /// caller guarantees the bytes are narrow (width-1) ASCII and that the range fits the row;
+    /// any wide-cell pairs straddling the range boundaries must be cleared beforehand.
+    pub fn set_ascii_cells(&mut self, row: usize, col: usize, bytes: &[u8], style_id: u16) {
+        if let Some(r) = self.grid.row_mut(row) {
+            let mut style_changed = false;
+            for (k, &b) in bytes.iter().enumerate() {
+                let cell = &mut r.cells[col + k];
+                cell.character = b as char;
+                cell.flags = CellFlags::empty();
+                let old_id = cell.style_id;
+                if old_id != style_id {
+                    self.styles.release(old_id);
+                    self.styles.use_(style_id);
+                    cell.style_id = style_id;
+                    style_changed = true;
+                }
+            }
+            if style_changed {
+                r.styled = true;
+            }
+        }
+    }
+
     /// Write Cell::default() to all cells in the given range, releasing old style refs.
     /// Uses Row.styled for fast-path on rows that never had non-zero styles.
     pub fn erase_range(
