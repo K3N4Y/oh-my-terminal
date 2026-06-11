@@ -572,6 +572,35 @@ fn dec_private_1047_alt_screen_does_not_preserve_alt_content() {
 }
 
 #[test]
+fn dec_private_47_switches_alt_screen_without_restoring_cursor() {
+    let mut terminal = Terminal::new(2, 4);
+    terminal.process(b"ab\x1b[?47hxy\x1b[2;4H\x1b[?47lZ");
+
+    assert_eq!(terminal.text(), ["ab  ", "   Z"]);
+    assert_eq!(terminal.cursor().row, 1);
+    assert_eq!(terminal.cursor().col, 3);
+}
+
+#[test]
+fn dec_private_47_alt_screen_does_not_preserve_alt_content() {
+    let mut terminal = Terminal::new(2, 4);
+    terminal.process(b"main\x1b[?47halt\x1b[?47l");
+
+    assert_eq!(terminal.text(), ["main", "    "]);
+}
+
+#[test]
+fn dec_private_47_reports_active_while_in_alt_screen() {
+    let mut terminal = Terminal::new(2, 4);
+    terminal.process(b"\x1b[?47$p");
+    assert_eq!(terminal.take_responses(), b"\x1b[?47;2$y");
+
+    terminal.process(b"\x1b[?47h");
+    terminal.process(b"\x1b[?47$p");
+    assert_eq!(terminal.take_responses(), b"\x1b[?47;1$y");
+}
+
+#[test]
 fn resize_while_in_alt_screen_preserves_both_grids() {
     let mut terminal = Terminal::new(2, 3);
     terminal.process(b"main");

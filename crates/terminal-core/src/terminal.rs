@@ -1434,6 +1434,10 @@ impl Performer<'_> {
             1004 => *self.focus_reporting = enabled,
             1006 => *self.sgr_mouse = enabled,
             1015 => *self.urxvt_mouse = enabled,
+            // Legacy alternate screen (mode 47): switch buffers without saving or
+            // restoring the cursor, the same behavior as 1047 in this model.
+            47 if enabled => self.enter_alternate_screen_without_cursor_save(),
+            47 => self.leave_alternate_screen_without_cursor_restore(),
             1047 if enabled => self.enter_alternate_screen_without_cursor_save(),
             1047 => self.leave_alternate_screen_without_cursor_restore(),
             1048 if enabled => self.save_cursor_state(),
@@ -1458,6 +1462,8 @@ impl Performer<'_> {
             1004 if *self.focus_reporting => 1,
             1006 if *self.sgr_mouse => 1,
             1015 if *self.urxvt_mouse => 1,
+            47 if self.alt_screen.is_some() => 1,
+            1047 if self.alt_screen.is_some() => 1,
             1049 if self.alt_screen.is_some() => 1,
             2004 if *self.bracketed_paste => 1,
             2026 if *self.synchronized_output => 1,
