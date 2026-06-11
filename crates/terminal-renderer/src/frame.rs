@@ -35,6 +35,16 @@ pub struct GlyphInstance {
     pub color: [f32; 4],
 }
 
+/// A run of cells on one logical row to highlight as a hovered hyperlink. Coordinates are
+/// absolute logical rows (not viewport-relative) so the highlight stays anchored to its
+/// content as the user scrolls, exactly like the selection overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoverSpan {
+    pub logical_row: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
 #[derive(Default)]
 pub struct PreparedFrame {
     pub panel_chrome: Vec<PanelChromeInstance>,
@@ -93,6 +103,9 @@ pub struct FrameBuilder {
     cache_cols: usize,
     cache_valid: bool,
     recycled: Rc<RefCell<FrameBuffers>>,
+    /// Cells of the currently hovered hyperlink, drawn as an underline overlay each frame.
+    /// Set per-frame by the app; empty when nothing is hovered.
+    hover: Vec<HoverSpan>,
 }
 
 enum RowsToRender {
@@ -112,7 +125,14 @@ impl FrameBuilder {
             cache_cols: 0,
             cache_valid: false,
             recycled: Rc::new(RefCell::new(FrameBuffers::default())),
+            hover: Vec::new(),
         }
+    }
+
+    /// Set the hovered-hyperlink cells to underline this frame (and subsequent frames until
+    /// changed). Drawn as an overlay, so it does not touch the per-row glyph cache.
+    pub fn set_hover(&mut self, hover: Vec<HoverSpan>) {
+        self.hover = hover;
     }
 
     pub fn prepare_full(&mut self, terminal: &Terminal, fonts: &mut FontSystem) -> PreparedFrame {
@@ -268,6 +288,34 @@ impl FrameBuilder {
                         color: sel_color,
                     });
                 }
+            }
+        }
+
+        // Hovered hyperlink: an underline drawn over the cached rows, recomputed every frame
+        // from the viewport mapping so it tracks scrolling without invalidating the cache.
+        if !self.hover.is_empty() {
+            let hover_color = self.palette.foreground;
+            let base = sb_len.saturating_sub(viewport_offset);
+            for span in &self.hover {
+                if span.logical_row < base {
+                    continue;
+                }
+                let row = span.logical_row - base;
+                if row >= rows || span.start_col >= cols {
+                    continue;
+                }
+                let last_col = span.end_col.min(cols - 1);
+                if last_col < span.start_col {
+                    continue;
+                }
+                let x = span.start_col as f32 * cell_w;
+                let w = (last_col - span.start_col + 1) as f32 * cell_w;
+                let y = row as f32 * cell_h + cell_h - underline_height;
+                self.backgrounds.push(BackgroundInstance {
+                    position: [x, y],
+                    size: [w, underline_height],
+                    color: hover_color,
+                });
             }
         }
 

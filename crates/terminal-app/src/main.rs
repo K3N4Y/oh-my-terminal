@@ -6,7 +6,7 @@ use terminal_app::geometry::{PaneRect, pane_content_rect, pane_terminal_size};
 use terminal_app::input::{
     encode_bracketed_paste, encode_mouse_report, encode_named_with_mode,
     encode_text_with_modifiers, motion_report_button, mouse_button_with_mods, mouse_cell_position,
-    read_clipboard, should_report_mouse_input, write_clipboard,
+    open_url, read_clipboard, should_report_mouse_input, write_clipboard,
 };
 use terminal_app::layout::{LayoutState, PaneId};
 use terminal_app::pane::Pane;
@@ -14,7 +14,7 @@ use terminal_app::window_chrome::apply_window_chrome;
 use terminal_core::{MouseMode, Selection, SelectionPoint, TerminalEvent};
 use terminal_font::FontSystem;
 use terminal_pty::{CommandSpec, PtySize};
-use terminal_renderer::{PanelChromeInstance, PreparedFrame, RenderError, Renderer};
+use terminal_renderer::{HoverSpan, PanelChromeInstance, PreparedFrame, RenderError, Renderer};
 use terminal_runtime::{RuntimeError, RuntimeEvent};
 
 use winit::application::ApplicationHandler;
@@ -22,12 +22,20 @@ use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 use std::sync::Arc;
 
 /// Half-period of the cursor blink (on duration == off duration).
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+
+/// A hyperlink the pointer is currently over: which pane it lives in, its destination, and
+/// the cells to underline (in absolute logical coordinates so the highlight tracks scroll).
+struct HoveredLink {
+    pane: PaneId,
+    url: String,
+    spans: Vec<HoverSpan>,
+}
 
 struct App {
     window: Option<Arc<Window>>,
@@ -55,6 +63,12 @@ struct App {
     /// per frame in `RedrawRequested`. Coalesces the flood of resize events winit
     /// emits during a drag into a single relayout per drawn frame.
     pending_resize: Option<winit::dpi::PhysicalSize<u32>>,
+    /// The hyperlink under the pointer (OSC 8 or auto-detected URL), underlined while
+    /// hovered and opened on Ctrl+click. `None` when the pointer is not over a link.
+    hovered_link: Option<HoveredLink>,
+    /// Whether the window cursor is currently the pointer (hand) icon, to avoid issuing a
+    /// redundant `set_cursor` on every mouse move.
+    cursor_is_pointer: bool,
 }
 
 impl App {
@@ -76,6 +90,8 @@ impl App {
             last_blink_toggle: None,
             config: None,
             pending_resize: None,
+            hovered_link: None,
+            cursor_is_pointer: false,
         }
     }
 
@@ -369,6 +385,128 @@ impl App {
         let visible_row = ((ly / cell_h) as usize).min(rows - 1);
         let logical_row = sb_len.saturating_sub(viewport_offset) + visible_row;
         Some(SelectionPoint::new(logical_row, col))
+    }
+
+    /// Resolve the link under physical position `pos` in pane `pi`, preferring an explicit
+    /// OSC 8 hyperlink and falling back to an auto-detected URL in the visible text. Returns
+    /// the destination URL and the cells to underline, in absolute logical coordinates.
+    fn link_under(&self, pi: usize, pos: PhysicalPosition<f64>) -> Option<(String, Vec<HoverSpan>)> {
+        let metrics = self.font_metrics?;
+        let rect = self.panes[pi].content_rect;
+        let term = self.panes[pi].terminal.lock().unwrap();
+        let cols = term.grid().cols();
+        let rows = term.grid().rows();
+        let (col, row) = mouse_cell_position(
+            pos.x - rect.x as f64,
+            pos.y - rect.y as f64,
+            metrics.cell_width,
+            metrics.cell_height,
+            cols,
+            rows,
+        )?;
+        let (col, row) = (col as usize, row as usize);
+        let link = term
+            .hyperlink_at(row, col)
+            .or_else(|| term.link_at(row, col))?;
+        // Map visible-row spans to absolute logical rows so the overlay stays anchored
+        // while the viewport scrolls (the renderer maps them back per frame).
+        let base = term
+            .scrollback()
+            .total_rows()
+            .saturating_sub(term.grid().viewport_offset());
+        let spans = link
+            .spans
+            .iter()
+            .map(|s| HoverSpan {
+                logical_row: base + s.row,
+                start_col: s.start_col,
+                end_col: s.end_col,
+            })
+            .collect();
+        Some((link.url, spans))
+    }
+
+    /// Recompute the hovered link in pane `pi` at `pos` and, if it changed, refresh the
+    /// affected panes and the pointer cursor.
+    fn update_hover(&mut self, pi: usize, pos: PhysicalPosition<f64>) {
+        let pane_id = self.panes[pi].id;
+        let new_link = self.link_under(pi, pos);
+
+        let unchanged = match (&self.hovered_link, &new_link) {
+            (None, None) => true,
+            (Some(h), Some((url, spans))) => {
+                h.pane == pane_id && &h.url == url && &h.spans == spans
+            }
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+
+        // Repaint the pane losing the highlight (if different) and the one gaining it.
+        if let Some(prev) = &self.hovered_link
+            && let Some(prev_idx) = self.panes.iter().position(|p| p.id == prev.pane)
+        {
+            self.panes[prev_idx].redraw_pending = true;
+        }
+        self.panes[pi].redraw_pending = true;
+
+        match new_link {
+            Some((url, spans)) => {
+                self.hovered_link = Some(HoveredLink {
+                    pane: pane_id,
+                    url,
+                    spans,
+                });
+                self.set_cursor_pointer(true);
+            }
+            None => {
+                self.hovered_link = None;
+                self.set_cursor_pointer(false);
+            }
+        }
+        self.request_redraw();
+    }
+
+    /// Drop any hovered link and repaint its pane (e.g. when the pointer leaves content or
+    /// the viewport scrolls, invalidating the cached cell coordinates).
+    fn clear_hover(&mut self) {
+        let Some(prev) = self.hovered_link.take() else {
+            return;
+        };
+        if let Some(idx) = self.panes.iter().position(|p| p.id == prev.pane) {
+            self.panes[idx].redraw_pending = true;
+        }
+        self.set_cursor_pointer(false);
+        self.request_redraw();
+    }
+
+    /// Switch the window cursor between the pointer (hand) and the default, skipping the call
+    /// when already in the requested state.
+    fn set_cursor_pointer(&mut self, pointer: bool) {
+        if self.cursor_is_pointer == pointer {
+            return;
+        }
+        self.cursor_is_pointer = pointer;
+        if let Some(window) = &self.window {
+            let icon = if pointer {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            };
+            window.set_cursor(icon);
+        }
+    }
+
+    /// Open the link under `pos` in pane `pi` (Ctrl+click). Returns true if a link was found
+    /// and handed to the OS opener.
+    fn open_link_at(&mut self, pi: usize, pos: PhysicalPosition<f64>) -> bool {
+        if let Some((url, _)) = self.link_under(pi, pos) {
+            open_url(&url);
+            true
+        } else {
+            false
+        }
     }
 
     /// Begin a left-drag selection in pane `pi`, replacing any prior selection.
@@ -725,6 +863,11 @@ impl ApplicationHandler for App {
                     }
                 }
 
+                // The hovered link belongs to a single pane; capture its id + cells so the
+                // per-pane loop below can feed the overlay without re-borrowing `self`.
+                let hovered_pane = self.hovered_link.as_ref().map(|h| h.pane);
+                let hovered_spans = self.hovered_link.as_ref().map(|h| h.spans.as_slice());
+
                 for pane in self.panes.iter_mut() {
                     {
                         let mut term = pane.terminal.lock().unwrap();
@@ -734,6 +877,13 @@ impl ApplicationHandler for App {
                             pane.full_redraw_pending = true;
                         }
                     }
+
+                    let hover = if hovered_pane == Some(pane.id) {
+                        hovered_spans.unwrap_or(&[]).to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    pane.frame_builder.set_hover(hover);
 
                     let mut pf = {
                         let term = pane.terminal.lock().unwrap();
@@ -849,9 +999,11 @@ impl ApplicationHandler for App {
                     return;
                 }
                 let Some(pi) = self.pane_index_at(position.x, position.y) else {
+                    self.clear_hover();
                     return;
                 };
                 if !self.panes[pi].content_rect.contains(position.x, position.y) {
+                    self.clear_hover();
                     return;
                 }
                 let (mouse_mode, sgr_mouse, urxvt_mouse, cols, rows) = {
@@ -864,6 +1016,13 @@ impl ApplicationHandler for App {
                         term.grid().rows(),
                     )
                 };
+                // Hyperlink hover feedback only in local mode; when the program has grabbed
+                // the mouse, motion is its to interpret and we suppress link highlighting.
+                if mouse_mode == MouseMode::None {
+                    self.update_hover(pi, position);
+                } else {
+                    self.clear_hover();
+                }
                 let Some(button) = motion_report_button(mouse_mode, self.pressed_mouse_button)
                 else {
                     return;
@@ -921,6 +1080,17 @@ impl ApplicationHandler for App {
                     if !pressed {
                         self.finish_mouse_release(btn_num);
                     }
+                    return;
+                }
+
+                // Ctrl+left-click opens the hyperlink under the pointer (OSC 8 or
+                // auto-detected URL), overriding selection and mouse reporting. Using a
+                // modifier keeps a plain click free for selection and the program.
+                if pressed
+                    && button == MouseButton::Left
+                    && self.modifiers.contains(ModifiersState::CONTROL)
+                    && self.open_link_at(pi, pos)
+                {
                     return;
                 }
 
@@ -1013,6 +1183,9 @@ impl ApplicationHandler for App {
                             .scroll_viewport(lines);
                         self.panes[pi].redraw_pending = true;
                         self.panes[pi].full_redraw_pending = true;
+                        // The cell under the pointer changed; re-evaluate the hovered link
+                        // against the new viewport so the highlight does not go stale.
+                        self.update_hover(pi, pos);
                         self.request_redraw();
                     }
                     return;
