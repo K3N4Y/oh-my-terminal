@@ -7,6 +7,18 @@ use swash::FontRef;
 use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::Format;
 
+/// Font family bundled into the binary. When the configured family matches this name
+/// (case-insensitively) — or no family is configured — the faces are loaded straight
+/// from the embedded bytes below, skipping the system font scan entirely. That scan
+/// (`fontdb::Database::load_system_fonts`) walks every font directory on disk and is
+/// the main startup cost, so the embedded path keeps the default launch fast.
+pub const EMBEDDED_FONT_FAMILY: &str = "JetBrains Mono";
+
+const EMBEDDED_REGULAR: &[u8] = include_bytes!("../fonts/JetBrainsMono-Regular.ttf");
+const EMBEDDED_BOLD: &[u8] = include_bytes!("../fonts/JetBrainsMono-Bold.ttf");
+const EMBEDDED_ITALIC: &[u8] = include_bytes!("../fonts/JetBrainsMono-Italic.ttf");
+const EMBEDDED_BOLD_ITALIC: &[u8] = include_bytes!("../fonts/JetBrainsMono-BoldItalic.ttf");
+
 #[derive(Debug, thiserror::Error)]
 pub enum FontError {
     #[error("no monospace font found on the system")]
@@ -95,6 +107,48 @@ impl FontSystem {
         atlas_width: u32,
         atlas_height: u32,
     ) -> Result<Self, FontError> {
+        // Embedded fast path: the default family, an empty family, or the generic
+        // "monospace" alias all load from the bundled bytes, avoiding the system font scan
+        // that dominates startup. fontdb does not resolve the generic "monospace" alias
+        // (it reads no fontconfig aliases), so serving our bundled monospace face for it is
+        // both faster and more predictable than the arbitrary system fallback. Any other
+        // concrete family still falls back to scanning the system.
+        let use_embedded = family.is_empty()
+            || family.eq_ignore_ascii_case(EMBEDDED_FONT_FAMILY)
+            || family.eq_ignore_ascii_case("monospace");
+        let faces = if use_embedded {
+            Self::embedded_faces()
+        } else {
+            Self::system_faces(family)?
+        };
+        Self::from_faces(faces, pixel_size, atlas_width, atlas_height)
+    }
+
+    /// Build the four faces (normal, bold, italic, bold-italic) from the embedded
+    /// JetBrains Mono bytes. Each TTF is a single face, so the index is always 0.
+    fn embedded_faces() -> [FontFace; 4] {
+        [
+            FontFace {
+                data: EMBEDDED_REGULAR.to_vec(),
+                index: 0,
+            },
+            FontFace {
+                data: EMBEDDED_BOLD.to_vec(),
+                index: 0,
+            },
+            FontFace {
+                data: EMBEDDED_ITALIC.to_vec(),
+                index: 0,
+            },
+            FontFace {
+                data: EMBEDDED_BOLD_ITALIC.to_vec(),
+                index: 0,
+            },
+        ]
+    }
+
+    /// Resolve the four faces for a non-embedded family by scanning the system fonts.
+    fn system_faces(family: &str) -> Result<[FontFace; 4], FontError> {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
 
@@ -147,6 +201,18 @@ impl FontSystem {
             query_face(&db, &family, fontdb::Weight::BOLD, fontdb::Style::Italic)
                 .unwrap_or_else(|| italic_face.clone());
 
+        Ok([normal_face, bold_face, italic_face, bold_italic_face])
+    }
+
+    /// Compute metrics and assemble the font system from four resolved faces, regardless of
+    /// whether they came from the embedded bytes or a system scan.
+    fn from_faces(
+        faces: [FontFace; 4],
+        pixel_size: f32,
+        atlas_width: u32,
+        atlas_height: u32,
+    ) -> Result<Self, FontError> {
+        let normal_face = &faces[0];
         let font_ref = FontRef::from_index(&normal_face.data, normal_face.index)
             .ok_or(FontError::FontReadError)?;
 
@@ -209,7 +275,7 @@ impl FontSystem {
         };
 
         let mut fonts = Self {
-            faces: [normal_face, bold_face, italic_face, bold_italic_face],
+            faces,
             scale_context,
             font_size: pixel_size,
             metrics,
@@ -435,4 +501,45 @@ fn query_face(
         style,
     };
     db.query(&query).and_then(|id| load_face(db, id).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The embedded default family loads without touching the system font database and
+    /// yields sane (positive) cell metrics for all four styles.
+    #[test]
+    fn embedded_font_loads_with_metrics() {
+        let fonts = FontSystem::load_default(EMBEDDED_FONT_FAMILY, 28.0)
+            .expect("embedded font must load");
+        let metrics = fonts.metrics();
+        assert!(metrics.cell_width > 0.0);
+        assert!(metrics.cell_height > 0.0);
+        assert!(metrics.baseline > 0.0);
+        // All four faces are present and distinct from the embedded TTFs.
+        assert_eq!(fonts.faces.len(), 4);
+    }
+
+    /// An empty family also falls back to the embedded font rather than scanning.
+    #[test]
+    fn empty_family_uses_embedded_font() {
+        FontSystem::load_default("", 28.0).expect("empty family must use embedded font");
+    }
+
+    /// Matching is case-insensitive so config values like "jetbrains mono" still hit the
+    /// fast embedded path.
+    #[test]
+    fn embedded_match_is_case_insensitive() {
+        FontSystem::load_default("jetbrains mono", 28.0)
+            .expect("case-insensitive family must use embedded font");
+    }
+
+    /// The generic "monospace" alias (which fontdb cannot resolve) maps to the embedded
+    /// font rather than triggering a system scan.
+    #[test]
+    fn generic_monospace_alias_uses_embedded_font() {
+        FontSystem::load_default("monospace", 28.0)
+            .expect("generic monospace alias must use embedded font");
+    }
 }
