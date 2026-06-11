@@ -95,6 +95,9 @@ pub struct Terminal {
     bracketed_paste: bool,
     scroll_top: usize,
     scroll_bottom: usize,
+    scroll_left: usize,
+    scroll_right: usize,
+    left_right_margin_mode: bool,
     origin_mode: bool,
     application_cursor_mode: bool,
     synchronized_output: bool,
@@ -131,6 +134,9 @@ impl Terminal {
             bracketed_paste: false,
             scroll_top: 0,
             scroll_bottom: rows.saturating_sub(1),
+            scroll_left: 0,
+            scroll_right: cols.saturating_sub(1),
+            left_right_margin_mode: false,
             origin_mode: false,
             application_cursor_mode: false,
             synchronized_output: false,
@@ -286,12 +292,13 @@ impl Terminal {
             }
             b'C' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
-                self.cursor.col = (self.cursor.col + n).min(self.screen.grid.cols() - 1);
+                let cols = self.screen.grid.cols();
+                self.cursor.col = cursor_forward_col(self.cursor.col, n, cols, self.scroll_right);
                 true
             }
             b'D' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
-                self.cursor.col = self.cursor.col.saturating_sub(n);
+                self.cursor.col = cursor_back_col(self.cursor.col, n, self.scroll_left);
                 true
             }
             b'H' => {
@@ -300,10 +307,12 @@ impl Terminal {
                 if self.origin_mode {
                     let abs_row = self.scroll_top + row.saturating_sub(1);
                     self.cursor.row = abs_row.min(self.scroll_bottom);
+                    self.cursor.col =
+                        (self.scroll_left + col.saturating_sub(1)).min(self.scroll_right);
                 } else {
                     self.cursor.row = (row.saturating_sub(1)).min(self.screen.grid.rows() - 1);
+                    self.cursor.col = (col.saturating_sub(1)).min(self.screen.grid.cols() - 1);
                 }
-                self.cursor.col = (col.saturating_sub(1)).min(self.screen.grid.cols() - 1);
                 true
             }
             b'J' => {
@@ -325,7 +334,20 @@ impl Terminal {
                 true
             }
             b's' => {
-                self.saved_cursor = self.cursor.clone();
+                if self.left_right_margin_mode {
+                    // DECSLRM: set left/right margins and home the cursor.
+                    let cols = self.screen.grid.cols();
+                    if decslrm_apply(params, cols, &mut self.scroll_left, &mut self.scroll_right) {
+                        self.cursor.row = if self.origin_mode { self.scroll_top } else { 0 };
+                        self.cursor.col = if self.origin_mode {
+                            self.scroll_left
+                        } else {
+                            0
+                        };
+                    }
+                } else {
+                    self.saved_cursor = self.cursor.clone();
+                }
                 true
             }
             b'u' => {
@@ -357,15 +379,24 @@ impl Terminal {
                         self.scroll_top = top;
                         self.scroll_bottom = bottom;
                         self.cursor.row = if self.origin_mode { top } else { 0 };
-                        self.cursor.col = 0;
+                        self.cursor.col = if self.origin_mode {
+                            self.scroll_left
+                        } else {
+                            0
+                        };
                     }
                 }
                 true
             }
             b'S' => {
                 let n = params.first().copied().unwrap_or(1) as usize;
-                self.screen
-                    .scroll_region_up(self.scroll_top, self.scroll_bottom, n);
+                self.screen.scroll_region_up_within(
+                    self.scroll_top,
+                    self.scroll_bottom,
+                    self.scroll_left,
+                    self.scroll_right,
+                    n,
+                );
                 if self.screen.grid.viewport_offset() > 0 {
                     self.screen.grid.set_needs_auto_scroll();
                 }
@@ -373,29 +404,44 @@ impl Terminal {
             }
             b'T' => {
                 let n = params.first().copied().unwrap_or(1) as usize;
-                self.screen
-                    .scroll_region_down(self.scroll_top, self.scroll_bottom, n);
+                self.screen.scroll_region_down_within(
+                    self.scroll_top,
+                    self.scroll_bottom,
+                    self.scroll_left,
+                    self.scroll_right,
+                    n,
+                );
                 true
             }
             b'L' => {
                 let n = params.first().copied().unwrap_or(1) as usize;
-                let cursor_row = self.cursor.row;
-                if n > 0 && cursor_row >= self.scroll_top && cursor_row <= self.scroll_bottom {
+                if self.cursor_in_scroll_region() {
+                    let cursor_row = self.cursor.row;
                     let max_n = self.scroll_bottom - cursor_row + 1;
                     let n = n.min(max_n);
-                    self.screen
-                        .scroll_region_down(cursor_row, self.scroll_bottom, n);
+                    self.screen.scroll_region_down_within(
+                        cursor_row,
+                        self.scroll_bottom,
+                        self.scroll_left,
+                        self.scroll_right,
+                        n,
+                    );
                 }
                 true
             }
             b'M' => {
                 let n = params.first().copied().unwrap_or(1) as usize;
-                let cursor_row = self.cursor.row;
-                if n > 0 && cursor_row >= self.scroll_top && cursor_row <= self.scroll_bottom {
+                if self.cursor_in_scroll_region() {
+                    let cursor_row = self.cursor.row;
                     let max_n = self.scroll_bottom - cursor_row + 1;
                     let n = n.min(max_n);
-                    self.screen
-                        .scroll_region_up(cursor_row, self.scroll_bottom, n);
+                    self.screen.scroll_region_up_within(
+                        cursor_row,
+                        self.scroll_bottom,
+                        self.scroll_left,
+                        self.scroll_right,
+                        n,
+                    );
                     if self.screen.grid.viewport_offset() > 0 {
                         self.screen.grid.set_needs_auto_scroll();
                     }
@@ -405,13 +451,13 @@ impl Terminal {
             b'@' => {
                 let n = params.first().copied().unwrap_or(1) as usize;
                 self.screen
-                    .insert_chars(self.cursor.row, self.cursor.col, n);
+                    .insert_chars(self.cursor.row, self.cursor.col, n, self.scroll_right);
                 true
             }
             b'P' => {
                 let n = params.first().copied().unwrap_or(1) as usize;
                 self.screen
-                    .delete_chars(self.cursor.row, self.cursor.col, n);
+                    .delete_chars(self.cursor.row, self.cursor.col, n, self.scroll_right);
                 true
             }
             b'X' => {
@@ -457,6 +503,8 @@ impl Terminal {
         }
         self.scroll_top = 0;
         self.scroll_bottom = rows.saturating_sub(1);
+        self.scroll_left = 0;
+        self.scroll_right = cols.saturating_sub(1);
         self.pending_wrap = false;
     }
 
@@ -680,6 +728,16 @@ impl Terminal {
         result
     }
 
+    /// Whether the cursor lies within both the vertical (top/bottom) and
+    /// horizontal (left/right) scroll margins. Line-editing ops (IL/DL) are
+    /// no-ops when it does not.
+    fn cursor_in_scroll_region(&self) -> bool {
+        self.cursor.row >= self.scroll_top
+            && self.cursor.row <= self.scroll_bottom
+            && self.cursor.col >= self.scroll_left
+            && self.cursor.col <= self.scroll_right
+    }
+
     fn wrap_if_needed(&mut self) {
         if self.pending_wrap {
             self.pending_wrap = false;
@@ -688,7 +746,7 @@ impl Terminal {
             if let Some(row) = self.screen.grid.row_mut(self.cursor.row) {
                 row.wrapped = true;
             }
-            self.cursor.col = 0;
+            self.cursor.col = carriage_return_col(self.cursor.col, self.scroll_left);
             self.cursor.row += 1;
             if self.cursor.row > self.scroll_bottom {
                 self.cursor.row = self.scroll_bottom;
@@ -708,7 +766,9 @@ impl Terminal {
         if width == 2 && cols < 2 {
             return;
         }
-        if width == 2 && self.cursor.col + 1 >= cols {
+        let (right_edge, _) =
+            wrap_bounds(self.cursor.col, cols, self.scroll_left, self.scroll_right);
+        if width == 2 && self.cursor.col + 1 > right_edge {
             if self.autowrap {
                 self.pending_wrap = true;
                 self.wrap_if_needed();
@@ -742,7 +802,9 @@ impl Terminal {
             }
         }
 
-        if self.cursor.col + width < cols {
+        let (right_edge, _) =
+            wrap_bounds(self.cursor.col, cols, self.scroll_left, self.scroll_right);
+        if self.cursor.col + width <= right_edge {
             self.cursor.col += width;
         } else if self.autowrap {
             self.pending_wrap = true;
@@ -752,7 +814,7 @@ impl Terminal {
     fn line_feed_fast(&mut self) {
         if self.pending_wrap {
             self.pending_wrap = false;
-            self.cursor.col = 0;
+            self.cursor.col = carriage_return_col(self.cursor.col, self.scroll_left);
         }
         let rows = self.screen.grid.rows();
         if self.cursor.row == self.scroll_bottom {
@@ -768,8 +830,13 @@ impl Terminal {
     }
 
     fn scroll_up_fast(&mut self) {
-        self.screen
-            .scroll_region_up(self.scroll_top, self.scroll_bottom, 1);
+        self.screen.scroll_region_up_within(
+            self.scroll_top,
+            self.scroll_bottom,
+            self.scroll_left,
+            self.scroll_right,
+            1,
+        );
         if self.screen.grid.viewport_offset() > 0 {
             self.screen.grid.set_needs_auto_scroll();
         }
@@ -790,7 +857,7 @@ impl Terminal {
                 }
                 0x0D => {
                     self.pending_wrap = false;
-                    self.cursor.col = 0;
+                    self.cursor.col = carriage_return_col(self.cursor.col, self.scroll_left);
                     i += 1;
                 }
                 0x08 => {
@@ -841,6 +908,9 @@ impl Terminal {
             working_directory: &mut self.working_directory,
             scroll_top: &mut self.scroll_top,
             scroll_bottom: &mut self.scroll_bottom,
+            scroll_left: &mut self.scroll_left,
+            scroll_right: &mut self.scroll_right,
+            left_right_margin_mode: &mut self.left_right_margin_mode,
             origin_mode: &mut self.origin_mode,
             application_cursor_mode: &mut self.application_cursor_mode,
             synchronized_output: &mut self.synchronized_output,
@@ -1057,6 +1127,74 @@ fn erase_line_impl(screen: &mut Screen, cursor: &Cursor, mode: u16) {
     }
 }
 
+/// Target column for cursor-forward (CUF), honoring the right margin when the
+/// cursor sits at or left of it; otherwise it stops at the screen edge.
+fn cursor_forward_col(col: usize, n: usize, cols: usize, right: usize) -> usize {
+    let target = col.saturating_add(n);
+    if col <= right {
+        target.min(right)
+    } else {
+        target.min(cols.saturating_sub(1))
+    }
+}
+
+/// Target column for cursor-back (CUB), honoring the left margin when the
+/// cursor sits at or right of it; otherwise it stops at column 0.
+fn cursor_back_col(col: usize, n: usize, left: usize) -> usize {
+    let target = col.saturating_sub(n);
+    if col >= left {
+        target.max(left)
+    } else {
+        target
+    }
+}
+
+/// Column the cursor returns to on carriage return: the left margin when the
+/// cursor is at or past it, otherwise column 0.
+fn carriage_return_col(col: usize, left: usize) -> usize {
+    if col >= left { left } else { 0 }
+}
+
+/// Right edge at which autowrap triggers, and the column to wrap to. Within the
+/// horizontal margins this is `(right_margin, left_margin)`; outside them it is
+/// `(screen_edge, 0)`.
+fn wrap_bounds(col: usize, cols: usize, left: usize, right: usize) -> (usize, usize) {
+    if col <= right {
+        (right, left)
+    } else {
+        (cols.saturating_sub(1), 0)
+    }
+}
+
+/// Apply DECSLRM (`CSI Pl ; Pr s`), setting the left/right margins. Returns
+/// whether a valid region was applied. Parameters are 1-based; 0/absent means
+/// the respective screen edge. A region narrower than two columns is rejected.
+fn decslrm_apply(
+    params: &[u16],
+    cols: usize,
+    scroll_left: &mut usize,
+    scroll_right: &mut usize,
+) -> bool {
+    if cols == 0 {
+        return false;
+    }
+    let left_param = params.first().copied().unwrap_or(0) as usize;
+    let right_param = params.get(1).copied().unwrap_or(0) as usize;
+    let left = left_param.saturating_sub(1);
+    let right = if right_param == 0 {
+        cols - 1
+    } else {
+        (right_param - 1).min(cols - 1)
+    };
+    if left < right && right < cols {
+        *scroll_left = left;
+        *scroll_right = right;
+        true
+    } else {
+        false
+    }
+}
+
 fn sgr_apply_impl(current_style: &mut Style, params: &[u16]) {
     let mut i = 0;
     while i < params.len() {
@@ -1166,6 +1304,9 @@ struct Performer<'a> {
     working_directory: &'a mut Option<String>,
     scroll_top: &'a mut usize,
     scroll_bottom: &'a mut usize,
+    scroll_left: &'a mut usize,
+    scroll_right: &'a mut usize,
+    left_right_margin_mode: &'a mut bool,
     origin_mode: &'a mut bool,
     application_cursor_mode: &'a mut bool,
     synchronized_output: &'a mut bool,
@@ -1183,6 +1324,13 @@ fn push_response(buf: &mut Vec<u8>, response: &[u8]) {
 }
 
 impl Performer<'_> {
+    fn cursor_in_scroll_region(&self) -> bool {
+        self.cursor.row >= *self.scroll_top
+            && self.cursor.row <= *self.scroll_bottom
+            && self.cursor.col >= *self.scroll_left
+            && self.cursor.col <= *self.scroll_right
+    }
+
     fn wrap_if_needed(&mut self) {
         if *self.pending_wrap {
             *self.pending_wrap = false;
@@ -1191,7 +1339,7 @@ impl Performer<'_> {
             if let Some(row) = self.screen.grid.row_mut(self.cursor.row) {
                 row.wrapped = true;
             }
-            self.cursor.col = 0;
+            self.cursor.col = carriage_return_col(self.cursor.col, *self.scroll_left);
             self.cursor.row += 1;
             if self.cursor.row > *self.scroll_bottom {
                 self.cursor.row = *self.scroll_bottom;
@@ -1211,7 +1359,9 @@ impl Performer<'_> {
         if width == 2 && cols < 2 {
             return;
         }
-        if width == 2 && self.cursor.col + 1 >= cols {
+        let (right_edge, _) =
+            wrap_bounds(self.cursor.col, cols, *self.scroll_left, *self.scroll_right);
+        if width == 2 && self.cursor.col + 1 > right_edge {
             if *self.autowrap {
                 *self.pending_wrap = true;
                 self.wrap_if_needed();
@@ -1245,7 +1395,9 @@ impl Performer<'_> {
             }
         }
 
-        if self.cursor.col + width < cols {
+        let (right_edge, _) =
+            wrap_bounds(self.cursor.col, cols, *self.scroll_left, *self.scroll_right);
+        if self.cursor.col + width <= right_edge {
             self.cursor.col += width;
         } else if *self.autowrap {
             *self.pending_wrap = true;
@@ -1255,7 +1407,7 @@ impl Performer<'_> {
     fn line_feed(&mut self) {
         if *self.pending_wrap {
             *self.pending_wrap = false;
-            self.cursor.col = 0;
+            self.cursor.col = carriage_return_col(self.cursor.col, *self.scroll_left);
         }
         let rows = self.screen.grid.rows();
         if self.cursor.row == *self.scroll_bottom {
@@ -1270,7 +1422,10 @@ impl Performer<'_> {
     fn scroll_up(&mut self) {
         let top = *self.scroll_top;
         let bottom = *self.scroll_bottom;
-        self.screen.scroll_region_up(top, bottom, 1);
+        let left = *self.scroll_left;
+        let right = *self.scroll_right;
+        self.screen
+            .scroll_region_up_within(top, bottom, left, right, 1);
         if self.screen.grid.viewport_offset() > 0 {
             self.screen.grid.set_needs_auto_scroll();
         }
@@ -1294,6 +1449,9 @@ impl Performer<'_> {
         *self.bracketed_paste = false;
         *self.scroll_top = 0;
         *self.scroll_bottom = rows.saturating_sub(1);
+        *self.scroll_left = 0;
+        *self.scroll_right = cols.saturating_sub(1);
+        *self.left_right_margin_mode = false;
         *self.origin_mode = false;
         *self.application_cursor_mode = false;
         *self.synchronized_output = false;
@@ -1359,6 +1517,8 @@ impl Performer<'_> {
         *self.pending_wrap = false;
         *self.scroll_top = 0;
         *self.scroll_bottom = rows.saturating_sub(1);
+        *self.scroll_left = 0;
+        *self.scroll_right = cols.saturating_sub(1);
         *self.origin_mode = false;
         *self.application_cursor_mode = false;
     }
@@ -1407,7 +1567,7 @@ impl Performer<'_> {
                 *self.origin_mode = enabled;
                 if enabled {
                     self.cursor.row = *self.scroll_top;
-                    self.cursor.col = 0;
+                    self.cursor.col = *self.scroll_left;
                 }
             }
             7 => *self.autowrap = enabled,
@@ -1434,6 +1594,15 @@ impl Performer<'_> {
             1004 => *self.focus_reporting = enabled,
             1006 => *self.sgr_mouse = enabled,
             1015 => *self.urxvt_mouse = enabled,
+            // DECLRMM (mode 69): enable/disable left/right margin support. Turning
+            // it off resets the margins to the full screen width.
+            69 => {
+                *self.left_right_margin_mode = enabled;
+                if !enabled {
+                    *self.scroll_left = 0;
+                    *self.scroll_right = self.screen.grid.cols().saturating_sub(1);
+                }
+            }
             // Legacy alternate screen (mode 47): switch buffers without saving or
             // restoring the cursor, the same behavior as 1047 in this model.
             47 if enabled => self.enter_alternate_screen_without_cursor_save(),
@@ -1462,6 +1631,7 @@ impl Performer<'_> {
             1004 if *self.focus_reporting => 1,
             1006 if *self.sgr_mouse => 1,
             1015 if *self.urxvt_mouse => 1,
+            69 if *self.left_right_margin_mode => 1,
             47 if self.alt_screen.is_some() => 1,
             1047 if self.alt_screen.is_some() => 1,
             1049 if self.alt_screen.is_some() => 1,
@@ -1596,7 +1766,7 @@ impl vte::Perform for Performer<'_> {
             0x0A..=0x0C => self.line_feed(),
             0x0D => {
                 *self.pending_wrap = false;
-                self.cursor.col = 0;
+                self.cursor.col = carriage_return_col(self.cursor.col, *self.scroll_left);
             }
             0x08 => {
                 *self.pending_wrap = false;
@@ -1686,11 +1856,12 @@ impl vte::Perform for Performer<'_> {
             }
             'C' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
-                self.cursor.col = (self.cursor.col + n).min(self.screen.grid.cols() - 1);
+                let cols = self.screen.grid.cols();
+                self.cursor.col = cursor_forward_col(self.cursor.col, n, cols, *self.scroll_right);
             }
             'D' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
-                self.cursor.col = self.cursor.col.saturating_sub(n);
+                self.cursor.col = cursor_back_col(self.cursor.col, n, *self.scroll_left);
             }
             'H' => {
                 let row = params.first().copied().unwrap_or(1).max(1) as usize;
@@ -1698,10 +1869,12 @@ impl vte::Perform for Performer<'_> {
                 if *self.origin_mode {
                     let abs_row = *self.scroll_top + row.saturating_sub(1);
                     self.cursor.row = abs_row.min(*self.scroll_bottom);
+                    self.cursor.col =
+                        (*self.scroll_left + col.saturating_sub(1)).min(*self.scroll_right);
                 } else {
                     self.cursor.row = (row.saturating_sub(1)).min(self.screen.grid.rows() - 1);
+                    self.cursor.col = (col.saturating_sub(1)).min(self.screen.grid.cols() - 1);
                 }
-                self.cursor.col = (col.saturating_sub(1)).min(self.screen.grid.cols() - 1);
             }
             'J' => {
                 let mode = params.first().copied().unwrap_or(0);
@@ -1719,7 +1892,24 @@ impl vte::Perform for Performer<'_> {
                     .lookup_or_insert(self.current_style.clone());
             }
             's' => {
-                *self.saved_cursor = self.cursor.clone();
+                if *self.left_right_margin_mode {
+                    // DECSLRM: set left/right margins and home the cursor.
+                    let cols = self.screen.grid.cols();
+                    if decslrm_apply(&params, cols, self.scroll_left, self.scroll_right) {
+                        self.cursor.row = if *self.origin_mode {
+                            *self.scroll_top
+                        } else {
+                            0
+                        };
+                        self.cursor.col = if *self.origin_mode {
+                            *self.scroll_left
+                        } else {
+                            0
+                        };
+                    }
+                } else {
+                    *self.saved_cursor = self.cursor.clone();
+                }
             }
             'u' => {
                 self.cursor.row = self.saved_cursor.row.min(self.screen.grid.rows() - 1);
@@ -1749,41 +1939,65 @@ impl vte::Perform for Performer<'_> {
                         *self.scroll_top = top;
                         *self.scroll_bottom = bottom;
                         self.cursor.row = if *self.origin_mode { top } else { 0 };
-                        self.cursor.col = 0;
+                        self.cursor.col = if *self.origin_mode {
+                            *self.scroll_left
+                        } else {
+                            0
+                        };
                     }
                 }
             }
             'S' => {
                 let n = params.first().copied().unwrap_or(1) as usize;
-                self.screen
-                    .scroll_region_up(*self.scroll_top, *self.scroll_bottom, n);
+                self.screen.scroll_region_up_within(
+                    *self.scroll_top,
+                    *self.scroll_bottom,
+                    *self.scroll_left,
+                    *self.scroll_right,
+                    n,
+                );
                 if self.screen.grid.viewport_offset() > 0 {
                     self.screen.grid.set_needs_auto_scroll();
                 }
             }
             'T' => {
                 let n = params.first().copied().unwrap_or(1) as usize;
-                self.screen
-                    .scroll_region_down(*self.scroll_top, *self.scroll_bottom, n);
+                self.screen.scroll_region_down_within(
+                    *self.scroll_top,
+                    *self.scroll_bottom,
+                    *self.scroll_left,
+                    *self.scroll_right,
+                    n,
+                );
             }
             'L' => {
                 let n = params.first().copied().unwrap_or(1) as usize;
-                let cursor_row = self.cursor.row;
-                if n > 0 && cursor_row >= *self.scroll_top && cursor_row <= *self.scroll_bottom {
+                if self.cursor_in_scroll_region() {
+                    let cursor_row = self.cursor.row;
                     let max_n = *self.scroll_bottom - cursor_row + 1;
                     let n = n.min(max_n);
-                    self.screen
-                        .scroll_region_down(cursor_row, *self.scroll_bottom, n);
+                    self.screen.scroll_region_down_within(
+                        cursor_row,
+                        *self.scroll_bottom,
+                        *self.scroll_left,
+                        *self.scroll_right,
+                        n,
+                    );
                 }
             }
             'M' => {
                 let n = params.first().copied().unwrap_or(1) as usize;
-                let cursor_row = self.cursor.row;
-                if n > 0 && cursor_row >= *self.scroll_top && cursor_row <= *self.scroll_bottom {
+                if self.cursor_in_scroll_region() {
+                    let cursor_row = self.cursor.row;
                     let max_n = *self.scroll_bottom - cursor_row + 1;
                     let n = n.min(max_n);
-                    self.screen
-                        .scroll_region_up(cursor_row, *self.scroll_bottom, n);
+                    self.screen.scroll_region_up_within(
+                        cursor_row,
+                        *self.scroll_bottom,
+                        *self.scroll_left,
+                        *self.scroll_right,
+                        n,
+                    );
                     if self.screen.grid.viewport_offset() > 0 {
                         self.screen.grid.set_needs_auto_scroll();
                     }
@@ -1792,12 +2006,12 @@ impl vte::Perform for Performer<'_> {
             '@' => {
                 let n = params.first().copied().unwrap_or(1) as usize;
                 self.screen
-                    .insert_chars(self.cursor.row, self.cursor.col, n);
+                    .insert_chars(self.cursor.row, self.cursor.col, n, *self.scroll_right);
             }
             'P' => {
                 let n = params.first().copied().unwrap_or(1) as usize;
                 self.screen
-                    .delete_chars(self.cursor.row, self.cursor.col, n);
+                    .delete_chars(self.cursor.row, self.cursor.col, n, *self.scroll_right);
             }
             'X' => {
                 let n = params.first().copied().unwrap_or(1) as usize;

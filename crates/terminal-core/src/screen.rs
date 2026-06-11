@@ -344,12 +344,111 @@ impl Screen {
         }
     }
 
-    pub fn insert_chars(&mut self, row: usize, col: usize, n: usize) {
+    /// Scroll a region up by `n` lines within the column band `[left, right]`.
+    /// A full-width band delegates to the scrollback-aware row-rotation path;
+    /// a narrower band (active left/right margins) shifts cells within the band
+    /// and never feeds scrollback (partial-width content is not history).
+    pub fn scroll_region_up_within(
+        &mut self,
+        top: usize,
+        bottom: usize,
+        left: usize,
+        right: usize,
+        n: usize,
+    ) {
         let cols = self.grid.cols();
-        if col >= cols {
+        if left == 0 && right + 1 >= cols {
+            self.scroll_region_up(top, bottom, n);
             return;
         }
-        let n = n.min(cols - col);
+        if top > bottom || right < left || right >= cols {
+            return;
+        }
+        let n = n.min(bottom + 1 - top);
+        if n == 0 {
+            return;
+        }
+        let band: Vec<Vec<Cell>> = ((top + n)..=bottom)
+            .map(|r| {
+                self.grid
+                    .row(r)
+                    .map(|row| row.cells[left..=right].to_vec())
+                    .unwrap_or_default()
+            })
+            .collect();
+        for (idx, dst) in (top..=(bottom - n)).enumerate() {
+            self.write_cell_band(dst, left, &band[idx]);
+        }
+        for r in (bottom + 1 - n)..=bottom {
+            self.erase_range(r, r + 1, left, right + 1);
+        }
+    }
+
+    /// Mirror of [`Screen::scroll_region_up_within`] for downward scrolling.
+    pub fn scroll_region_down_within(
+        &mut self,
+        top: usize,
+        bottom: usize,
+        left: usize,
+        right: usize,
+        n: usize,
+    ) {
+        let cols = self.grid.cols();
+        if left == 0 && right + 1 >= cols {
+            self.scroll_region_down(top, bottom, n);
+            return;
+        }
+        if top > bottom || right < left || right >= cols {
+            return;
+        }
+        let n = n.min(bottom + 1 - top);
+        if n == 0 {
+            return;
+        }
+        let band: Vec<Vec<Cell>> = (top..=(bottom - n))
+            .map(|r| {
+                self.grid
+                    .row(r)
+                    .map(|row| row.cells[left..=right].to_vec())
+                    .unwrap_or_default()
+            })
+            .collect();
+        for (idx, dst) in ((top + n)..=bottom).enumerate() {
+            self.write_cell_band(dst, left, &band[idx]);
+        }
+        for r in top..(top + n) {
+            self.erase_range(r, r + 1, left, right + 1);
+        }
+    }
+
+    /// Replace a row's `[left, left + cells.len())` band with `cells`, balancing
+    /// style ref-counts: old cells are released by `erase_range`, the cloned
+    /// cells re-acquire their refs.
+    fn write_cell_band(&mut self, row: usize, left: usize, cells: &[Cell]) {
+        if cells.is_empty() {
+            return;
+        }
+        self.erase_range(row, row + 1, left, left + cells.len());
+        if let Some(r) = self.grid.row_mut(row) {
+            r.styled = true;
+            for (i, cell) in cells.iter().enumerate() {
+                r.cells[left + i] = cell.clone();
+            }
+        }
+        for cell in cells {
+            self.styles.use_(cell.style_id);
+        }
+    }
+
+    /// Insert `n` blank cells at `col`, shifting the band `[col, right]` to the
+    /// right. Cells beyond `right` (the right margin) are left untouched.
+    pub fn insert_chars(&mut self, row: usize, col: usize, n: usize, right: usize) {
+        let cols = self.grid.cols();
+        let end = (right + 1).min(cols);
+        if col >= end {
+            return;
+        }
+        let n = n.min(end - col);
         if n == 0 {
             return;
         }
@@ -364,8 +463,8 @@ impl Screen {
         }
 
         if let Some(r) = self.grid.row_mut(row) {
-            let saved: Vec<Cell> = r.cells[col..cols - n].to_vec();
-            self.erase_range(row, row + 1, col, cols);
+            let saved: Vec<Cell> = r.cells[col..end - n].to_vec();
+            self.erase_range(row, row + 1, col, end);
             if let Some(r2) = self.grid.row_mut(row) {
                 for (i, cell) in saved.into_iter().enumerate() {
                     let dest = col + n + i;
@@ -377,19 +476,24 @@ impl Screen {
         }
     }
 
-    pub fn delete_chars(&mut self, row: usize, col: usize, n: usize) {
+    /// Delete `n` cells at `col`, shifting the band `[col, right]` left and
+    /// filling the vacated cells at the right margin. Cells beyond `right` are
+    /// left untouched.
+    pub fn delete_chars(&mut self, row: usize, col: usize, n: usize, right: usize) {
         let cols = self.grid.cols();
-        if col >= cols {
+        let region_end = (right + 1).min(cols);
+        if col >= region_end {
             return;
         }
-        let end = col.saturating_add(n.min(cols - col));
-        let (start, end) = self.expand_wide_range(row, col, end);
+        let raw_end = col.saturating_add(n.min(region_end - col));
+        let (start, end) = self.expand_wide_range(row, col, raw_end);
+        let end = end.min(region_end);
         if start >= end {
             return;
         }
         if let Some(r) = self.grid.row_mut(row) {
-            let saved: Vec<Cell> = r.cells[end..cols].to_vec();
-            self.erase_range(row, row + 1, start, cols);
+            let saved: Vec<Cell> = r.cells[end..region_end].to_vec();
+            self.erase_range(row, row + 1, start, region_end);
             if let Some(r2) = self.grid.row_mut(row) {
                 for (i, cell) in saved.into_iter().enumerate() {
                     r2.cells[start + i] = cell.clone();
