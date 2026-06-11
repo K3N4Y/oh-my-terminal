@@ -1,0 +1,295 @@
+# Architecture
+
+Oh My Terminal is a native, GPU-rendered Linux terminal emulator built as a
+Rust workspace. This document describes the crate boundaries, data flow,
+concurrency model, and rendering pipeline as of v0.1.0.
+
+## Workspace Crates
+
+```
+crates/
+  terminal-app/         Application shell, winit event loop, pane management
+  terminal-runtime/     Multi-threaded PTY I/O (reader/writer/monitor workers)
+  terminal-pty/         PTY lifecycle: openpty, fork/exec, resize, reap
+  terminal-core/        VT parser, grid, screen, scrollback, styles, selection
+  terminal-font/        Font discovery, glyph rasterization, atlas allocation
+  terminal-renderer/    wgpu GPU rendering, shaders, frame preparation
+```
+
+### Dependency Graph
+
+```
+terminal-core (zero internal deps)
+    ↑
+terminal-font     terminal-pty
+    ↑                ↑
+terminal-renderer  terminal-runtime (depends on core + pty)
+    ↑                   ↑
+        terminal-app (depends on everything)
+```
+
+**Invariant:** Application features depend on the core; the core never depends on
+the application. The renderer consumes immutable terminal views; it never owns
+terminal semantics.
+
+## Crate Responsibilities
+
+### `terminal-core` — Terminal Semantics
+
+Owns all terminal state and VT/xterm emulation. No OS or GPU resources.
+
+- State machine: `Terminal` struct wrapping `Screen` (grid + styles) and parser.
+- **Dual-path parser:** SIMD fast-path for plain ASCII text (via `memchr`) plus a
+  CSI fast-path that intercepts simple control sequences (`ESC [ params letter`)
+  before the `vte` parser. Full `vte::Perform` implementation handles complex
+  sequences (OSC, DCS, intermediates, private modes).
+- **Grid:** `Vec<Row>` where each `Row` is `Vec<Cell>`. Dirty tracking at row
+  granularity (`Vec<bool>`).
+- **Cell:** Compact 8-byte representation using a deduplicated `StyleTable`
+  (open-addressing + Robin Hood hashing, ref-counted `u16` handles).
+  ```
+  struct Cell { character: char, style_id: u16, flags: CellFlags }
+  // 8 bytes (down from 16 bytes with inlined Style)
+  ```
+- **Scrollback:** Doubly-linked list of 256-row `Page` allocations, 10K rows
+  default. O(1) append via paged allocation.
+- **Selection:** Linear selection with anchor + head in absolute logical
+  coordinates; copy-on-select to primary clipboard.
+- **URL detection:** Scans visible text for `http://`, `https://`, `ftp://`,
+  `file://`, `www.` prefixes; produces clickable spans.
+
+Key types: `Terminal`, `Screen`, `Grid`, `Cell`, `Style`, `StyleTable`,
+`ScrollbackBuffer`, `Selection`, `Links`.
+
+### `terminal-pty` — PTY Lifecycle
+
+Owns Linux PTY and child-process lifecycle. Linux-only via `nix` + `libc`.
+
+- `openpty()` → `fork()`/`exec()` with `setsid` for controlling terminal.
+- Sets `TERM=xterm-256color`, `COLORTERM=truecolor`.
+- Configurable working directory via OSC 7 tracking.
+- `SIGWINCH` resize notification via `TIOCSWINSZ`.
+- Graceful shutdown: `SIGTERM` → 250ms wait → `SIGKILL`.
+- Exit code captured and reported to runtime.
+
+### `terminal-font` — Font System
+
+Owns font discovery, glyph rasterization, and atlas management.
+
+- System font discovery via `fontdb` with monospace fallback chain.
+- Glyph rasterization via `swash` with alpha rendering.
+- 4-face family: normal, bold, italic, bold+italic.
+- Shelf-based atlas allocator (1024x1024 default) with LRU glyph cache.
+- Incremental dirty region tracking for GPU atlas uploads.
+- Replacement glyph fallback when atlas is full.
+
+### `terminal-renderer` — GPU Rendering
+
+Owns all `wgpu` resources: device, queue, surface, pipelines, buffers, textures.
+
+**Three render passes per frame:**
+1. **Panel chrome** — Rounded rectangle SDF for pane borders.
+2. **Backgrounds** — Cell background colors and cursor overlay.
+3. **Glyphs** — Textured quads referencing the glyph atlas.
+
+**Instance-based rendering:** One draw call per pass using instanced quads.
+Frame builder caches per-row data; only dirty rows are rebuilt each frame.
+
+**WGSL shaders** with sRGB-to-linear correction for correct alpha blending.
+Dynamic GPU buffer resizing (powers of two). Background color culling skips
+default-bg cells.
+
+Key types: `Renderer`, `FrameBuilder`, `Gpu`, `Palette`.
+
+### `terminal-runtime` — I/O Workers
+
+Owns thread lifetime, channel topology, and backpressure.
+
+**Three worker threads:**
+- **Reader:** Blocking `poll()` on PTY fd + eventfd for shutdown. Processes
+  bytes through `terminal.process()` directly (parser lives in reader thread).
+  Sends `OutputProcessed` signal to main thread.
+- **Writer:** Drains bounded write queue, writes stdin bytes to PTY.
+- **Monitor:** `waitpid()` for child exit, signals main thread on exit.
+
+**Channels:** Bounded `crossbeam_channel` for input and output. `eventfd`-based
+shutdown signaling enables zero-CPU idle (blocking poll).
+
+### `terminal-app` — Application Shell
+
+Owns `winit` event loop, window, pane layout, input handling, and config.
+
+- **Layout:** Hyprland-style "dwindle" binary tree split. Max 8 panes.
+  Auto-flips split axis based on aspect ratio.
+- **Per-pane state:** Independent `Terminal`, PTY, frame builder, selection.
+- **Keyboard:** Ctrl+Shift+Enter (split), Ctrl+Shift+Tab (cycle focus),
+  Ctrl+Shift+W (close pane), Ctrl+Shift+C (copy selection).
+- **Mouse:** Click-to-focus, left-drag selection, middle-click paste (primary),
+  scroll wheel and PageUp/PageDown for scrollback.
+- **Clipboard:** `wl-copy`/`wl-paste` (Wayland) with `xclip` fallback (X11).
+- **Config:** TOML at `~/.config/oh-my-terminal/config.toml`. Font family/size,
+  16 ANSI colors, fg/bg/cursor/selection colors, window blur/opacity,
+  pane chrome (gap, radius, border).
+
+Key types: `Pane`, `Layout`, `Config`, `WindowChrome`, `Geometry`.
+
+## Data Flow
+
+### Output (PTY → Screen)
+
+```
+shell → PTY reader thread (blocking poll)
+      → terminal.process() (parser runs here)
+      → OutputProcessed signal → main thread
+      → FrameBuilder reads immutable Terminal view
+      → GPU render pass
+```
+
+### Input (Keyboard → Shell)
+
+```
+winit keyboard event → input encoder
+                     → bounded write queue
+                     → PTY writer thread → shell
+```
+
+### Resize
+
+```
+window pixels → font cell metrics → rows/columns
+              → terminal.resize() + PTY TIOCSWINSZ
+              → full frame rebuild
+```
+
+## Concurrency Model
+
+- PTY reader owns its fd and reusable read buffer.
+- PTY writer owns serialized writes.
+- Exactly one owner mutates `Terminal` (via `Arc<Mutex<Terminal>>`).
+- Rendering receives a stable immutable view for each frame.
+- GPU resources remain on the main thread (`winit` constraint).
+- Shutdown uses cancellation + channel closure; all workers joined.
+
+## Rendering Pipeline
+
+```
+FrameBuilder::prepare()
+  ├── For each visible row:
+  │     ├── If row is clean and cached → reuse cache
+  │     └── If row is dirty → rebuild:
+  │           ├── Emit background instances (skip default bg)
+  │           ├── Emit glyph instances (rasterize if not in atlas)
+  │           └── Apply selection highlight overlay
+  ├── Cursor: block (recolor underlying glyph), underline, or beam
+  └── Panel chrome: rounded rect SDF quads per pane
+
+GPU passes (in order):
+  1. Chrome pass  → WGSL SDF rounded rectangles
+  2. Background pass → colored quads per cell
+  3. Glyph pass  → textured quads with atlas UV coordinates
+```
+
+### Dirty Tracking
+
+Rows are marked dirty on any mutation (character write, erase, scroll, style
+change, selection change). Frame builder caches per-row instance ranges.
+On resize or viewport scroll, all rows are marked dirty and cache is
+invalidated.
+
+## Configuration
+
+Path: `~/.config/oh-my-terminal/config.toml`
+Format: TOML with graceful degradation (every field falls back to Nord defaults).
+
+```toml
+font-family = "Fira Code"
+font-size = 14
+
+[palette]
+foreground = "#D8DEE9"
+background = "#2E3440"
+# ... 16 ANSI colors ...
+
+[window]
+opacity = 0.95
+blur = true
+
+[pane]
+gap = 4
+radius = 8
+border-width = 2
+border-color = "#81A1C1"
+```
+
+## Protocol Support
+
+### Implemented
+- SGR attributes: bold, italic, underline, inverse, 24-bit true color, 256-color
+- Cursor styles: block, underline, beam (DECSCUSR) with blink
+- Mouse modes: X10, button-event, any-event tracking (SGR encoding)
+- Keyboard: legacy, CSI u (kitty), ModifyOtherKeys
+- Bracketed paste, focus reporting, synchronized output (DEC 2026)
+- OSC 0/2 (title), OSC 7 (working directory), OSC 52 (clipboard)
+- Alternate screen, scroll regions, insert/delete chars/lines
+- Reflow on resize for soft-wrapped lines
+
+### Not Yet Implemented
+- OSC 8 (explicit hyperlinks)
+- Sixel / kitty image protocol
+- DEC Special Graphics (line-drawing characters)
+- CSI subparameters
+- OSC 9/777 (notifications)
+
+## Testing
+
+| Crate | Test file | Focus |
+|-------|-----------|-------|
+| `terminal-core` | `tests/terminal_sequences.rs` | ~150 VT/ANSI parsing tests |
+| `terminal-app` | `tests/input.rs` | ~90 keyboard/mouse encoding tests |
+| `terminal-runtime` | `tests/runtime.rs` | ~15 async worker tests |
+| `terminal-renderer` | `tests/frame.rs` | ~12 frame preparation tests |
+| `terminal-font` | `tests/font_system.rs` | ~8 atlas/glyph tests |
+| `terminal-pty` | `tests/pty_session.rs` | ~3 PTY lifecycle tests |
+
+**Benchmarks:** Parser throughput (`terminal-core`) and frame preparation
+(`terminal-renderer`) via Criterion.
+
+## Performance Baseline
+
+Measured on AMD Ryzen 7 7435HS with RTX 4050:
+
+| Metric | Value |
+|--------|-------|
+| Parser throughput | ~54.9 MiB/s (mixed output) |
+| Full frame preparation | ~18 µs |
+| Dirty row preparation | ~648 ns |
+
+See `docs/performance/v1-baseline.md` for details and
+`docs/performance/optimization-roadmap.md` for pending optimizations.
+
+## Development Commands
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo bench --workspace --no-run
+cargo run -p terminal-app
+cargo build --release -p terminal-app
+```
+
+## Design Principles
+
+1. **Separation of concerns:** Core knows nothing about rendering; renderer knows
+   nothing about VT parsing; app orchestrates but never mutates terminal state
+   directly.
+2. **Bounded memory:** All queues are bounded. Scrollback is capped. Atlas is
+   fixed-size with fallback.
+3. **Dirty-first rendering:** Only changed rows generate GPU work. Full rebuilds
+   only on resize or recovery.
+4. **Zero-CPU idle:** Blocking poll with eventfd wakeup — no busy-waiting.
+5. **Pinned dependencies:** All deps use exact versions to avoid surprise
+   breakage.
+6. **Graceful degradation:** Config parse failures fall back to Nord defaults.
+   Font fallback chain reaches any monospace available. Atlas full → replacement
+   glyph.
