@@ -111,6 +111,11 @@ pub struct Terminal {
     modify_other_keys: bool,
     /// OSC 8 hyperlink id → URI mapping. Cells reference links by id via their style.
     hyperlinks: HyperlinkTable,
+    /// Test-only switch that forces delimited sequences back through the vte oracle
+    /// (`advance_vte`) instead of the hand-written `parse_sequence`, so the differential
+    /// harness can run identical input through both paths.
+    #[cfg(test)]
+    force_vte: bool,
 }
 
 impl Terminal {
@@ -151,7 +156,16 @@ impl Terminal {
             keyboard_enhancement_stack: Vec::new(),
             modify_other_keys: false,
             hyperlinks: HyperlinkTable::new(),
+            #[cfg(test)]
+            force_vte: false,
         }
+    }
+
+    /// Test-only: force delimited escape sequences through the vte oracle so the
+    /// differential harness can compare it against the hand-written parser.
+    #[cfg(test)]
+    pub(crate) fn set_force_vte(&mut self, force: bool) {
+        self.force_vte = force;
     }
 
     pub fn take_redraw_request(&mut self) -> bool {
@@ -198,7 +212,7 @@ impl Terminal {
                 Some(len) => {
                     let seq = &bytes[esc_pos..esc_pos + len];
                     if !self.try_csi_fast_path(seq) {
-                        self.advance_vte(seq);
+                        self.dispatch_delimited(seq);
                     }
                     prev = esc_pos + len;
                 }
@@ -214,7 +228,7 @@ impl Terminal {
                         // the sequence terminates.
                         self.discarding_oversized_escape = Some(discarding);
                     } else {
-                        self.advance_vte(tail);
+                        self.dispatch_delimited(tail);
                     }
                     return;
                 }
@@ -1027,6 +1041,261 @@ impl Terminal {
             hyperlinks: &mut self.hyperlinks,
         };
         self.parser.advance(&mut performer, bytes);
+    }
+
+    /// Dispatch one complete, already-framed delimited escape sequence. Routes to the
+    /// hand-written [`Terminal::parse_sequence`] in production; the differential test
+    /// harness can flip `force_vte` to send it through the vte oracle instead.
+    fn dispatch_delimited(&mut self, seq: &[u8]) {
+        #[cfg(test)]
+        if self.force_vte {
+            self.advance_vte(seq);
+            return;
+        }
+        self.parse_sequence(seq);
+    }
+
+    /// Hand-written replacement for vte on a complete delimited escape sequence. `seq[0]`
+    /// is ESC (0x1B) and the slice is exactly one whole sequence (framing already done by
+    /// [`escape_seq_len`]/[`string_control_seq_len`]). Classifies on `seq[1]` and routes to
+    /// the shared `*_dispatch_*` bodies on [`Performer`], so behavior matches the vte path.
+    fn parse_sequence(&mut self, seq: &[u8]) {
+        let Some(&kind) = seq.get(1) else {
+            // Lone ESC with no type byte: nothing dispatchable (vte would stay mid-state).
+            return;
+        };
+        match kind {
+            b'[' => self.parse_csi(seq),
+            b']' | b'P' | b'X' | b'^' | b'_' => self.parse_string_control(seq),
+            // ESC with an intermediate (0x20–0x2F) followed by a final byte, or a bare
+            // ESC + final byte (e.g. `ESC c` = RIS).
+            _ => self.parse_esc(seq),
+        }
+    }
+
+    /// Parse and dispatch a CSI sequence (`ESC [ … final`). `seq[seq.len()-1]` is the final
+    /// byte (0x40–0x7E). The region in between splits into a leading private marker plus
+    /// intermediates (collected into `intermediates`) and a numeric parameter region
+    /// (digits, `;`, `:`), mirroring vte's grammar.
+    fn parse_csi(&mut self, seq: &[u8]) {
+        debug_assert!(seq.len() >= 2);
+        let final_byte = seq[seq.len() - 1];
+        let body = &seq[2..seq.len() - 1];
+
+        // Faithful reproduction of vte's CSI sub-states (CsiEntry / CsiParam /
+        // CsiIntermediate / CsiIgnore). Params and subparams are merged into one flat list
+        // (vte's `;`/`:` both push into a shared 32-slot buffer); intermediates (0x20–0x2F)
+        // plus a *leading* private marker (`< = > ?`, 0x3C–0x3F) go into a 2-slot buffer.
+        // A private marker after the first byte, or any param byte after an intermediate,
+        // sends the whole sequence to CsiIgnore — which vte drops without dispatching.
+        #[derive(PartialEq)]
+        enum St {
+            Entry,
+            Param,
+            Intermediate,
+            Ignore,
+        }
+        const MAX_PARAMS: usize = 32;
+        const MAX_INTERMEDIATES: usize = 2;
+        let mut intermediates = [0u8; MAX_INTERMEDIATES];
+        let mut int_count = 0usize;
+        let mut params = [0u16; MAX_PARAMS];
+        let mut count = 0usize;
+        let mut val: u16 = 0;
+        let mut state = St::Entry;
+
+        // Push the pending value as a parameter (`;`/`:` boundary). Mirrors vte's
+        // push/extend, which set `ignoring` when the buffer is full but still flatten the
+        // same — so for our flat view both separators behave identically.
+        macro_rules! push_param {
+            () => {{
+                if count < MAX_PARAMS {
+                    params[count] = val;
+                    count += 1;
+                }
+                val = 0;
+            }};
+        }
+        macro_rules! collect {
+            ($b:expr) => {{
+                if int_count < MAX_INTERMEDIATES {
+                    intermediates[int_count] = $b;
+                    int_count += 1;
+                }
+            }};
+        }
+
+        for &b in body {
+            match state {
+                St::Entry => match b {
+                    0x20..=0x2F => {
+                        collect!(b);
+                        state = St::Intermediate;
+                    }
+                    0x30..=0x39 => {
+                        val = val.saturating_mul(10).saturating_add((b - b'0') as u16);
+                        state = St::Param;
+                    }
+                    0x3A | 0x3B => {
+                        push_param!();
+                        state = St::Param;
+                    }
+                    0x3C..=0x3F => {
+                        collect!(b);
+                        state = St::Param;
+                    }
+                    _ => {}
+                },
+                St::Param => match b {
+                    0x20..=0x2F => {
+                        collect!(b);
+                        state = St::Intermediate;
+                    }
+                    0x30..=0x39 => {
+                        val = val.saturating_mul(10).saturating_add((b - b'0') as u16);
+                    }
+                    0x3A | 0x3B => push_param!(),
+                    // A private-marker byte mid-parameter is invalid: vte ignores the rest.
+                    0x3C..=0x3F => state = St::Ignore,
+                    _ => {}
+                },
+                St::Intermediate => match b {
+                    0x20..=0x2F => collect!(b),
+                    // Any param byte after an intermediate is invalid → ignore the sequence.
+                    0x30..=0x3F => state = St::Ignore,
+                    _ => {}
+                },
+                St::Ignore => {}
+            }
+        }
+
+        // A sequence that fell into CsiIgnore is dropped entirely (vte returns to Ground on
+        // the final byte without dispatching).
+        if state == St::Ignore {
+            return;
+        }
+
+        // vte's CSI dispatch *always* pushes the pending parameter (0 if no digits were seen
+        // since the last separator), so even an empty parameter region yields a single `0`.
+        if count < MAX_PARAMS {
+            params[count] = val;
+            count += 1;
+        }
+
+        let mut performer = self.performer();
+        performer.csi_dispatch_flat(
+            &params[..count],
+            &intermediates[..int_count],
+            final_byte as char,
+        );
+    }
+
+    /// Parse and dispatch a string-control sequence. Only OSC (`]`) carries a payload we
+    /// act on; DCS/SOS/PM/APC (`P`/`X`/`^`/`_`) are swallowed, matching vte.
+    fn parse_string_control(&mut self, seq: &[u8]) {
+        if seq[1] != b']' {
+            // DCS / SOS / PM / APC: no-op (vte has no hooks wired for these here).
+            return;
+        }
+        // Strip the introducer (`ESC ]`) and the trailing terminator (BEL, or ST = ESC `\`).
+        let mut payload = &seq[2..];
+        if payload.last() == Some(&0x07) {
+            payload = &payload[..payload.len() - 1];
+        } else if payload.len() >= 2 && payload[payload.len() - 2] == 0x1B && payload[payload.len() - 1] == b'\\' {
+            payload = &payload[..payload.len() - 2];
+        }
+
+        // Split on `;` into &[&[u8]] without heap allocation. vte caps OSC at MAX_OSC_PARAMS
+        // (16) total fields and discards everything once full — including the bytes of any
+        // 17th+ field — so we mirror that: collect up to 16 `;`-delimited fields, then drop
+        // the remainder. (OSC 0/2/8 handlers re-join their trailing fields, so a title or URI
+        // containing `;` survives intact as long as it fits within the 16-field budget.)
+        const MAX_OSC_PARAMS: usize = 16;
+        let mut parts: [&[u8]; MAX_OSC_PARAMS] = [b""; MAX_OSC_PARAMS];
+        let mut nparts = 0usize;
+        let mut start = 0usize;
+        let mut full = false;
+        for (idx, &b) in payload.iter().enumerate() {
+            if b == b';' {
+                parts[nparts] = &payload[start..idx];
+                nparts += 1;
+                start = idx + 1;
+                if nparts == MAX_OSC_PARAMS {
+                    // Buffer full: vte ignores the rest of the string entirely.
+                    full = true;
+                    break;
+                }
+            }
+        }
+        if !full {
+            parts[nparts] = &payload[start..];
+            nparts += 1;
+        }
+
+        let mut performer = self.performer();
+        performer.osc_dispatch_impl(&parts[..nparts]);
+    }
+
+    /// Parse and dispatch an ESC sequence: optional intermediates (0x20–0x2F) followed by a
+    /// final byte (e.g. `ESC c` = RIS, or `ESC ( B` style designators we currently ignore).
+    fn parse_esc(&mut self, seq: &[u8]) {
+        // `seq` is `ESC <intermediates…> <final>`. The framing guarantees the final byte
+        // is the last byte; everything between it and ESC is intermediates (0x20–0x2F).
+        let final_byte = seq[seq.len() - 1];
+        let inter = &seq[1..seq.len() - 1];
+        let mut intermediates = [0u8; 2];
+        let mut int_count = 0usize;
+        for &b in inter {
+            if int_count < intermediates.len() {
+                intermediates[int_count] = b;
+                int_count += 1;
+            } else {
+                // Overflowed intermediates: vte would ignore the dispatch.
+                return;
+            }
+        }
+        let mut performer = self.performer();
+        performer.esc_dispatch_impl(&intermediates[..int_count], final_byte);
+    }
+
+    /// Build a [`Performer`] borrowing every field this Terminal exposes to the dispatch
+    /// bodies. Identical construction to [`Terminal::advance_vte`]; factored out so the
+    /// hand-written parser and the vte path share one borrow set.
+    fn performer(&mut self) -> Performer<'_> {
+        Performer {
+            screen: &mut self.screen,
+            cursor: &mut self.cursor,
+            saved_cursor: &mut self.saved_cursor,
+            current_style: &mut self.current_style,
+            current_style_id: &mut self.current_style_id,
+            pending_wrap: &mut self.pending_wrap,
+            autowrap: &mut self.autowrap,
+            alt_screen: &mut self.alt_screen,
+            alt_saved_cursor: &mut self.alt_saved_cursor,
+            alt_origin_mode: &mut self.alt_origin_mode,
+            alt_application_cursor_mode: &mut self.alt_application_cursor_mode,
+            bracketed_paste: &mut self.bracketed_paste,
+            pending_responses: &mut self.pending_responses,
+            pending_events: &mut self.pending_events,
+            title: &mut self.title,
+            working_directory: &mut self.working_directory,
+            scroll_top: &mut self.scroll_top,
+            scroll_bottom: &mut self.scroll_bottom,
+            scroll_left: &mut self.scroll_left,
+            scroll_right: &mut self.scroll_right,
+            left_right_margin_mode: &mut self.left_right_margin_mode,
+            origin_mode: &mut self.origin_mode,
+            application_cursor_mode: &mut self.application_cursor_mode,
+            synchronized_output: &mut self.synchronized_output,
+            mouse_mode: &mut self.mouse_mode,
+            sgr_mouse: &mut self.sgr_mouse,
+            urxvt_mouse: &mut self.urxvt_mouse,
+            focus_reporting: &mut self.focus_reporting,
+            keyboard_enhancement_flags: &mut self.keyboard_enhancement_flags,
+            keyboard_enhancement_stack: &mut self.keyboard_enhancement_stack,
+            modify_other_keys: &mut self.modify_other_keys,
+            hyperlinks: &mut self.hyperlinks,
+        }
     }
 }
 
@@ -1930,25 +2199,44 @@ impl vte::Perform for Performer<'_> {
         _ignore: bool,
         action: char,
     ) {
-        *self.pending_wrap = false;
+        // Flatten vte's `;`-params and `:`-subparams into one list, exactly as the
+        // hand-written parser does, then route through the shared dispatch body.
         let params: Vec<u16> = params.iter().flat_map(|sub| sub.iter().copied()).collect();
-        if self.handle_keyboard_protocol(&params, intermediates, action) {
+        self.csi_dispatch_flat(&params, intermediates, action);
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        self.osc_dispatch_impl(params);
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        self.esc_dispatch_impl(intermediates, byte);
+    }
+}
+
+impl Performer<'_> {
+    /// Dispatch a CSI sequence from a FLAT param list (subparams already merged into
+    /// the single list, empty fields as 0). Shared by the vte `Perform` impl and the
+    /// hand-written [`Terminal::parse_sequence`].
+    fn csi_dispatch_flat(&mut self, params: &[u16], intermediates: &[u8], action: char) {
+        *self.pending_wrap = false;
+        if self.handle_keyboard_protocol(params, intermediates, action) {
             return;
         }
 
         if intermediates == b"?" {
             match action {
                 'h' => {
-                    for mode in &params {
+                    for mode in params {
                         self.set_private_mode(*mode, true);
                     }
                 }
                 'l' => {
-                    for mode in &params {
+                    for mode in params {
                         self.set_private_mode(*mode, false);
                     }
                 }
-                _ => self.handle_query(&params, intermediates, action),
+                _ => self.handle_query(params, intermediates, action),
             }
             return;
         }
@@ -1970,11 +2258,11 @@ impl vte::Perform for Performer<'_> {
         }
 
         if matches!(action, 'n' | 'c' | 't') {
-            self.handle_query(&params, intermediates, action);
+            self.handle_query(params, intermediates, action);
             return;
         }
         if action == 'p' && intermediates == [b'?', b'$'] {
-            self.handle_query(&params, intermediates, action);
+            self.handle_query(params, intermediates, action);
             return;
         }
 
@@ -2027,7 +2315,7 @@ impl vte::Perform for Performer<'_> {
                 erase_line_impl(self.screen, self.cursor, mode);
             }
             'm' => {
-                sgr_apply_impl(self.current_style, &params);
+                sgr_apply_impl(self.current_style, params);
                 *self.current_style_id = self
                     .screen
                     .styles
@@ -2037,7 +2325,7 @@ impl vte::Perform for Performer<'_> {
                 if *self.left_right_margin_mode {
                     // DECSLRM: set left/right margins and home the cursor.
                     let cols = self.screen.grid.cols();
-                    if decslrm_apply(&params, cols, self.scroll_left, self.scroll_right) {
+                    if decslrm_apply(params, cols, self.scroll_left, self.scroll_right) {
                         self.cursor.row = if *self.origin_mode {
                             *self.scroll_top
                         } else {
@@ -2163,7 +2451,9 @@ impl vte::Perform for Performer<'_> {
         }
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+    /// Dispatch an OSC sequence from its already-split params. Shared by the vte
+    /// `Perform` impl and the hand-written [`Terminal::parse_sequence`].
+    fn osc_dispatch_impl(&mut self, params: &[&[u8]]) {
         if params.is_empty() {
             return;
         }
@@ -2234,7 +2524,9 @@ impl vte::Perform for Performer<'_> {
         }
     }
 
-    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+    /// Dispatch an ESC sequence. Shared by the vte `Perform` impl and the
+    /// hand-written [`Terminal::parse_sequence`]. Today only `ESC c` (RIS) does anything.
+    fn esc_dispatch_impl(&mut self, intermediates: &[u8], byte: u8) {
         if intermediates.is_empty() && byte == b'c' {
             self.reset_state();
         }
@@ -2332,4 +2624,268 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod parser_diff_tests {
+    //! Differential harness: feed identical input through the hand-written
+    //! [`Terminal::parse_sequence`] and through the vte oracle (`force_vte`), then assert
+    //! the resulting [`Terminal`] state is byte-for-byte identical. Any divergence is a
+    //! bug in the hand-written parser.
+    use super::*;
+
+    /// Compare every observable piece of state between two terminals processed from the
+    /// same input. Panics with a descriptive message on the first mismatch.
+    fn assert_terminals_equal(a: &Terminal, b: &Terminal, label: &str) {
+        let rows = a.screen.grid.rows();
+        let cols = a.screen.grid.cols();
+        assert_eq!(
+            (rows, cols),
+            (b.screen.grid.rows(), b.screen.grid.cols()),
+            "{label}: grid dimensions differ"
+        );
+
+        // Every live grid cell: character, flags, and the *resolved* style (style ids are
+        // per-screen table indices, so compare the styles they point at, not the raw ids).
+        for r in 0..rows {
+            for c in 0..cols {
+                let ca = a.screen.grid.cell(r, c).unwrap();
+                let cb = b.screen.grid.cell(r, c).unwrap();
+                assert_eq!(
+                    ca.character, cb.character,
+                    "{label}: cell ({r},{c}) char differs: {:?} vs {:?}",
+                    ca.character, cb.character
+                );
+                assert_eq!(
+                    ca.flags, cb.flags,
+                    "{label}: cell ({r},{c}) flags differ"
+                );
+                assert_eq!(
+                    a.style(ca.style_id),
+                    b.style(cb.style_id),
+                    "{label}: cell ({r},{c}) style differs"
+                );
+            }
+        }
+
+        // Cursor.
+        assert_eq!(a.cursor.row, b.cursor.row, "{label}: cursor.row");
+        assert_eq!(a.cursor.col, b.cursor.col, "{label}: cursor.col");
+        assert_eq!(a.cursor.visible, b.cursor.visible, "{label}: cursor.visible");
+        assert_eq!(a.cursor.shape, b.cursor.shape, "{label}: cursor.shape");
+        assert_eq!(a.cursor.blink, b.cursor.blink, "{label}: cursor.blink");
+
+        // Saved cursor (DECSC / CSI s) — affects later restores.
+        assert_eq!(
+            a.saved_cursor.row, b.saved_cursor.row,
+            "{label}: saved_cursor.row"
+        );
+        assert_eq!(
+            a.saved_cursor.col, b.saved_cursor.col,
+            "{label}: saved_cursor.col"
+        );
+
+        // Current SGR style.
+        assert_eq!(
+            a.current_style, b.current_style,
+            "{label}: current_style"
+        );
+
+        // Host-facing buffers: PTY replies (DSR/DA/…) and host events (title/cwd/clipboard).
+        assert_eq!(
+            a.pending_responses, b.pending_responses,
+            "{label}: pending_responses (PTY replies) differ"
+        );
+        assert_eq!(
+            a.pending_events, b.pending_events,
+            "{label}: pending_events differ"
+        );
+
+        // Title / working directory.
+        assert_eq!(a.title, b.title, "{label}: title");
+        assert_eq!(
+            a.working_directory, b.working_directory,
+            "{label}: working_directory"
+        );
+
+        // Scroll region (vertical + horizontal margins) and margin mode.
+        assert_eq!(a.scroll_top, b.scroll_top, "{label}: scroll_top");
+        assert_eq!(a.scroll_bottom, b.scroll_bottom, "{label}: scroll_bottom");
+        assert_eq!(a.scroll_left, b.scroll_left, "{label}: scroll_left");
+        assert_eq!(a.scroll_right, b.scroll_right, "{label}: scroll_right");
+        assert_eq!(
+            a.left_right_margin_mode, b.left_right_margin_mode,
+            "{label}: left_right_margin_mode"
+        );
+
+        // Mode flags.
+        assert_eq!(a.autowrap, b.autowrap, "{label}: autowrap");
+        assert_eq!(a.origin_mode, b.origin_mode, "{label}: origin_mode");
+        assert_eq!(
+            a.application_cursor_mode, b.application_cursor_mode,
+            "{label}: application_cursor_mode"
+        );
+        assert_eq!(
+            a.synchronized_output, b.synchronized_output,
+            "{label}: synchronized_output"
+        );
+        assert_eq!(a.bracketed_paste, b.bracketed_paste, "{label}: bracketed_paste");
+        assert_eq!(a.mouse_mode, b.mouse_mode, "{label}: mouse_mode");
+        assert_eq!(a.sgr_mouse, b.sgr_mouse, "{label}: sgr_mouse");
+        assert_eq!(a.urxvt_mouse, b.urxvt_mouse, "{label}: urxvt_mouse");
+        assert_eq!(a.focus_reporting, b.focus_reporting, "{label}: focus_reporting");
+        assert_eq!(a.pending_wrap, b.pending_wrap, "{label}: pending_wrap");
+
+        // Keyboard protocol state.
+        assert_eq!(
+            a.keyboard_enhancement_flags, b.keyboard_enhancement_flags,
+            "{label}: keyboard_enhancement_flags"
+        );
+        assert_eq!(
+            a.keyboard_enhancement_stack, b.keyboard_enhancement_stack,
+            "{label}: keyboard_enhancement_stack"
+        );
+        assert_eq!(
+            a.modify_other_keys, b.modify_other_keys,
+            "{label}: modify_other_keys"
+        );
+
+        // Alternate-screen presence (full alt-grid contents are exercised when the input
+        // writes to it before switching back).
+        assert_eq!(
+            a.alt_screen.is_some(),
+            b.alt_screen.is_some(),
+            "{label}: alt_screen presence"
+        );
+    }
+
+    /// Run `input` through a fresh hand-parser Terminal and a fresh vte-oracle Terminal and
+    /// assert their resulting state matches.
+    fn check(input: &[u8], label: &str) {
+        let mut hand = Terminal::new(24, 80);
+        let mut oracle = Terminal::new(24, 80);
+        oracle.set_force_vte(true);
+        hand.process(input);
+        oracle.process(input);
+        assert_terminals_equal(&hand, &oracle, label);
+    }
+
+    #[test]
+    fn fixture_mixed_output_matches_oracle() {
+        check(
+            include_bytes!("../tests/fixtures/mixed-output.ansi"),
+            "fixture: mixed-output.ansi",
+        );
+    }
+
+    #[test]
+    fn handcrafted_csi_with_intermediates_match_oracle() {
+        let cases: &[&[u8]] = &[
+            b"\x1b[?25h",
+            b"\x1b[?25l",
+            b"\x1b[?1049h",
+            b"\x1b[?1049l",
+            b"\x1b[?1000;1006h",
+            b"\x1b[?1000;1006l",
+            b"\x1b[?2004h",
+            b"\x1b[?69h\x1b[3;40s",
+            b"\x1b[ q",
+            b"\x1b[2 q",
+            b"\x1b[6 q",
+            b"\x1b[6n",
+            b"\x1b[5n",
+            b"\x1b[0c",
+            b"\x1b[c",
+            b"\x1b[>c",
+            b"\x1b[?c",
+            b"\x1b[18t",
+            b"\x1b[?6$p",
+            b"\x1b[?25$p",
+            b"\x1b[>1u",
+            b"\x1b[=5u",
+            b"\x1b[=5;3u",
+            b"\x1b[<u",
+            b"\x1b[?u",
+            b"\x1b[>4;1m",
+            b"\x1b[>4;2m",
+            b"\x1b[3;5H",
+            b"\x1b[H",
+            b"\x1b[;5H",
+            b"\x1b[10;20r",
+            // CsiIgnore transitions: vte drops these entirely.
+            b"\x1b[ 5q",  // intermediate then digit → ignore
+            b"\x1b[2>m",  // param then non-leading private marker → ignore
+            b"\x1b[?2>h", // leading marker, param, then second marker → ignore
+            b"\x1b[$ p",  // intermediate run with no param/marker
+        ];
+        for case in cases {
+            check(case, &format!("csi: {:?}", String::from_utf8_lossy(case)));
+        }
+    }
+
+    #[test]
+    fn handcrafted_sgr_match_oracle() {
+        let cases: &[&[u8]] = &[
+            b"\x1b[1;31m",
+            b"\x1b[0m",
+            b"\x1b[38;2;255;0;0m",
+            b"\x1b[38:2:255:0:0m",
+            b"\x1b[48;5;200m",
+            b"\x1b[38;5;42mX\x1b[0m",
+            b"\x1b[1;2;3;4;7;9mhello\x1b[22;24m",
+            b"\x1b[58:2:10:20:30m",
+            b"\x1b[90;107mbright\x1b[m",
+            b"\x1b[mplain",
+            // Colon and semicolon forms producing the same color.
+            b"\x1b[38;2;1;2;3mA\x1b[38:2:1:2:3mB",
+        ];
+        for case in cases {
+            check(case, &format!("sgr: {:?}", String::from_utf8_lossy(case)));
+        }
+    }
+
+    #[test]
+    fn handcrafted_osc_match_oracle() {
+        let cases: &[&[u8]] = &[
+            b"\x1b]0;title;with;semicolons\x07",
+            b"\x1b]2;t\x1b\\",
+            b"\x1b]2;plain title\x07",
+            b"\x1b]7;file:///home/u\x07",
+            b"\x1b]7;file://host/some/path\x1b\\",
+            b"\x1b]8;id=x;https://e.com\x07hello\x1b]8;;\x07",
+            b"\x1b]8;;https://no-id.example\x07link\x1b]8;;\x07",
+            // OSC 52 clipboard write ("hi" base64).
+            b"\x1b]52;c;aGk=\x07",
+            b"\x1b]52;p;aGk=\x07",
+            // OSC 52 read request (ignored).
+            b"\x1b]52;c;?\x07",
+            // Unknown OSC code (ignored).
+            b"\x1b]9;notification\x07",
+            // Many semicolons in a title: exercises the field-split cap; the re-join must
+            // reproduce vte's full title regardless of how the fields are bucketed.
+            b"\x1b]2;a;b;c;d;e;f;g;h;i;j;k;l;m;n;o;p;q;r;s\x07",
+        ];
+        for case in cases {
+            check(case, &format!("osc: {:?}", String::from_utf8_lossy(case)));
+        }
+    }
+
+    #[test]
+    fn handcrafted_esc_and_mixed_match_oracle() {
+        let cases: &[&[u8]] = &[
+            b"\x1bc",
+            b"hello\x1bcworld",
+            b"\x1b[31mred\x1bcdefault",
+            // String controls that are swallowed (DCS/APC/PM/SOS).
+            b"\x1bP1;2|stuff\x1b\\after",
+            b"\x1b^private message\x1b\\after",
+            b"\x1b_application\x1b\\after",
+            // A dense realistic stream mixing text, SGR, cursor moves, modes, OSC.
+            b"\x1b[2J\x1b[H\x1b[1;32mPROMPT\x1b[0m $ \x1b]0;shell\x07\x1b[?25l\
+              ls -la\r\n\x1b[?25h\x1b[38;2;100;150;200mfile.txt\x1b[m\r\n",
+        ];
+        for case in cases {
+            check(case, &format!("esc/mixed: {:?}", String::from_utf8_lossy(case)));
+        }
+    }
 }
