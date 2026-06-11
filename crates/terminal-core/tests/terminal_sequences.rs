@@ -1675,3 +1675,58 @@ fn erase_chars_on_wide_tail_removes_whole_pair() {
         assert!(!flags.contains(CellFlags::WIDE_SPACER_TAIL));
     }
 }
+
+#[test]
+fn osc8_hyperlink_applies_id_to_printed_cells_and_closes() {
+    let mut terminal = Terminal::new(1, 10);
+    // Open a hyperlink, print "ab", close it, print "c".
+    terminal.process(b"\x1b]8;;https://example.com\x1b\\ab\x1b]8;;\x1b\\c");
+
+    let grid = terminal.grid();
+    let id_a = terminal.style(grid.cell(0, 0).unwrap().style_id).hyperlink_id;
+    let id_b = terminal.style(grid.cell(0, 1).unwrap().style_id).hyperlink_id;
+    let id_c = terminal.style(grid.cell(0, 2).unwrap().style_id).hyperlink_id;
+
+    assert_ne!(id_a, 0);
+    assert_eq!(id_a, id_b);
+    assert_eq!(id_c, 0, "cells after the close should carry no link");
+    assert_eq!(terminal.hyperlink_uri(id_a), Some("https://example.com"));
+}
+
+#[test]
+fn osc8_hyperlink_survives_sgr_reset() {
+    let mut terminal = Terminal::new(1, 10);
+    // Link stays open across an SGR reset (SGR 0 only clears text attributes).
+    terminal.process(b"\x1b]8;;https://example.com\x1b\\a\x1b[0mb");
+
+    let grid = terminal.grid();
+    let id_a = terminal.style(grid.cell(0, 0).unwrap().style_id).hyperlink_id;
+    let id_b = terminal.style(grid.cell(0, 1).unwrap().style_id).hyperlink_id;
+    assert_ne!(id_a, 0);
+    assert_eq!(id_a, id_b);
+}
+
+#[test]
+fn osc8_hyperlink_uri_may_contain_semicolons() {
+    let mut terminal = Terminal::new(1, 10);
+    terminal.process(b"\x1b]8;;https://example.com/a;b;c\x1b\\x");
+    let id = terminal
+        .style(terminal.grid().cell(0, 0).unwrap().style_id)
+        .hyperlink_id;
+    assert_eq!(terminal.hyperlink_uri(id), Some("https://example.com/a;b;c"));
+}
+
+#[test]
+fn hyperlink_at_gathers_same_id_spans() {
+    let mut terminal = Terminal::new(1, 10);
+    terminal.process(b"\x1b]8;id=1;https://example.com\x1b\\hi\x1b]8;;\x1b\\");
+    let link = terminal.hyperlink_at(0, 0).expect("cell 0 is a hyperlink");
+    assert_eq!(link.url, "https://example.com");
+    // "hi" occupies columns 0..=1 on the single visible row.
+    assert_eq!(link.spans.len(), 1);
+    assert_eq!(link.spans[0].row, 0);
+    assert_eq!(link.spans[0].start_col, 0);
+    assert_eq!(link.spans[0].end_col, 1);
+
+    assert!(terminal.hyperlink_at(0, 5).is_none(), "blank cell has no link");
+}

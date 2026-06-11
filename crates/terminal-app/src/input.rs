@@ -101,6 +101,46 @@ pub fn write_clipboard(text: &str, primary: bool) {
     let _ = (text, primary);
 }
 
+/// Schemes we are willing to hand to `xdg-open`. A program can emit an arbitrary URI via
+/// OSC 8, so we refuse anything outside this allowlist rather than launch a handler for an
+/// attacker-chosen scheme on the user's click.
+const OPENABLE_SCHEMES: [&str; 6] = ["http", "https", "ftp", "ftps", "file", "mailto"];
+
+/// True if `url` begins with an allowlisted scheme (case-insensitive), e.g. `https://…`
+/// or `mailto:…`.
+fn url_scheme_is_openable(url: &str) -> bool {
+    let Some((scheme, _)) = url.split_once(':') else {
+        return false;
+    };
+    OPENABLE_SCHEMES
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
+/// Open a URL in the user's default handler via `xdg-open`, off the UI thread. Silently
+/// ignores URLs whose scheme is not in [`OPENABLE_SCHEMES`].
+pub fn open_url(url: &str) {
+    if !url_scheme_is_openable(url) {
+        tracing::debug!("refusing to open URL with disallowed scheme: {url}");
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let url = url.to_string();
+        std::thread::spawn(move || {
+            use std::process::Stdio;
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&url)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = url;
+}
+
 fn encoding_modifiers(modifiers: ModifiersState) -> ModifiersState {
     (ModifiersState::SHIFT | ModifiersState::ALT | ModifiersState::CONTROL) & modifiers
 }
@@ -416,6 +456,22 @@ pub fn mouse_button_with_mods(button: u8, modifiers: ModifiersState, motion: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_scheme_allowlist_accepts_common_schemes() {
+        assert!(url_scheme_is_openable("https://example.com"));
+        assert!(url_scheme_is_openable("HTTP://example.com"));
+        assert!(url_scheme_is_openable("mailto:a@b.com"));
+        assert!(url_scheme_is_openable("file:///etc/hostname"));
+    }
+
+    #[test]
+    fn url_scheme_allowlist_rejects_dangerous_and_schemeless() {
+        assert!(!url_scheme_is_openable("javascript:alert(1)"));
+        assert!(!url_scheme_is_openable("data:text/html,<x>"));
+        assert!(!url_scheme_is_openable("vscode://evil"));
+        assert!(!url_scheme_is_openable("no-scheme-here"));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

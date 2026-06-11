@@ -3,7 +3,7 @@ mod gpu;
 pub mod palette;
 
 pub use frame::{
-    BackgroundInstance, FrameBuilder, GlyphInstance, PanelChromeInstance, PreparedFrame,
+    BackgroundInstance, FrameBuilder, GlyphInstance, HoverSpan, PanelChromeInstance, PreparedFrame,
 };
 pub use gpu::{RenderError, Renderer};
 

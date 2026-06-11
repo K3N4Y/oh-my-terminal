@@ -1,4 +1,5 @@
 use crate::cell::{Attributes, Cell, CellFlags, Color};
+use crate::hyperlink::HyperlinkTable;
 use crate::screen::Screen;
 use crate::style::Style;
 use memchr::memchr_iter;
@@ -108,6 +109,8 @@ pub struct Terminal {
     keyboard_enhancement_flags: u8,
     keyboard_enhancement_stack: Vec<u8>,
     modify_other_keys: bool,
+    /// OSC 8 hyperlink id → URI mapping. Cells reference links by id via their style.
+    hyperlinks: HyperlinkTable,
 }
 
 impl Terminal {
@@ -147,6 +150,7 @@ impl Terminal {
             keyboard_enhancement_flags: 0,
             keyboard_enhancement_stack: Vec::new(),
             modify_other_keys: false,
+            hyperlinks: HyperlinkTable::new(),
         }
     }
 
@@ -682,6 +686,51 @@ impl Terminal {
         None
     }
 
+    /// The URI of an OSC 8 hyperlink id, or `None` for `0` / unknown ids.
+    pub fn hyperlink_uri(&self, id: u16) -> Option<&str> {
+        self.hyperlinks.uri(id)
+    }
+
+    /// An explicit OSC 8 hyperlink under the visible cell `(row, col)`, if any. Unlike
+    /// [`Self::link_at`] (which scans visible text for URL-shaped runs), this reads the
+    /// hyperlink id the program attached to the cell and gathers every visible cell that
+    /// shares that id — so non-contiguous runs tagged with the same `id=` highlight as a
+    /// single link on hover. Spans are in visible-row coordinates (0 = top of viewport).
+    pub fn hyperlink_at(&self, row: usize, col: usize) -> Option<crate::links::Link> {
+        let rows = self.screen.grid.rows();
+        if row >= rows {
+            return None;
+        }
+        let cells = self.visible_row_cells(row)?;
+        let cell = cells.get(col)?;
+        let link_id = self.style(cell.style_id).hyperlink_id;
+        if link_id == 0 {
+            return None;
+        }
+        let uri = self.hyperlinks.uri(link_id)?.to_string();
+
+        // Gather every visible cell carrying the same hyperlink id, in reading order, so
+        // the whole link underlines together regardless of how it wrapped.
+        let mut map: Vec<(usize, usize)> = Vec::new();
+        for r in 0..rows {
+            let Some(cells) = self.visible_row_cells(r) else {
+                continue;
+            };
+            for (c, cell) in cells.iter().enumerate() {
+                if cell.flags.contains(CellFlags::WIDE_SPACER_TAIL) {
+                    continue;
+                }
+                if self.style(cell.style_id).hyperlink_id == link_id {
+                    map.push((r, c));
+                }
+            }
+        }
+        Some(crate::links::Link {
+            url: uri,
+            spans: crate::links::group_spans(&map),
+        })
+    }
+
     pub fn mouse_mode(&self) -> MouseMode {
         self.mouse_mode
     }
@@ -921,6 +970,7 @@ impl Terminal {
             keyboard_enhancement_flags: &mut self.keyboard_enhancement_flags,
             keyboard_enhancement_stack: &mut self.keyboard_enhancement_stack,
             modify_other_keys: &mut self.modify_other_keys,
+            hyperlinks: &mut self.hyperlinks,
         };
         self.parser.advance(&mut performer, bytes);
     }
@@ -1199,7 +1249,13 @@ fn sgr_apply_impl(current_style: &mut Style, params: &[u16]) {
     let mut i = 0;
     while i < params.len() {
         match params[i] {
-            0 => *current_style = Style::default(),
+            0 => {
+                // SGR reset clears text attributes but not the OSC 8 hyperlink, which
+                // is opened/closed only via OSC 8 and spans whatever SGR runs occur.
+                let link = current_style.hyperlink_id;
+                *current_style = Style::default();
+                current_style.hyperlink_id = link;
+            }
             1 => current_style.attributes |= Attributes::BOLD,
             2 => current_style.attributes |= Attributes::DIM,
             3 => current_style.attributes |= Attributes::ITALIC,
@@ -1317,6 +1373,7 @@ struct Performer<'a> {
     keyboard_enhancement_flags: &'a mut u8,
     keyboard_enhancement_stack: &'a mut Vec<u8>,
     modify_other_keys: &'a mut bool,
+    hyperlinks: &'a mut HyperlinkTable,
 }
 
 fn push_response(buf: &mut Vec<u8>, response: &[u8]) {
@@ -2051,6 +2108,26 @@ impl vte::Perform for Performer<'_> {
                         .push(TerminalEvent::SetWorkingDirectory(path));
                 }
             }
+            // OSC 8 = hyperlink (VTE/iTerm2 spec). Form: `8 ; params ; URI`.
+            // `params` is a colon-separated key=value list (we read `id=`); an empty
+            // URI closes the active link. The URI may itself contain `;`, which vte
+            // splits, so rejoin everything after the params field.
+            8 => {
+                let params_field = params.get(1).map(|p| String::from_utf8_lossy(p));
+                let id_param = params_field
+                    .as_deref()
+                    .and_then(parse_hyperlink_id)
+                    .unwrap_or("");
+                let uri = if params.len() > 2 {
+                    join_osc_params(&params[2..])
+                } else {
+                    String::new()
+                };
+                let link_id = self.hyperlinks.intern(id_param, &uri);
+                self.current_style.hyperlink_id = link_id;
+                *self.current_style_id =
+                    self.screen.styles.lookup_or_insert(self.current_style.clone());
+            }
             // OSC 52 = clipboard. Form: `52 ; <selection> ; <base64 | ?>`.
             // We honor writes; read requests (`?`) are ignored, since exposing the host
             // clipboard to the program is an exfiltration vector (deny-by-default, as in
@@ -2090,6 +2167,14 @@ fn join_osc_params(params: &[&[u8]]) -> String {
         out.push_str(&String::from_utf8_lossy(p));
     }
     out
+}
+
+/// Extract the `id=` value from an OSC 8 params field (`key=value` pairs separated
+/// by `:`, e.g. `id=foo:bar=baz`). Returns `None` if no `id` key is present.
+fn parse_hyperlink_id(params: &str) -> Option<&str> {
+    params
+        .split(':')
+        .find_map(|kv| kv.strip_prefix("id="))
 }
 
 /// Parse an OSC 7 `file://host/path` URI into a percent-decoded filesystem path.

@@ -9,6 +9,11 @@ pub struct Style {
     /// inherits the foreground color, matching the common terminal behavior.
     pub underline_color: Color,
     pub attributes: Attributes,
+    /// OSC 8 hyperlink association. `0` means the cell is not part of a hyperlink;
+    /// any other value indexes into the [`crate::hyperlink::HyperlinkTable`]. Folding
+    /// the link into the style lets it ride the existing `StyleTable` dedup so cells
+    /// stay 8 bytes, while keeping the link queryable from the renderer.
+    pub hyperlink_id: u16,
 }
 
 impl Default for Style {
@@ -18,6 +23,7 @@ impl Default for Style {
             background: Color::Default,
             underline_color: Color::Default,
             attributes: Attributes::empty(),
+            hyperlink_id: 0,
         }
     }
 }
@@ -28,6 +34,7 @@ impl Hash for Style {
         hash_color(&self.background, state);
         hash_color(&self.underline_color, state);
         self.attributes.bits().hash(state);
+        self.hyperlink_id.hash(state);
     }
 }
 
@@ -72,6 +79,7 @@ const DEFAULT_STYLE: Style = Style {
     background: Color::Default,
     underline_color: Color::Default,
     attributes: Attributes::empty(),
+    hyperlink_id: 0,
 };
 
 impl StyleTable {
@@ -322,6 +330,7 @@ mod tests {
             background: Color::Default,
             underline_color: Color::Default,
             attributes: Attributes::BOLD,
+            hyperlink_id: 0,
         };
         let id1 = table.lookup_or_insert(s1.clone());
         let id2 = table.lookup_or_insert(s1.clone());
@@ -337,12 +346,14 @@ mod tests {
             background: Color::Default,
             underline_color: Color::Default,
             attributes: Attributes::empty(),
+            hyperlink_id: 0,
         };
         let sb = Style {
             foreground: Color::Indexed(2),
             background: Color::Default,
             underline_color: Color::Default,
             attributes: Attributes::empty(),
+            hyperlink_id: 0,
         };
         let id_a = table.lookup_or_insert(sa);
         let id_b = table.lookup_or_insert(sb);
@@ -357,6 +368,7 @@ mod tests {
             background: Color::Rgb(1, 2, 3),
             underline_color: Color::Default,
             attributes: Attributes::ITALIC,
+            hyperlink_id: 0,
         };
         let id = table.lookup_or_insert(style.clone());
         table.release(id);
@@ -387,6 +399,7 @@ mod tests {
                 background: Color::Default,
                 underline_color: Color::Default,
                 attributes: Attributes::empty(),
+                hyperlink_id: 0,
             };
             let id = table.lookup_or_insert(style);
             ids.push(id);
@@ -417,6 +430,7 @@ mod tests {
                 background: Color::Rgb(0, ((i >> 4) & 0xFF) as u8, (i & 0xFF) as u8),
                 underline_color: Color::Default,
                 attributes: Attributes::empty(),
+                hyperlink_id: 0,
             };
             let id = table.lookup_or_insert(style);
             assert!(id != 0);
@@ -450,6 +464,7 @@ mod tests {
                 background: Color::Default,
                 underline_color: Color::Default,
                 attributes: Attributes::empty(),
+                hyperlink_id: 0,
             };
             let id = table.lookup_or_insert(style);
             assert_ne!(id, TOMBSTONE, "must never hand out a TOMBSTONE id");
@@ -468,6 +483,7 @@ mod tests {
             background: Color::Default,
             underline_color: Color::Default,
             attributes: Attributes::empty(),
+            hyperlink_id: 0,
         };
         let id = table.lookup_or_insert(probe.clone());
         assert_eq!(*table.get(id), probe);
