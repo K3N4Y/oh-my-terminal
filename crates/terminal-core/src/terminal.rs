@@ -1049,7 +1049,7 @@ impl Terminal {
     /// reused across every `char`. `put_utf8_run` only needs `partial_utf8*` and the
     /// `performer()` borrow set (never `self.parser`), so the fields are split out first.
     fn put_utf8_run(&mut self, run: &[u8]) {
-        // The partial-codepoint buffer is only 5 bytes of state; copy it out so it can be
+        // The partial-codepoint state is just the 4-byte buffer plus its length; copy it out so it can be
         // mutated freely while `performer()` holds a disjoint borrow of every other field,
         // then write it back at the end. (Reborrowing the two fields out of `self` would
         // clash with `performer()`'s whole-`self` reborrow.)
@@ -1094,8 +1094,11 @@ impl Terminal {
                             Some(len) => {
                                 // A complete invalid subpart. A lone C1 byte is a control (vte
                                 // routes it to `execute`, a no-op here) — everything else is
-                                // one replacement char.
-                                if !(len == 1 && rest[valid_up_to] <= 0x9F) {
+                                // one replacement char. The 0x80 lower bound of the C1 range is
+                                // implicit: this arm only ever sees a `>= 0x80` run (the framing
+                                // guarantees it), so any single invalid byte is already >= 0x80.
+                                const C1_MAX: u8 = 0x9F;
+                                if !(len == 1 && rest[valid_up_to] <= C1_MAX) {
                                     performer.put_char('\u{FFFD}');
                                 }
                                 rest = &rest[valid_up_to + len..];
@@ -1429,6 +1432,15 @@ impl Terminal {
                 // Overflowed intermediates: vte would ignore the dispatch.
                 return;
             }
+        }
+        // RIS (`ESC c`) invalidates any buffered partial UTF-8 codepoint, matching vte
+        // (which drops its own `partial_utf8` on reset). The partial fields are Terminal
+        // state, not in the `Performer` borrow set, so clear them here — at the layer that
+        // owns them — rather than inside `reset_state`. Mirror `esc_dispatch_impl`'s RIS
+        // condition exactly; a normal CSI/SGR/OSC escape must NOT clear the partial.
+        if int_count == 0 && final_byte == b'c' {
+            self.partial_utf8 = [0; 4];
+            self.partial_utf8_len = 0;
         }
         let mut performer = self.performer();
         performer.esc_dispatch_impl(&intermediates[..int_count], final_byte);
@@ -3301,6 +3313,63 @@ mod parser_diff_tests {
                 oracle.process(chunk);
             }
             assert_terminals_equal(&hand, &oracle, &format!("split-process: {chunk_set:02x?}"));
+        }
+    }
+
+    #[test]
+    fn handcrafted_ris_mid_codepoint_drops_partial_match_oracle() {
+        // RIS (`ESC c`) invalidates any buffered partial UTF-8 codepoint, matching vte:
+        // the resuming continuation byte is then a lone continuation (one U+FFFD) instead of
+        // completing the dropped head. Contrast with a CSI/SGR escape, which does NOT reset
+        // parser state and so lets the partial survive and complete (covered separately
+        // below and in `handcrafted_split_utf8_across_runs_match_oracle`).
+        let cases: &[&[u8]] = &[
+            // "你" (E4 BD A0) head, RIS, then the completing byte 0xA0 (a lone continuation
+            // above the C1 range → U+FFFD on both paths since the partial is dropped).
+            b"\xE4\xBD\x1bc\xA0",
+            // Same, but the resuming byte is in the 0x80..=0x9F C1 range (a control vte
+            // routes to `execute`, a no-op — nothing printed).
+            b"\xE4\xBD\x1bc\x90",
+            // 4-byte emoji (F0 9F 98 80) truncated to its first two bytes, RIS, then resume.
+            b"\xF0\x9F\x1bc\x98\x80",
+            // RIS with the partial fully buffered, then valid ASCII after reset.
+            b"\xE4\xBD\x1bcOK",
+        ];
+        for case in cases {
+            check(case, &format!("ris-mid-codepoint: {:02x?}", case));
+        }
+    }
+
+    #[test]
+    fn handcrafted_csi_mid_codepoint_keeps_partial_match_oracle() {
+        // Guard: a normal CSI/SGR escape mid-codepoint must NOT clear the partial — the head
+        // survives and completes into a single decoded char on both paths. (Pins that the RIS
+        // fix above is RIS-specific and does not regress the CSI case.)
+        check(b"\xE4\xBD\x1b[1m\xA0", "csi-mid-codepoint: keeps partial");
+    }
+
+    #[test]
+    fn handcrafted_ris_mid_codepoint_across_process_calls_match_oracle() {
+        // The partial is buffered in one `process` call; the next call delivers RIS + the
+        // resuming byte. The dropped-partial behavior must survive across `process` calls
+        // (real PTY reads), just like the carry-over does.
+        let chunks: &[&[&[u8]]] = &[
+            &[b"\xE4\xBD", b"\x1bc\xA0"], // head, then RIS + resume in the next read
+            &[b"\xF0\x9F", b"\x1bc", b"\x98\x80"], // emoji head, RIS, then resume bytes
+        ];
+        for chunk_set in chunks {
+            let mut hand = Terminal::new(24, 80);
+            let mut oracle = Terminal::new(24, 80);
+            oracle.set_force_vte(true);
+            for chunk in *chunk_set {
+                hand.process(chunk);
+                oracle.process(chunk);
+            }
+            assert_terminals_equal(
+                &hand,
+                &oracle,
+                &format!("ris-mid-codepoint-process: {chunk_set:02x?}"),
+            );
         }
     }
 
