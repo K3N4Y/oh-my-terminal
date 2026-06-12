@@ -3,12 +3,12 @@ use std::time::{Duration, Instant};
 
 use terminal_app::config::Config;
 use terminal_app::geometry::{PaneRect, pane_content_rect, pane_terminal_size};
-use terminal_app::keybinds::Action;
 use terminal_app::input::{
     encode_bracketed_paste, encode_mouse_report, encode_named_with_mode,
     encode_text_with_modifiers, motion_report_button, mouse_button_with_mods, mouse_cell_position,
     open_url, read_clipboard, should_report_mouse_input, write_clipboard,
 };
+use terminal_app::keybinds::Action;
 use terminal_app::layout::{LayoutState, PaneId};
 use terminal_app::pane::Pane;
 use terminal_app::window_chrome::apply_window_chrome;
@@ -661,19 +661,15 @@ impl App {
                 if mouse_mode != MouseMode::None {
                     return false;
                 }
-                let viewport_rows = self.panes[ai].terminal.lock().unwrap().grid().rows();
-                let half_page = (viewport_rows / 2).max(1) as isize;
+                let mut term = self.panes[ai].terminal.lock().unwrap();
+                let half_page = (term.grid().rows() / 2).max(1) as isize;
                 let delta = if action == Action::ScrollPageUp {
                     half_page
                 } else {
                     -half_page
                 };
-                self.panes[ai]
-                    .terminal
-                    .lock()
-                    .unwrap()
-                    .grid_mut()
-                    .scroll_viewport(delta);
+                term.grid_mut().scroll_viewport(delta);
+                drop(term);
                 self.panes[ai].redraw_pending = true;
                 self.panes[ai].full_redraw_pending = true;
                 self.request_redraw();
