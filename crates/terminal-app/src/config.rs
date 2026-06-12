@@ -121,7 +121,6 @@ impl Config {
                         "warning: unknown keybinding action '{}' for '{}', ignoring",
                         action_name, chord
                     );
-                    continue;
                 }
             }
         }
@@ -563,6 +562,21 @@ focused_alpha = 1.2
         assert_eq!(
             config.keymap.lookup(mods, &Key::Named(NamedKey::Enter)),
             Some(Action::Split)
+        );
+    }
+
+    #[test]
+    fn keybindings_none_alias_is_case_insensitive() {
+        let toml = r#"
+[keybindings]
+"shift+insert" = "NONE"
+"#;
+        let config = Config::parse(toml);
+        assert_eq!(
+            config
+                .keymap
+                .lookup(ModifiersState::SHIFT, &Key::Named(NamedKey::Insert)),
+            None
         );
     }
 
