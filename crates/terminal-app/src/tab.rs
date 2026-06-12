@@ -5,8 +5,21 @@
 //! the id of the focused pane within the tab — plus a `title` used as the tab-bar label.
 //! Pane spawning and orchestration stay in `App`; this type is a thin data holder.
 
+use crate::geometry::PaneRect;
 use crate::layout::{LayoutState, PaneId};
 use crate::pane::Pane;
+
+/// Position of the first id equal to `target`. Pure helper behind [`Tab::active_index`] and
+/// [`Tab::pane_by_id`]; takes just the ids so it can be unit-tested without a real `Pane`.
+fn index_by_id(ids: impl IntoIterator<Item = PaneId>, target: PaneId) -> Option<usize> {
+    ids.into_iter().position(|id| id == target)
+}
+
+/// Position of the first rect that contains the point. Pure helper behind
+/// [`Tab::pane_index_at`]; takes just the rects so it can be unit-tested without a real `Pane`.
+fn index_at(rects: impl IntoIterator<Item = PaneRect>, x: f64, y: f64) -> Option<usize> {
+    rects.into_iter().position(|r| r.contains(x, y))
+}
 
 pub struct Tab {
     pub layout: LayoutState,
@@ -31,69 +44,54 @@ impl Tab {
 
     /// Position of the focused pane in `panes`, if present.
     pub fn active_index(&self) -> Option<usize> {
-        self.panes.iter().position(|p| p.id == self.active)
+        index_by_id(self.panes.iter().map(|p| p.id), self.active)
     }
 
     /// Index of the pane whose outer rectangle contains the physical position, if any.
     pub fn pane_index_at(&self, x: f64, y: f64) -> Option<usize> {
-        self.panes.iter().position(|p| p.outer_rect.contains(x, y))
+        index_at(self.panes.iter().map(|p| p.outer_rect), x, y)
     }
 
     /// Look up a pane in this tab by its stable id.
     pub fn pane_by_id(&self, id: PaneId) -> Option<&Pane> {
-        self.panes.iter().find(|p| p.id == id)
+        index_by_id(self.panes.iter().map(|p| p.id), id).map(|i| &self.panes[i])
     }
 }
 
 #[cfg(test)]
 mod tests {
+    // `Pane::spawn` forks a PTY and starts an I/O runtime, so a real `Pane` cannot be
+    // constructed without side effects in a unit test. The index logic lives in the pure
+    // `index_by_id`/`index_at` helpers — the very functions `Tab::active_index`,
+    // `Tab::pane_index_at`, and `Tab::pane_by_id` delegate to — so testing them here covers
+    // the same production code without building a `Pane`.
+    use super::{index_at, index_by_id};
     use crate::geometry::PaneRect;
 
-    // `Pane::spawn` forks a PTY and starts an I/O runtime, so a real `Pane` cannot be
-    // constructed without side effects in a unit test. `active_index` and `pane_index_at`
-    // are pure positional/geometry lookups over `panes`, so we verify the same logic here
-    // against a minimal stand-in (id + outer_rect), mirroring `Tab`'s implementation. The
-    // production methods are exercised end-to-end by the app.
-    struct FakePane {
-        id: u64,
-        outer_rect: PaneRect,
-    }
-
-    fn active_index(panes: &[FakePane], active: u64) -> Option<usize> {
-        panes.iter().position(|p| p.id == active)
-    }
-
-    fn pane_index_at(panes: &[FakePane], x: f64, y: f64) -> Option<usize> {
-        panes.iter().position(|p| p.outer_rect.contains(x, y))
-    }
-
-    fn pane(id: u64, x: u32, y: u32, width: u32, height: u32) -> FakePane {
-        FakePane {
-            id,
-            outer_rect: PaneRect {
-                x,
-                y,
-                width,
-                height,
-            },
+    fn rect(x: u32, y: u32, width: u32, height: u32) -> PaneRect {
+        PaneRect {
+            x,
+            y,
+            width,
+            height,
         }
     }
 
     #[test]
-    fn active_index_finds_focused_pane() {
-        let panes = vec![pane(7, 0, 0, 100, 100), pane(3, 100, 0, 100, 100)];
-        assert_eq!(active_index(&panes, 3), Some(1));
-        assert_eq!(active_index(&panes, 7), Some(0));
-        assert_eq!(active_index(&panes, 99), None);
+    fn index_by_id_finds_first_match() {
+        let ids = [7, 3, 7];
+        assert_eq!(index_by_id(ids, 3), Some(1));
+        assert_eq!(index_by_id(ids, 7), Some(0));
+        assert_eq!(index_by_id(ids, 99), None);
     }
 
     #[test]
-    fn pane_index_at_hit_tests_outer_rect() {
-        // Two side-by-side panes; the boundary belongs to the right pane (half-open rects).
-        let panes = vec![pane(1, 0, 0, 100, 100), pane(2, 100, 0, 100, 100)];
-        assert_eq!(pane_index_at(&panes, 50.0, 50.0), Some(0));
-        assert_eq!(pane_index_at(&panes, 100.0, 50.0), Some(1));
-        assert_eq!(pane_index_at(&panes, 150.0, 99.0), Some(1));
-        assert_eq!(pane_index_at(&panes, 300.0, 50.0), None);
+    fn index_at_hit_tests_rects() {
+        // Two side-by-side rects; the boundary belongs to the right one (half-open rects).
+        let rects = [rect(0, 0, 100, 100), rect(100, 0, 100, 100)];
+        assert_eq!(index_at(rects, 50.0, 50.0), Some(0));
+        assert_eq!(index_at(rects, 100.0, 50.0), Some(1));
+        assert_eq!(index_at(rects, 150.0, 99.0), Some(1));
+        assert_eq!(index_at(rects, 300.0, 50.0), None);
     }
 }

@@ -194,6 +194,7 @@ impl App {
             return;
         };
         let gap = config.panes.gap;
+        // Clone to release the immutable `config` borrow before taking `&mut self.tabs[..]`.
         let chrome = config.panes.clone();
         let tab = &mut self.tabs[self.active_tab];
         for (id, outer_rect) in tab.layout.compute_rects(area, gap) {
