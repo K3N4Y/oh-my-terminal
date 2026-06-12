@@ -1510,15 +1510,11 @@ impl ApplicationHandler for App {
 }
 
 /// Index of the next tab, wrapping past the end back to 0. `len` is assumed non-zero.
-// Used by `next_tab`, wired up in Task 3 (tab keybindings).
-#[allow(dead_code)]
 fn wrapping_next(i: usize, len: usize) -> usize {
     (i + 1) % len
 }
 
 /// Index of the previous tab, wrapping past 0 back to the last. `len` is assumed non-zero.
-// Used by `prev_tab`, wired up in Task 3 (tab keybindings).
-#[allow(dead_code)]
 fn wrapping_prev(i: usize, len: usize) -> usize {
     (i + len - 1) % len
 }
