@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use terminal_app::config::Config;
 use terminal_app::geometry::{PaneRect, pane_content_rect, pane_terminal_size};
+use terminal_app::keybinds::Action;
 use terminal_app::input::{
     encode_bracketed_paste, encode_mouse_report, encode_named_with_mode,
     encode_text_with_modifiers, motion_report_button, mouse_button_with_mods, mouse_cell_position,
@@ -21,7 +22,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, ModifiersState};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use std::sync::Arc;
@@ -617,33 +618,67 @@ impl App {
         self.send_input_to_pane(pi, bytes);
     }
 
-    /// Handle pane-management keyboard shortcuts (Ctrl+Shift+...). Returns true if the key
-    /// was consumed and must not be forwarded to the PTY.
-    fn handle_keybind(&mut self, event_loop: &ActiveEventLoop, key: &Key) -> bool {
-        let want = ModifiersState::CONTROL | ModifiersState::SHIFT;
-        if !self.modifiers.contains(want) {
-            return false;
-        }
-        match key {
-            Key::Named(NamedKey::Enter) => {
+    /// Perform a keymap-bound action. Returns true if the key was consumed and must not be
+    /// forwarded to the PTY; false means the key should fall through to PTY encoding (only
+    /// scroll actions while the program has mouse mode enabled return false).
+    fn dispatch_action(&mut self, action: Action, event_loop: &ActiveEventLoop) -> bool {
+        match action {
+            Action::Split => {
                 self.split_active();
                 true
             }
-            Key::Named(NamedKey::Tab) => {
+            Action::CycleFocus => {
                 self.cycle_focus();
                 true
             }
-            Key::Character(c) if c.eq_ignore_ascii_case("w") => {
+            Action::ClosePane => {
                 self.close_pane(self.active, event_loop);
                 true
             }
-            Key::Character(c) if c.eq_ignore_ascii_case("c") => {
+            Action::Copy => {
                 // Copy the current selection. Always consumed so it never reaches the PTY
                 // as Ctrl+C (SIGINT); a no-op when there is no selection.
                 self.copy_active_selection();
                 true
             }
-            _ => false,
+            Action::Paste => {
+                // Consumed even when there is no pane or the clipboard is empty, matching the
+                // old Shift+Insert path which returned after attempting the read.
+                if let Some(ai) = self.active_index()
+                    && let Some(text) = read_clipboard(false)
+                {
+                    self.paste_into_pane(ai, text);
+                }
+                true
+            }
+            Action::ScrollPageUp | Action::ScrollPageDown => {
+                let Some(ai) = self.active_index() else {
+                    return true;
+                };
+                // In mouse mode, PageUp/PageDown are sent to the program: fall through to
+                // PTY encoding rather than scrolling the viewport.
+                let mouse_mode = self.panes[ai].terminal.lock().unwrap().mouse_mode();
+                if mouse_mode != MouseMode::None {
+                    return false;
+                }
+                let viewport_rows = self.panes[ai].terminal.lock().unwrap().grid().rows();
+                let half_page = (viewport_rows / 2).max(1) as isize;
+                let delta = if action == Action::ScrollPageUp {
+                    half_page
+                } else {
+                    -half_page
+                };
+                self.panes[ai]
+                    .terminal
+                    .lock()
+                    .unwrap()
+                    .grid_mut()
+                    .scroll_viewport(delta);
+                self.panes[ai].redraw_pending = true;
+                self.panes[ai].full_redraw_pending = true;
+                self.request_redraw();
+                true
+            }
         }
     }
 }
@@ -741,57 +776,21 @@ impl ApplicationHandler for App {
                     return;
                 }
 
-                // Pane-management shortcuts take priority over PTY input.
-                if self.handle_keybind(event_loop, &event.logical_key) {
+                // Keymap-bound chords take priority over PTY input. A consumed action
+                // returns; a non-consumed one (scroll while the program owns mouse mode)
+                // falls through to PTY encoding below with the same key.
+                if let Some(action) = self
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.keymap.lookup(self.modifiers, &event.logical_key))
+                    && self.dispatch_action(action, event_loop)
+                {
                     return;
                 }
 
                 let Some(ai) = self.active_index() else {
                     return;
                 };
-
-                // Intercept PageUp/PageDown for scrollback when not in mouse mode.
-                let mouse_mode = self.panes[ai].terminal.lock().unwrap().mouse_mode();
-                if mouse_mode == MouseMode::None {
-                    let viewport_rows = self.panes[ai].terminal.lock().unwrap().grid().rows();
-                    let half_page = (viewport_rows / 2).max(1) as isize;
-                    match &event.logical_key {
-                        Key::Named(NamedKey::PageUp) => {
-                            self.panes[ai]
-                                .terminal
-                                .lock()
-                                .unwrap()
-                                .grid_mut()
-                                .scroll_viewport(half_page);
-                            self.panes[ai].redraw_pending = true;
-                            self.panes[ai].full_redraw_pending = true;
-                            self.request_redraw();
-                            return;
-                        }
-                        Key::Named(NamedKey::PageDown) => {
-                            self.panes[ai]
-                                .terminal
-                                .lock()
-                                .unwrap()
-                                .grid_mut()
-                                .scroll_viewport(-half_page);
-                            self.panes[ai].redraw_pending = true;
-                            self.panes[ai].full_redraw_pending = true;
-                            self.request_redraw();
-                            return;
-                        }
-                        _ => {}
-                    }
-                }
-
-                if let Key::Named(NamedKey::Insert) = &event.logical_key
-                    && self.modifiers.contains(ModifiersState::SHIFT)
-                {
-                    if let Some(text) = read_clipboard(false) {
-                        self.paste_into_pane(ai, text);
-                    }
-                    return;
-                }
 
                 match &event.logical_key {
                     Key::Named(named) => {
