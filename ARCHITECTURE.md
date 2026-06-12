@@ -123,7 +123,8 @@ Owns `winit` event loop, window, pane layout, input handling, and config.
   Auto-flips split axis based on aspect ratio.
 - **Per-pane state:** Independent `Terminal`, PTY, frame builder, selection.
 - **Keyboard:** Ctrl+Shift+Enter (split), Ctrl+Shift+Tab (cycle focus),
-  Ctrl+Shift+W (close pane), Ctrl+Shift+C (copy selection).
+  Ctrl+Shift+W (close pane), Ctrl+Shift+C (copy selection). Rebindable via the
+  `[keybindings]` config table (see Configuration).
 - **Mouse:** Click-to-focus, left-drag selection, middle-click paste (primary),
   scroll wheel and PageUp/PageDown for scrollback.
 - **Clipboard:** `wl-copy`/`wl-paste` (Wayland) with `xclip` fallback (X11).
@@ -219,7 +220,49 @@ gap = 4
 radius = 8
 border-width = 2
 border-color = "#81A1C1"
+
+[keybindings]
+"ctrl+shift+v" = "paste"    # add a familiar paste shortcut
+"ctrl+shift+c" = "unbind"   # free Ctrl+Shift+C for the shell
 ```
+
+### Keybindings
+
+The optional `[keybindings]` table rebinds keyboard shortcuts. Each entry maps a
+chord string to an action name; entries are merged onto the defaults, so you only
+declare what you want to change.
+
+**Chord syntax** — `+`-separated, case-insensitive, with modifiers first and
+exactly one key last (e.g. `"ctrl+shift+c"`, `"pageup"`). Whitespace is not
+trimmed, so do not pad the `+` separators.
+
+- Modifiers: `ctrl`/`control`, `shift`, `alt`/`opt`/`option`,
+  `super`/`cmd`/`logo`.
+- Key: a single character (`c`, `v`, ...) or a named key — `enter`/`return`,
+  `tab`, `space`, `insert`, `delete`, `backspace`, `escape`/`esc`, `home`, `end`,
+  `pageup`, `pagedown`, `up`/`down`/`left`/`right`, `f1`–`f12`.
+
+Modifier matching is **exact**: `"ctrl+shift+c"` does not fire if Alt is also
+held.
+
+**Actions** — `split`, `cycle_focus`, `close_pane`, `copy`, `paste`,
+`scroll_page_up`, `scroll_page_down`. The special value `unbind` (or `none`)
+removes a binding.
+
+**Default bindings:**
+
+| Chord              | Action             |
+| ------------------ | ------------------ |
+| `ctrl+shift+enter` | `split`            |
+| `ctrl+shift+tab`   | `cycle_focus`      |
+| `ctrl+shift+w`     | `close_pane`       |
+| `ctrl+shift+c`     | `copy`             |
+| `shift+insert`     | `paste`            |
+| `pageup`           | `scroll_page_up`   |
+| `pagedown`         | `scroll_page_down` |
+
+Invalid chords and unknown actions are ignored with a warning; the remaining
+entries and the untouched defaults still apply.
 
 ## Protocol Support
 
