@@ -1,3 +1,4 @@
+use crate::keybinds::{Action, Keybinding, Keymap};
 use std::path::PathBuf;
 use terminal_renderer::palette::TerminalPalette;
 
@@ -9,6 +10,7 @@ pub struct Config {
     pub font_size: f32,
     pub window: WindowChromeConfig,
     pub panes: PaneChromeConfig,
+    pub keymap: Keymap,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +70,7 @@ impl Config {
         let palette = Self::parse_palette(&parsed);
         let window = Self::parse_window_chrome(&parsed);
         let panes = Self::parse_pane_chrome(&parsed);
+        let keymap = Self::parse_keybindings(&parsed);
 
         Self {
             palette,
@@ -75,7 +78,55 @@ impl Config {
             font_size,
             window,
             panes,
+            keymap,
         }
+    }
+
+    /// Parses the optional `[keybindings]` table into a `Keymap`, starting from the
+    /// defaults. Each entry maps a chord string to an action name; the special action
+    /// `"unbind"`/`"none"` removes a binding. Invalid individual entries warn and are
+    /// skipped without discarding the rest of the table or the defaults.
+    fn parse_keybindings(parsed: &toml::Value) -> Keymap {
+        let mut keymap = Keymap::default();
+
+        let table = match parsed.get("keybindings").and_then(|v| v.as_table()) {
+            Some(table) => table,
+            None => return keymap,
+        };
+
+        for (chord, value) in table {
+            let Some(bind) = Keybinding::parse(chord) else {
+                eprintln!("warning: invalid keybinding chord '{}', ignoring", chord);
+                continue;
+            };
+
+            let Some(action_name) = value.as_str() else {
+                eprintln!(
+                    "warning: keybinding '{}' must map to a string action, ignoring",
+                    chord
+                );
+                continue;
+            };
+
+            if action_name.eq_ignore_ascii_case("unbind") || action_name.eq_ignore_ascii_case("none")
+            {
+                keymap.unbind(&bind);
+                continue;
+            }
+
+            match Action::from_name(action_name) {
+                Some(action) => keymap.set(bind, action),
+                None => {
+                    eprintln!(
+                        "warning: unknown keybinding action '{}' for '{}', ignoring",
+                        action_name, chord
+                    );
+                    continue;
+                }
+            }
+        }
+
+        keymap
     }
 
     fn parse_palette(parsed: &toml::Value) -> TerminalPalette {
@@ -210,6 +261,7 @@ impl Default for Config {
             font_size: 14.0,
             window: WindowChromeConfig::default(),
             panes: PaneChromeConfig::default(),
+            keymap: Keymap::default(),
         }
     }
 }
@@ -292,6 +344,7 @@ fn try_hex_str_to_rgba(hex: &str) -> Option<[f32; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use winit::keyboard::{Key, ModifiersState, NamedKey, SmolStr};
 
     #[test]
     fn defaults_without_file() {
@@ -466,5 +519,92 @@ focused_alpha = 1.2
     fn malformed_toml_falls_back() {
         let config = Config::parse("this is not toml {{{");
         assert_eq!(config.font_family, "JetBrains Mono");
+    }
+
+    // --- [keybindings] parsing ---
+
+    fn char_key(s: &str) -> Key {
+        Key::Character(SmolStr::new(s))
+    }
+
+    #[test]
+    fn keybindings_override_binds_new_chord() {
+        let toml = r#"
+[keybindings]
+"ctrl+shift+v" = "paste"
+"#;
+        let config = Config::parse(toml);
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        // New chord bound to an existing action.
+        assert_eq!(
+            config.keymap.lookup(mods, &char_key("v")),
+            Some(Action::Paste)
+        );
+        // The default shift+insert -> Paste still works.
+        assert_eq!(
+            config
+                .keymap
+                .lookup(ModifiersState::SHIFT, &Key::Named(NamedKey::Insert)),
+            Some(Action::Paste)
+        );
+    }
+
+    #[test]
+    fn keybindings_unbind_removes_default() {
+        let toml = r#"
+[keybindings]
+"ctrl+shift+c" = "unbind"
+"#;
+        let config = Config::parse(toml);
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        // The default copy binding is gone.
+        assert_eq!(config.keymap.lookup(mods, &char_key("c")), None);
+        // Another default (ctrl+shift+enter -> Split) survives.
+        assert_eq!(
+            config.keymap.lookup(mods, &Key::Named(NamedKey::Enter)),
+            Some(Action::Split)
+        );
+    }
+
+    #[test]
+    fn keybindings_invalid_entries_are_skipped_individually() {
+        let toml = r#"
+[keybindings]
+"notakey" = "copy"
+"ctrl+shift+x" = "frobnicate"
+"ctrl+shift+v" = "paste"
+"#;
+        let config = Config::parse(toml);
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        // The valid entry in the same table is applied.
+        assert_eq!(
+            config.keymap.lookup(mods, &char_key("v")),
+            Some(Action::Paste)
+        );
+        // The bogus action chord was not bound.
+        assert_eq!(config.keymap.lookup(mods, &char_key("x")), None);
+        // Surviving defaults are untouched.
+        assert_eq!(config.keymap.lookup(mods, &char_key("c")), Some(Action::Copy));
+    }
+
+    #[test]
+    fn no_keybindings_table_yields_defaults() {
+        let toml = r#"
+[font]
+size = 12.0
+"#;
+        let config = Config::parse(toml);
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(config.keymap.lookup(mods, &char_key("c")), Some(Action::Copy));
+        assert_eq!(
+            config.keymap.lookup(mods, &Key::Named(NamedKey::Enter)),
+            Some(Action::Split)
+        );
+        assert_eq!(
+            config
+                .keymap
+                .lookup(ModifiersState::empty(), &Key::Named(NamedKey::PageUp)),
+            Some(Action::ScrollPageUp)
+        );
     }
 }
