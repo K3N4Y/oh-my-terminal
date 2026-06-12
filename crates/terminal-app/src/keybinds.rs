@@ -16,6 +16,12 @@ pub enum Action {
     Paste,
     ScrollPageUp,
     ScrollPageDown,
+    NewTab,
+    NextTab,
+    PrevTab,
+    CloseTab,
+    /// Jump to the `n`-th tab (1-based). Only `1..=9` are bindable via `from_name`.
+    GoToTab(u8),
 }
 
 impl Action {
@@ -29,7 +35,23 @@ impl Action {
             "paste" => Some(Action::Paste),
             "scroll_page_up" => Some(Action::ScrollPageUp),
             "scroll_page_down" => Some(Action::ScrollPageDown),
-            _ => None,
+            "new_tab" => Some(Action::NewTab),
+            "next_tab" => Some(Action::NextTab),
+            "prev_tab" => Some(Action::PrevTab),
+            "close_tab" => Some(Action::CloseTab),
+            // `go_to_tab_1`..`go_to_tab_9`: parse the single-digit suffix. `0`, multi-digit,
+            // empty, and non-digit suffixes all fall through to `None`.
+            other => other
+                .strip_prefix("go_to_tab_")
+                .and_then(|suffix| {
+                    let mut chars = suffix.chars();
+                    let digit = chars.next()?;
+                    if chars.next().is_some() {
+                        return None;
+                    }
+                    digit.to_digit(10).filter(|&d| d >= 1).map(|d| d as u8)
+                })
+                .map(Action::GoToTab),
         }
     }
 }
@@ -218,7 +240,10 @@ impl Default for Keymap {
         // for these literals, but `unwrap`-free construction keeps the default total.
         let defaults: &[(&str, Action)] = &[
             ("ctrl+shift+enter", Action::Split),
-            ("ctrl+shift+tab", Action::CycleFocus),
+            ("ctrl+tab", Action::NextTab),
+            ("ctrl+shift+tab", Action::PrevTab),
+            ("ctrl+shift+j", Action::CycleFocus),
+            ("ctrl+shift+t", Action::NewTab),
             ("ctrl+shift+w", Action::ClosePane),
             ("ctrl+shift+c", Action::Copy),
             ("shift+insert", Action::Paste),
@@ -226,10 +251,18 @@ impl Default for Keymap {
             ("pagedown", Action::ScrollPageDown),
         ];
 
-        let mut bindings = Vec::with_capacity(defaults.len());
+        // Room for the literal defaults plus the nine `ctrl+shift+N` GoToTab chords.
+        let mut bindings = Vec::with_capacity(defaults.len() + 9);
         for (chord, action) in defaults {
             if let Some(bind) = Keybinding::parse(chord) {
                 bindings.push((bind, *action));
+            }
+        }
+        // `ctrl+shift+1`..`ctrl+shift+9` jump to tabs 1..9. (No `ctrl+shift+0`.)
+        for n in 1u8..=9 {
+            let chord = format!("ctrl+shift+{n}");
+            if let Some(bind) = Keybinding::parse(&chord) {
+                bindings.push((bind, Action::GoToTab(n)));
             }
         }
         Keymap { bindings }
@@ -395,9 +428,32 @@ mod tests {
     }
 
     #[test]
+    fn action_from_name_tab_actions() {
+        assert_eq!(Action::from_name("new_tab"), Some(Action::NewTab));
+        assert_eq!(Action::from_name("next_tab"), Some(Action::NextTab));
+        assert_eq!(Action::from_name("prev_tab"), Some(Action::PrevTab));
+        assert_eq!(Action::from_name("close_tab"), Some(Action::CloseTab));
+    }
+
+    #[test]
+    fn action_from_name_go_to_tab() {
+        assert_eq!(Action::from_name("go_to_tab_1"), Some(Action::GoToTab(1)));
+        assert_eq!(Action::from_name("go_to_tab_3"), Some(Action::GoToTab(3)));
+        assert_eq!(Action::from_name("go_to_tab_9"), Some(Action::GoToTab(9)));
+    }
+
+    #[test]
+    fn action_from_name_go_to_tab_rejects_out_of_range() {
+        assert_eq!(Action::from_name("go_to_tab_0"), None);
+        assert_eq!(Action::from_name("go_to_tab_10"), None);
+        assert_eq!(Action::from_name("go_to_tab_"), None);
+    }
+
+    #[test]
     fn action_from_name_case_insensitive() {
         assert_eq!(Action::from_name("Split"), Some(Action::Split));
         assert_eq!(Action::from_name("CYCLE_FOCUS"), Some(Action::CycleFocus));
+        assert_eq!(Action::from_name("NEW_TAB"), Some(Action::NewTab));
     }
 
     #[test]
@@ -419,12 +475,54 @@ mod tests {
 
     #[test]
     fn lookup_default_cycle_focus() {
+        // CycleFocus moved off ctrl+shift+tab to ctrl+shift+j.
+        let m = Keymap::default();
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(m.lookup(mods, &char_key("j")), Some(Action::CycleFocus));
+    }
+
+    #[test]
+    fn lookup_default_next_tab() {
+        let m = Keymap::default();
+        assert_eq!(
+            m.lookup(ModifiersState::CONTROL, &Key::Named(NamedKey::Tab)),
+            Some(Action::NextTab)
+        );
+    }
+
+    #[test]
+    fn lookup_default_prev_tab() {
         let m = Keymap::default();
         let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
         assert_eq!(
             m.lookup(mods, &Key::Named(NamedKey::Tab)),
+            Some(Action::PrevTab)
+        );
+    }
+
+    #[test]
+    fn lookup_ctrl_shift_tab_no_longer_cycle_focus() {
+        // Regression: ctrl+shift+tab was reassigned from CycleFocus to PrevTab.
+        let m = Keymap::default();
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_ne!(
+            m.lookup(mods, &Key::Named(NamedKey::Tab)),
             Some(Action::CycleFocus)
         );
+    }
+
+    #[test]
+    fn lookup_default_new_tab() {
+        let m = Keymap::default();
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(m.lookup(mods, &char_key("t")), Some(Action::NewTab));
+    }
+
+    #[test]
+    fn lookup_default_go_to_tab_1() {
+        let m = Keymap::default();
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(m.lookup(mods, &char_key("1")), Some(Action::GoToTab(1)));
     }
 
     #[test]

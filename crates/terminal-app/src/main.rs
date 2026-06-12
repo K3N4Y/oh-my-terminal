@@ -304,8 +304,6 @@ impl App {
 
     /// Make `index` the active tab, resizing its panes (which may carry stale placeholder
     /// rects) and repainting. The single choke-point every tab switch routes through.
-    // Wired up in Task 3 (tab keybindings); not yet reachable from input.
-    #[allow(dead_code)]
     fn switch_to_tab(&mut self, index: usize) {
         if index >= self.tabs.len() || index == self.active_tab {
             return;
@@ -319,8 +317,6 @@ impl App {
 
     /// Open a fresh tab with a single shell pane and switch to it. The new shell inherits the
     /// current focused pane's working directory, mirroring `split_active`'s spawn setup.
-    // Wired up in Task 3 (tab keybindings); not yet reachable from input.
-    #[allow(dead_code)]
     fn new_tab(&mut self) {
         let Some(area) = self.pane_area() else {
             return;
@@ -358,8 +354,6 @@ impl App {
     }
 
     /// Switch to the next tab, wrapping around. No-op with a single tab.
-    // Wired up in Task 3 (tab keybindings); not yet reachable from input.
-    #[allow(dead_code)]
     fn next_tab(&mut self) {
         if self.tabs.len() <= 1 {
             return;
@@ -368,8 +362,6 @@ impl App {
     }
 
     /// Switch to the previous tab, wrapping around. No-op with a single tab.
-    // Wired up in Task 3 (tab keybindings); not yet reachable from input.
-    #[allow(dead_code)]
     fn prev_tab(&mut self) {
         if self.tabs.len() <= 1 {
             return;
@@ -378,8 +370,6 @@ impl App {
     }
 
     /// Jump to the `n`-th tab (1-based). Out-of-range `n` is ignored.
-    // Wired up in Task 3 (tab keybindings); not yet reachable from input.
-    #[allow(dead_code)]
     fn go_to_tab(&mut self, n: usize) {
         if n >= 1 && n <= self.tabs.len() {
             self.switch_to_tab(n - 1);
@@ -387,8 +377,6 @@ impl App {
     }
 
     /// Close the current tab, shutting down all its panes. Closing the only tab quits.
-    // Wired up in Task 3 (tab keybindings); not yet reachable from input.
-    #[allow(dead_code)]
     fn close_tab(&mut self, event_loop: &ActiveEventLoop) {
         for pane in &mut self.current_tab_mut().panes {
             pane.runtime.signal_shutdown();
@@ -865,6 +853,26 @@ impl App {
             }
             Action::ClosePane => {
                 self.close_pane(self.current_tab().active, event_loop);
+                true
+            }
+            Action::NewTab => {
+                self.new_tab();
+                true
+            }
+            Action::NextTab => {
+                self.next_tab();
+                true
+            }
+            Action::PrevTab => {
+                self.prev_tab();
+                true
+            }
+            Action::CloseTab => {
+                self.close_tab(event_loop);
+                true
+            }
+            Action::GoToTab(n) => {
+                self.go_to_tab(n as usize);
                 true
             }
             Action::Copy => {
