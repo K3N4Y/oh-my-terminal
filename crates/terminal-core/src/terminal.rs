@@ -1002,15 +1002,18 @@ impl Terminal {
     /// Decode a maximal run of bytes `>= 0x80` (gathered by [`Self::process_plain_text`]) as
     /// UTF-8 and emit each `char` through the shared [`Performer::put_char`] width/wrap logic.
     /// The run contains no ASCII/ESC bytes (those are framed out before this is called).
-    /// Decoding follows the standard `String::from_utf8_lossy` algorithm, with two terminal
-    /// behaviors layered on top:
+    /// Decoding uses the same maximal-subpart *replacement* algorithm as
+    /// `String::from_utf8_lossy` for invalid sequences, but differs in two ways: it is applied
+    /// incrementally per run (with cross-run carry for split codepoints), and lone C1 bytes are
+    /// dropped rather than replaced. Concretely:
     ///
     /// * **Invalid (non-incomplete) UTF-8**: each maximal invalid subpart — as defined by
     ///   std's `from_utf8` + `Utf8Error::{valid_up_to, error_len}` (the same algorithm as
     ///   `String::from_utf8_lossy`) — becomes exactly one `U+FFFD`, *except*:
-    /// * **A single invalid byte in the C1 range (`0x80..=0x9F`)** is treated as a C1 control
-    ///   and routed to `execute`, NOT printed. `Performer::execute` is a no-op for every C1
-    ///   code, so the byte is simply dropped (no cell written).
+    /// * **A single invalid byte in the C1 range (`0x80..=0x9F`)** is a C1 control, which is not
+    ///   printable, so it is dropped — no `U+FFFD` and no cell written. (E.g. the surrogate
+    ///   `ED A0 80` → 2×`U+FFFD`, not 3: `ED` and `A0` each replace, but the trailing lone `80`
+    ///   is a C1 byte and is dropped.)
     /// * **An incomplete codepoint at the tail of the run** is buffered in `partial_utf8`
     ///   (emitting nothing now) and resumed on the next run, so a multibyte char split across
     ///   an ASCII gap or a read boundary still decodes to one char rather than two replacements.
@@ -1062,9 +1065,10 @@ impl Terminal {
                         }
                         match err.error_len() {
                             Some(len) => {
-                                // A complete invalid subpart. A lone C1 byte is a control
-                                // (routed to `execute`, a no-op here) — everything else is
-                                // one replacement char. The 0x80 lower bound of the C1 range is
+                                // A complete invalid subpart. A lone C1 byte (0x80..=0x9F) is a
+                                // control — not printable — so it is dropped rather than emitted
+                                // as U+FFFD; everything else becomes one replacement char. The
+                                // 0x80 lower bound of the C1 range is
                                 // implicit: this arm only ever sees a `>= 0x80` run (the framing
                                 // guarantees it), so any single invalid byte is already >= 0x80.
                                 const C1_MAX: u8 = 0x9F;
@@ -1366,147 +1370,39 @@ impl Terminal {
     /// Build a [`Performer`] borrowing every field this Terminal exposes to the dispatch
     /// bodies. Used by the hand-written parser paths.
     fn performer(&mut self) -> Performer<'_> {
-        let Self {
-            screen,
-            cursor,
-            saved_cursor,
-            current_style,
-            current_style_id,
-            pending_wrap,
-            autowrap,
-            alt_screen,
-            alt_saved_cursor,
-            alt_origin_mode,
-            alt_application_cursor_mode,
-            bracketed_paste,
-            pending_responses,
-            pending_events,
-            title,
-            working_directory,
-            scroll_top,
-            scroll_bottom,
-            scroll_left,
-            scroll_right,
-            left_right_margin_mode,
-            origin_mode,
-            application_cursor_mode,
-            synchronized_output,
-            mouse_mode,
-            sgr_mouse,
-            urxvt_mouse,
-            focus_reporting,
-            keyboard_enhancement_flags,
-            keyboard_enhancement_stack,
-            modify_other_keys,
-            hyperlinks,
-            ..
-        } = self;
-        Self::performer_from(
-            screen,
-            cursor,
-            saved_cursor,
-            current_style,
-            current_style_id,
-            pending_wrap,
-            autowrap,
-            alt_screen,
-            alt_saved_cursor,
-            alt_origin_mode,
-            alt_application_cursor_mode,
-            bracketed_paste,
-            pending_responses,
-            pending_events,
-            title,
-            working_directory,
-            scroll_top,
-            scroll_bottom,
-            scroll_left,
-            scroll_right,
-            left_right_margin_mode,
-            origin_mode,
-            application_cursor_mode,
-            synchronized_output,
-            mouse_mode,
-            sgr_mouse,
-            urxvt_mouse,
-            focus_reporting,
-            keyboard_enhancement_flags,
-            keyboard_enhancement_stack,
-            modify_other_keys,
-            hyperlinks,
-        )
-    }
-
-    /// The single source of truth for the `Performer` borrow set: assembles a [`Performer`]
-    /// from individual `&mut` field refs.
-    #[allow(clippy::too_many_arguments)]
-    fn performer_from<'a>(
-        screen: &'a mut Screen,
-        cursor: &'a mut Cursor,
-        saved_cursor: &'a mut Cursor,
-        current_style: &'a mut Style,
-        current_style_id: &'a mut u16,
-        pending_wrap: &'a mut bool,
-        autowrap: &'a mut bool,
-        alt_screen: &'a mut Option<Screen>,
-        alt_saved_cursor: &'a mut Option<Cursor>,
-        alt_origin_mode: &'a mut Option<bool>,
-        alt_application_cursor_mode: &'a mut Option<bool>,
-        bracketed_paste: &'a mut bool,
-        pending_responses: &'a mut Vec<u8>,
-        pending_events: &'a mut Vec<TerminalEvent>,
-        title: &'a mut Option<String>,
-        working_directory: &'a mut Option<String>,
-        scroll_top: &'a mut usize,
-        scroll_bottom: &'a mut usize,
-        scroll_left: &'a mut usize,
-        scroll_right: &'a mut usize,
-        left_right_margin_mode: &'a mut bool,
-        origin_mode: &'a mut bool,
-        application_cursor_mode: &'a mut bool,
-        synchronized_output: &'a mut bool,
-        mouse_mode: &'a mut MouseMode,
-        sgr_mouse: &'a mut bool,
-        urxvt_mouse: &'a mut bool,
-        focus_reporting: &'a mut bool,
-        keyboard_enhancement_flags: &'a mut u8,
-        keyboard_enhancement_stack: &'a mut Vec<u8>,
-        modify_other_keys: &'a mut bool,
-        hyperlinks: &'a mut HyperlinkTable,
-    ) -> Performer<'a> {
         Performer {
-            screen,
-            cursor,
-            saved_cursor,
-            current_style,
-            current_style_id,
-            pending_wrap,
-            autowrap,
-            alt_screen,
-            alt_saved_cursor,
-            alt_origin_mode,
-            alt_application_cursor_mode,
-            bracketed_paste,
-            pending_responses,
-            pending_events,
-            title,
-            working_directory,
-            scroll_top,
-            scroll_bottom,
-            scroll_left,
-            scroll_right,
-            left_right_margin_mode,
-            origin_mode,
-            application_cursor_mode,
-            synchronized_output,
-            mouse_mode,
-            sgr_mouse,
-            urxvt_mouse,
-            focus_reporting,
-            keyboard_enhancement_flags,
-            keyboard_enhancement_stack,
-            modify_other_keys,
-            hyperlinks,
+            screen: &mut self.screen,
+            cursor: &mut self.cursor,
+            saved_cursor: &mut self.saved_cursor,
+            current_style: &mut self.current_style,
+            current_style_id: &mut self.current_style_id,
+            pending_wrap: &mut self.pending_wrap,
+            autowrap: &mut self.autowrap,
+            alt_screen: &mut self.alt_screen,
+            alt_saved_cursor: &mut self.alt_saved_cursor,
+            alt_origin_mode: &mut self.alt_origin_mode,
+            alt_application_cursor_mode: &mut self.alt_application_cursor_mode,
+            bracketed_paste: &mut self.bracketed_paste,
+            pending_responses: &mut self.pending_responses,
+            pending_events: &mut self.pending_events,
+            title: &mut self.title,
+            working_directory: &mut self.working_directory,
+            scroll_top: &mut self.scroll_top,
+            scroll_bottom: &mut self.scroll_bottom,
+            scroll_left: &mut self.scroll_left,
+            scroll_right: &mut self.scroll_right,
+            left_right_margin_mode: &mut self.left_right_margin_mode,
+            origin_mode: &mut self.origin_mode,
+            application_cursor_mode: &mut self.application_cursor_mode,
+            synchronized_output: &mut self.synchronized_output,
+            mouse_mode: &mut self.mouse_mode,
+            sgr_mouse: &mut self.sgr_mouse,
+            urxvt_mouse: &mut self.urxvt_mouse,
+            focus_reporting: &mut self.focus_reporting,
+            keyboard_enhancement_flags: &mut self.keyboard_enhancement_flags,
+            keyboard_enhancement_stack: &mut self.keyboard_enhancement_stack,
+            modify_other_keys: &mut self.modify_other_keys,
+            hyperlinks: &mut self.hyperlinks,
         }
     }
 }
@@ -3118,8 +3014,8 @@ mod parser_regression_tests {
     #[test]
     fn invalid_utf8_becomes_replacement_chars() {
         // Each maximal invalid subpart becomes exactly one U+FFFD, EXCEPT a lone byte in the
-        // C1 range (0x80..=0x9F), which is a control (routed to a no-op execute) and prints
-        // nothing.
+        // C1 range (0x80..=0x9F): a C1 control is not printable, so it is dropped rather than
+        // emitted as U+FFFD — nothing is printed.
         let cases: &[(&[u8], &str)] = &[
             // Lone continuation byte 0x80 is in the C1 range → nothing printed.
             (b"\x80", ""),
@@ -3128,9 +3024,12 @@ mod parser_regression_tests {
             (b"\xFF", "\u{FFFD}"),
             (b"\xFF\xFE", "\u{FFFD}\u{FFFD}"),
             (b"\xFF\xFF\xFF", "\u{FFFD}\u{FFFD}\u{FFFD}"),
-            // Overlong / surrogate encodings, bucketed as std's from_utf8_lossy does.
-            // `C0 80` is a single 2-byte invalid subpart → one replacement. `ED A0 80` (a
-            // surrogate) splits into `ED A0` and `80` → two replacements.
+            // Overlong / surrogate encodings, bucketed by the same maximal-subpart algorithm
+            // as std's from_utf8_lossy, except lone C1 bytes (0x80..=0x9F) are dropped instead
+            // of replaced. `C0 80` is a single 2-byte invalid subpart → one replacement. The
+            // surrogate `ED A0 80` splits into three 1-byte subparts: `ED` and `A0` each become
+            // a replacement, while `80` is a lone C1 byte and is dropped → two replacements (a
+            // bare from_utf8_lossy would yield three).
             (b"\xC0\x80", "\u{FFFD}"),
             (b"\xED\xA0\x80", "\u{FFFD}\u{FFFD}"),
             // Valid CJK with an invalid 0xFF after it ("你" = E4 BD A0).
