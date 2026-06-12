@@ -11,6 +11,7 @@ use terminal_app::input::{
 use terminal_app::keybinds::Action;
 use terminal_app::layout::{LayoutState, PaneId};
 use terminal_app::pane::Pane;
+use terminal_app::tab::Tab;
 use terminal_app::window_chrome::apply_window_chrome;
 use terminal_core::{MouseMode, Selection, SelectionPoint, TerminalEvent};
 use terminal_font::FontSystem;
@@ -43,10 +44,10 @@ struct App {
     renderer: Option<Renderer>,
     /// Shared glyph atlas / rasterizer. One per app so all panes share a single GPU atlas.
     fonts: Option<FontSystem>,
-    panes: Vec<Pane>,
-    /// Id of the focused pane (keyboard input goes here; it gets the highlight border).
-    active: PaneId,
-    layout: LayoutState,
+    /// All open tabs; each owns its own layout, panes, and focused pane.
+    tabs: Vec<Tab>,
+    /// Index of the currently visible tab in `tabs`.
+    active_tab: usize,
     next_pane_id: PaneId,
     modifiers: ModifiersState,
     font_metrics: Option<terminal_font::FontMetrics>,
@@ -78,9 +79,8 @@ impl App {
             window: None,
             renderer: None,
             fonts: None,
-            panes: Vec::new(),
-            active: 0,
-            layout: LayoutState::new(0),
+            tabs: Vec::new(),
+            active_tab: 0,
             next_pane_id: 1,
             modifiers: ModifiersState::empty(),
             font_metrics: None,
@@ -102,12 +102,26 @@ impl App {
         id
     }
 
+    fn current_tab(&self) -> &Tab {
+        &self.tabs[self.active_tab]
+    }
+
+    fn current_tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active_tab]
+    }
+
     fn active_index(&self) -> Option<usize> {
-        self.panes.iter().position(|p| p.id == self.active)
+        self.current_tab().active_index()
     }
 
     fn pane_index_at(&self, x: f64, y: f64) -> Option<usize> {
-        self.panes.iter().position(|p| p.outer_rect.contains(x, y))
+        self.current_tab().pane_index_at(x, y)
+    }
+
+    /// The pixel area available for the active tab's panes. A later task subtracts a tab bar
+    /// from the top; for now it returns the whole window verbatim.
+    fn pane_area(&self) -> Option<PaneRect> {
+        self.window_rect()
     }
 
     fn window_rect(&self) -> Option<PaneRect> {
@@ -127,7 +141,7 @@ impl App {
     }
 
     fn send_input_to_pane(&self, pane_index: usize, bytes: Vec<u8>) {
-        let Some(pane) = self.panes.get(pane_index) else {
+        let Some(pane) = self.current_tab().panes.get(pane_index) else {
             return;
         };
         if let Err(error) = pane.runtime.send_input(bytes) {
@@ -151,7 +165,9 @@ impl App {
         let metrics = *fonts.metrics();
         self.font_metrics = Some(metrics);
         self.fonts = Some(fonts);
-        for pane in &mut self.panes {
+        // Invalidate every tab's panes so a DPI change while background tabs exist stays
+        // correct (their frame builders rebuild against the new atlas on next display).
+        for pane in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
             pane.frame_builder.invalidate_cache();
             pane.full_redraw_pending = true;
         }
@@ -168,7 +184,7 @@ impl App {
 
     /// Recompute pane rectangles from the layout tree and resize each pane's grid + PTY.
     fn recompute_layout(&mut self) {
-        let Some(area) = self.window_rect() else {
+        let Some(area) = self.pane_area() else {
             return;
         };
         let Some(metrics) = self.font_metrics else {
@@ -177,9 +193,12 @@ impl App {
         let Some(config) = self.config.as_ref() else {
             return;
         };
-        for (id, outer_rect) in self.layout.compute_rects(area, config.panes.gap) {
-            if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
-                let content_rect = pane_content_rect(outer_rect, &config.panes);
+        let gap = config.panes.gap;
+        let chrome = config.panes.clone();
+        let tab = &mut self.tabs[self.active_tab];
+        for (id, outer_rect) in tab.layout.compute_rects(area, gap) {
+            if let Some(pane) = tab.panes.iter_mut().find(|p| p.id == id) {
+                let content_rect = pane_content_rect(outer_rect, &chrome);
                 pane.set_rects(outer_rect, content_rect);
                 pane.apply_size(pane_terminal_size(content_rect, metrics));
                 // The grid is reshaped on resize, invalidating absolute-row selection coords.
@@ -202,11 +221,11 @@ impl App {
     /// Ignored once the maximum pane count is reached. The new pane inherits the focused
     /// pane's working directory.
     fn split_active(&mut self) {
-        if self.layout.is_full() {
+        if self.current_tab().layout.is_full() {
             tracing::debug!("split ignored: maximum panes reached");
             return;
         }
-        let Some(area) = self.window_rect() else {
+        let Some(area) = self.pane_area() else {
             return;
         };
         let Some(config) = self.config.as_ref() else {
@@ -217,14 +236,19 @@ impl App {
 
         let cwd = self
             .active_index()
-            .and_then(|i| self.panes[i].working_directory());
+            .and_then(|i| self.current_tab().panes[i].working_directory());
         let mut command = Self::default_shell();
         if let Some(dir) = cwd {
             command = command.cwd(dir);
         }
 
         let new_id = self.alloc_id();
-        if !self.layout.split(self.active, new_id, area, pane_gap) {
+        let active = self.current_tab().active;
+        if !self
+            .current_tab_mut()
+            .layout
+            .split(active, new_id, area, pane_gap)
+        {
             return;
         }
 
@@ -239,87 +263,112 @@ impl App {
         };
         match Pane::spawn(new_id, palette, command, placeholder, placeholder_rect) {
             Ok(pane) => {
-                self.panes.push(pane);
-                self.active = new_id;
+                let tab = self.current_tab_mut();
+                tab.panes.push(pane);
+                tab.active = new_id;
                 self.recompute_layout();
             }
             Err(e) => {
                 tracing::error!("failed to spawn split pane: {}", e);
-                self.layout.remove(new_id);
+                self.current_tab_mut().layout.remove(new_id);
             }
         }
     }
 
     /// Move focus to the next pane in stable traversal order.
     fn cycle_focus(&mut self) {
-        let ids = self.layout.ordered_ids();
+        let ids = self.current_tab().layout.ordered_ids();
         if ids.len() < 2 {
             return;
         }
-        if let Some(pos) = ids.iter().position(|id| *id == self.active) {
-            self.active = ids[(pos + 1) % ids.len()];
+        if let Some(pos) = ids.iter().position(|id| *id == self.current_tab().active) {
+            self.current_tab_mut().active = ids[(pos + 1) % ids.len()];
             self.request_redraw();
         }
     }
 
-    /// Close a pane: shut down its runtime and collapse its slot in the layout tree.
-    /// Closing the last remaining pane quits the application.
+    /// Close a pane: shut down its runtime and collapse its slot in its tab's layout tree.
+    /// Closing the last pane of the (only) tab quits the application — the "close the tab
+    /// instead of exiting" multi-tab behavior is a later task.
     fn close_pane(&mut self, id: PaneId, event_loop: &ActiveEventLoop) {
-        if self.layout.len() <= 1 {
-            if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
+        // Locate the tab owning this pane (the only tab in this task, but written tab-aware).
+        let Some(ti) = self
+            .tabs
+            .iter()
+            .position(|t| t.panes.iter().any(|p| p.id == id))
+        else {
+            return;
+        };
+
+        if self.tabs[ti].layout.len() <= 1 {
+            if let Some(pane) = self.tabs[ti].panes.iter_mut().find(|p| p.id == id) {
                 pane.runtime.signal_shutdown();
             }
             event_loop.exit();
             return;
         }
 
-        let was_active = self.active == id;
-        if !self.layout.remove(id) {
+        let tab = &mut self.tabs[ti];
+        let was_active = tab.active == id;
+        if !tab.layout.remove(id) {
             return;
         }
-        if let Some(pos) = self.panes.iter().position(|p| p.id == id) {
-            let mut pane = self.panes.remove(pos);
+        if let Some(pos) = tab.panes.iter().position(|p| p.id == id) {
+            let mut pane = tab.panes.remove(pos);
             pane.runtime.signal_shutdown();
         }
-        if was_active && let Some(first) = self.layout.ordered_ids().first() {
-            self.active = *first;
+        if was_active && let Some(first) = tab.layout.ordered_ids().first() {
+            tab.active = *first;
         }
-        self.recompute_layout();
+        if ti == self.active_tab {
+            self.recompute_layout();
+        }
     }
 
     fn drain_runtime_events(&mut self, event_loop: &ActiveEventLoop) {
         let mut closed: Vec<PaneId> = Vec::new();
         let mut need_redraw = false;
 
-        for i in 0..self.panes.len() {
-            loop {
-                match self.panes[i].runtime.recv_timeout(Duration::ZERO) {
-                    Ok(RuntimeEvent::OutputProcessed) => {
-                        self.panes[i].redraw_pending = true;
-                        need_redraw = true;
-                    }
-                    Ok(RuntimeEvent::ChildExited(status)) => {
-                        tracing::info!("pane {} child exited: {}", self.panes[i].id, status);
-                        closed.push(self.panes[i].id);
-                        break;
-                    }
-                    Ok(RuntimeEvent::Fatal(error)) => {
-                        tracing::error!("pane {} fatal runtime error: {}", self.panes[i].id, error);
-                        closed.push(self.panes[i].id);
-                        break;
-                    }
-                    Ok(RuntimeEvent::Terminal(event)) => {
-                        let id = self.panes[i].id;
-                        self.handle_terminal_event(id, event);
-                    }
-                    Err(RuntimeError::Timeout) => break,
-                    Err(RuntimeError::ChannelClosed) => {
-                        closed.push(self.panes[i].id);
-                        break;
-                    }
-                    Err(e) => {
-                        tracing::warn!("runtime recv error: {}", e);
-                        break;
+        // Drain every pane of every tab so background tabs keep ingesting PTY output.
+        for t in 0..self.tabs.len() {
+            for i in 0..self.tabs[t].panes.len() {
+                loop {
+                    match self.tabs[t].panes[i].runtime.recv_timeout(Duration::ZERO) {
+                        Ok(RuntimeEvent::OutputProcessed) => {
+                            self.tabs[t].panes[i].redraw_pending = true;
+                            need_redraw = true;
+                        }
+                        Ok(RuntimeEvent::ChildExited(status)) => {
+                            tracing::info!(
+                                "pane {} child exited: {}",
+                                self.tabs[t].panes[i].id,
+                                status
+                            );
+                            closed.push(self.tabs[t].panes[i].id);
+                            break;
+                        }
+                        Ok(RuntimeEvent::Fatal(error)) => {
+                            tracing::error!(
+                                "pane {} fatal runtime error: {}",
+                                self.tabs[t].panes[i].id,
+                                error
+                            );
+                            closed.push(self.tabs[t].panes[i].id);
+                            break;
+                        }
+                        Ok(RuntimeEvent::Terminal(event)) => {
+                            let id = self.tabs[t].panes[i].id;
+                            self.handle_terminal_event(id, event);
+                        }
+                        Err(RuntimeError::Timeout) => break,
+                        Err(RuntimeError::ChannelClosed) => {
+                            closed.push(self.tabs[t].panes[i].id);
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::warn!("runtime recv error: {}", e);
+                            break;
+                        }
                     }
                 }
             }
@@ -339,7 +388,7 @@ impl App {
     fn handle_terminal_event(&mut self, pane_id: PaneId, event: TerminalEvent) {
         match event {
             TerminalEvent::SetTitle(title) => {
-                if pane_id == self.active
+                if pane_id == self.current_tab().active
                     && let Some(window) = &self.window
                 {
                     window.set_title(&title);
@@ -367,9 +416,9 @@ impl App {
         if cell_w <= 0.0 || cell_h <= 0.0 {
             return None;
         }
-        let rect = self.panes[pi].content_rect;
+        let rect = self.current_tab().panes[pi].content_rect;
         let (cols, rows, sb_len, viewport_offset) = {
-            let term = self.panes[pi].terminal.lock().unwrap();
+            let term = self.current_tab().panes[pi].terminal.lock().unwrap();
             (
                 term.grid().cols(),
                 term.grid().rows(),
@@ -393,8 +442,8 @@ impl App {
     /// the destination URL and the cells to underline, in absolute logical coordinates.
     fn link_under(&self, pi: usize, pos: PhysicalPosition<f64>) -> Option<(String, Vec<HoverSpan>)> {
         let metrics = self.font_metrics?;
-        let rect = self.panes[pi].content_rect;
-        let term = self.panes[pi].terminal.lock().unwrap();
+        let rect = self.current_tab().panes[pi].content_rect;
+        let term = self.current_tab().panes[pi].terminal.lock().unwrap();
         let cols = term.grid().cols();
         let rows = term.grid().rows();
         let (col, row) = mouse_cell_position(
@@ -430,7 +479,7 @@ impl App {
     /// Recompute the hovered link in pane `pi` at `pos` and, if it changed, refresh the
     /// affected panes and the pointer cursor.
     fn update_hover(&mut self, pi: usize, pos: PhysicalPosition<f64>) {
-        let pane_id = self.panes[pi].id;
+        let pane_id = self.current_tab().panes[pi].id;
         let new_link = self.link_under(pi, pos);
 
         let unchanged = match (&self.hovered_link, &new_link) {
@@ -446,11 +495,15 @@ impl App {
 
         // Repaint the pane losing the highlight (if different) and the one gaining it.
         if let Some(prev) = &self.hovered_link
-            && let Some(prev_idx) = self.panes.iter().position(|p| p.id == prev.pane)
+            && let Some(prev_idx) = self
+                .current_tab()
+                .panes
+                .iter()
+                .position(|p| p.id == prev.pane)
         {
-            self.panes[prev_idx].redraw_pending = true;
+            self.current_tab_mut().panes[prev_idx].redraw_pending = true;
         }
-        self.panes[pi].redraw_pending = true;
+        self.current_tab_mut().panes[pi].redraw_pending = true;
 
         match new_link {
             Some((url, spans)) => {
@@ -475,8 +528,13 @@ impl App {
         let Some(prev) = self.hovered_link.take() else {
             return;
         };
-        if let Some(idx) = self.panes.iter().position(|p| p.id == prev.pane) {
-            self.panes[idx].redraw_pending = true;
+        if let Some(idx) = self
+            .current_tab()
+            .panes
+            .iter()
+            .position(|p| p.id == prev.pane)
+        {
+            self.current_tab_mut().panes[idx].redraw_pending = true;
         }
         self.set_cursor_pointer(false);
         self.request_redraw();
@@ -513,9 +571,10 @@ impl App {
     /// Begin a left-drag selection in pane `pi`, replacing any prior selection.
     fn begin_selection(&mut self, pi: usize, pos: PhysicalPosition<f64>) {
         if let Some(point) = self.logical_cell_at(pi, pos) {
-            self.panes[pi].selection = Some(Selection::new(point));
-            self.selecting_pane = Some(self.panes[pi].id);
-            self.panes[pi].redraw_pending = true;
+            let tab = self.current_tab_mut();
+            tab.panes[pi].selection = Some(Selection::new(point));
+            self.selecting_pane = Some(self.current_tab().panes[pi].id);
+            self.current_tab_mut().panes[pi].redraw_pending = true;
             self.request_redraw();
         }
     }
@@ -525,15 +584,20 @@ impl App {
         let Some(pane_id) = self.selecting_pane else {
             return;
         };
-        let Some(pi) = self.panes.iter().position(|p| p.id == pane_id) else {
+        let Some(pi) = self
+            .current_tab()
+            .panes
+            .iter()
+            .position(|p| p.id == pane_id)
+        else {
             return;
         };
         if let Some(point) = self.logical_cell_at(pi, pos)
-            && let Some(sel) = self.panes[pi].selection.as_mut()
+            && let Some(sel) = self.current_tab_mut().panes[pi].selection.as_mut()
             && sel.head != point
         {
             sel.head = point;
-            self.panes[pi].redraw_pending = true;
+            self.current_tab_mut().panes[pi].redraw_pending = true;
             self.request_redraw();
         }
     }
@@ -544,11 +608,20 @@ impl App {
         let Some(pane_id) = self.selecting_pane.take() else {
             return;
         };
-        let Some(pi) = self.panes.iter().position(|p| p.id == pane_id) else {
+        let Some(pi) = self
+            .current_tab()
+            .panes
+            .iter()
+            .position(|p| p.id == pane_id)
+        else {
             return;
         };
-        if let Some(sel) = self.panes[pi].selection {
-            let text = self.panes[pi].terminal.lock().unwrap().selection_text(&sel);
+        if let Some(sel) = self.current_tab().panes[pi].selection {
+            let text = self.current_tab().panes[pi]
+                .terminal
+                .lock()
+                .unwrap()
+                .selection_text(&sel);
             if !text.is_empty() {
                 write_clipboard(&text, true);
             }
@@ -569,8 +642,12 @@ impl App {
         let Some(ai) = self.active_index() else {
             return;
         };
-        if let Some(sel) = self.panes[ai].selection {
-            let text = self.panes[ai].terminal.lock().unwrap().selection_text(&sel);
+        if let Some(sel) = self.current_tab().panes[ai].selection {
+            let text = self.current_tab().panes[ai]
+                .terminal
+                .lock()
+                .unwrap()
+                .selection_text(&sel);
             if !text.is_empty() {
                 write_clipboard(&text, false);
             }
@@ -581,7 +658,7 @@ impl App {
     fn active_cursor_blinks(&self) -> bool {
         self.active_index()
             .map(|i| {
-                let term = self.panes[i].terminal.lock().unwrap();
+                let term = self.current_tab().panes[i].terminal.lock().unwrap();
                 let cursor = term.cursor();
                 cursor.visible && cursor.blink
             })
@@ -609,7 +686,11 @@ impl App {
 
     /// Send `text` to pane `pi`, wrapping it for bracketed paste when the program enabled it.
     fn paste_into_pane(&mut self, pi: usize, text: String) {
-        let bracketed = self.panes[pi].terminal.lock().unwrap().bracketed_paste();
+        let bracketed = self.current_tab().panes[pi]
+            .terminal
+            .lock()
+            .unwrap()
+            .bracketed_paste();
         let bytes = if bracketed {
             encode_bracketed_paste(&text)
         } else {
@@ -632,7 +713,7 @@ impl App {
                 true
             }
             Action::ClosePane => {
-                self.close_pane(self.active, event_loop);
+                self.close_pane(self.current_tab().active, event_loop);
                 true
             }
             Action::Copy => {
@@ -657,11 +738,15 @@ impl App {
                 };
                 // In mouse mode, PageUp/PageDown are sent to the program: fall through to
                 // PTY encoding rather than scrolling the viewport.
-                let mouse_mode = self.panes[ai].terminal.lock().unwrap().mouse_mode();
+                let mouse_mode = self.current_tab().panes[ai]
+                    .terminal
+                    .lock()
+                    .unwrap()
+                    .mouse_mode();
                 if mouse_mode != MouseMode::None {
                     return false;
                 }
-                let mut term = self.panes[ai].terminal.lock().unwrap();
+                let mut term = self.current_tab().panes[ai].terminal.lock().unwrap();
                 let half_page = (term.grid().rows() / 2).max(1) as isize;
                 let delta = if action == Action::ScrollPageUp {
                     half_page
@@ -670,8 +755,9 @@ impl App {
                 };
                 term.grid_mut().scroll_viewport(delta);
                 drop(term);
-                self.panes[ai].redraw_pending = true;
-                self.panes[ai].full_redraw_pending = true;
+                let tab = self.current_tab_mut();
+                tab.panes[ai].redraw_pending = true;
+                tab.panes[ai].full_redraw_pending = true;
                 self.request_redraw();
                 true
             }
@@ -750,9 +836,9 @@ impl ApplicationHandler for App {
 
         self.window = Some(window);
         self.renderer = Some(renderer);
-        self.layout = LayoutState::new(id);
-        self.active = id;
-        self.panes.push(pane);
+        let tab = Tab::new(LayoutState::new(id), pane, id, "Terminal".to_string());
+        self.tabs.push(tab);
+        self.active_tab = 0;
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -791,7 +877,7 @@ impl ApplicationHandler for App {
                 match &event.logical_key {
                     Key::Named(named) => {
                         let (application_cursor, keyboard_mode) = {
-                            let terminal = self.panes[ai].terminal.lock().unwrap();
+                            let terminal = self.current_tab().panes[ai].terminal.lock().unwrap();
                             (
                                 terminal.application_cursor_mode(),
                                 terminal.keyboard_encoding_mode(),
@@ -837,12 +923,17 @@ impl ApplicationHandler for App {
                     return;
                 };
 
+                // Only the active tab's panes are rendered. Capture its focused pane id up
+                // front so the borrow-checker is happy inside the `iter_mut()` loops below.
+                let active_tab = self.active_tab;
+                let active = self.tabs[active_tab].active;
+
                 let mut combined = PreparedFrame::default();
                 if let Some(config) = self.config.as_ref() {
                     let mut fill = config.palette.background;
                     fill[3] = config.window.opacity;
-                    for pane in &self.panes {
-                        let border_color = if pane.id == self.active {
+                    for pane in &self.tabs[active_tab].panes {
+                        let border_color = if pane.id == active {
                             config.panes.focused_border
                         } else {
                             config.panes.inactive_border
@@ -863,7 +954,7 @@ impl ApplicationHandler for App {
                 let hovered_pane = self.hovered_link.as_ref().map(|h| h.pane);
                 let hovered_spans = self.hovered_link.as_ref().map(|h| h.spans.as_slice());
 
-                for pane in self.panes.iter_mut() {
+                for pane in self.tabs[active_tab].panes.iter_mut() {
                     {
                         let mut term = pane.terminal.lock().unwrap();
                         if term.needs_auto_scroll() {
@@ -888,7 +979,7 @@ impl ApplicationHandler for App {
                             let cursor = term.cursor();
                             cursor.blink && !self.cursor_blink_on
                         };
-                        let cursor_visual = pane.id == self.active && !blink_hidden;
+                        let cursor_visual = pane.id == active && !blink_hidden;
                         let selection = pane.selection.as_ref();
                         if pane.full_redraw_pending {
                             pane.frame_builder.prepare_full_with_cursor(
@@ -936,7 +1027,9 @@ impl ApplicationHandler for App {
 
                 match renderer.render(&combined) {
                     Ok(()) => {
-                        for pane in self.panes.iter_mut() {
+                        // Clear flags only on the active tab's panes — background tabs keep
+                        // their dirty/redraw flags so they full-redraw when next switched to.
+                        for pane in self.tabs[active_tab].panes.iter_mut() {
                             pane.terminal.lock().unwrap().grid_mut().clear_dirty();
                             pane.redraw_pending = false;
                             pane.full_redraw_pending = false;
@@ -950,7 +1043,7 @@ impl ApplicationHandler for App {
                         if let Some(window) = &self.window {
                             let size = window.inner_size();
                             renderer.resize(size);
-                            for pane in self.panes.iter_mut() {
+                            for pane in self.tabs[active_tab].panes.iter_mut() {
                                 pane.full_redraw_pending = true;
                             }
                             window.request_redraw();
@@ -958,7 +1051,7 @@ impl ApplicationHandler for App {
                     }
                     Err(RenderError::OutOfMemory) => {
                         tracing::error!("out of memory, shutting down PTYs");
-                        for pane in self.panes.iter_mut() {
+                        for pane in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
                             pane.runtime.signal_shutdown();
                         }
                         event_loop.exit();
@@ -967,14 +1060,18 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CloseRequested => {
                 tracing::info!("window close requested, shutting down");
-                for pane in self.panes.iter_mut() {
+                for pane in self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
                     pane.runtime.signal_shutdown();
                 }
                 event_loop.exit();
             }
             WindowEvent::Focused(focused) => {
                 if let Some(ai) = self.active_index() {
-                    let focus_active = self.panes[ai].terminal.lock().unwrap().focus_reporting();
+                    let focus_active = self.current_tab().panes[ai]
+                        .terminal
+                        .lock()
+                        .unwrap()
+                        .focus_reporting();
                     if focus_active {
                         let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
                         self.send_input_to_pane(ai, seq.to_vec());
@@ -986,8 +1083,14 @@ impl ApplicationHandler for App {
                 // A left-drag in progress extends the selection while the cursor stays in
                 // terminal content. Chrome padding/borders focus panes but do not map to cells.
                 if let Some(pane_id) = self.selecting_pane {
-                    if let Some(pi) = self.panes.iter().position(|p| p.id == pane_id)
-                        && self.panes[pi].content_rect.contains(position.x, position.y)
+                    if let Some(pi) = self
+                        .current_tab()
+                        .panes
+                        .iter()
+                        .position(|p| p.id == pane_id)
+                        && self.current_tab().panes[pi]
+                            .content_rect
+                            .contains(position.x, position.y)
                     {
                         self.update_selection(position);
                     }
@@ -997,12 +1100,15 @@ impl ApplicationHandler for App {
                     self.clear_hover();
                     return;
                 };
-                if !self.panes[pi].content_rect.contains(position.x, position.y) {
+                if !self.current_tab().panes[pi]
+                    .content_rect
+                    .contains(position.x, position.y)
+                {
                     self.clear_hover();
                     return;
                 }
                 let (mouse_mode, sgr_mouse, urxvt_mouse, cols, rows) = {
-                    let term = self.panes[pi].terminal.lock().unwrap();
+                    let term = self.current_tab().panes[pi].terminal.lock().unwrap();
                     (
                         term.mouse_mode(),
                         term.sgr_mouse(),
@@ -1023,7 +1129,7 @@ impl ApplicationHandler for App {
                     return;
                 };
                 if let Some(metrics) = self.font_metrics {
-                    let rect = self.panes[pi].content_rect;
+                    let rect = self.current_tab().panes[pi].content_rect;
                     let Some((col, row)) = mouse_cell_position(
                         position.x - rect.x as f64,
                         position.y - rect.y as f64,
@@ -1060,13 +1166,15 @@ impl ApplicationHandler for App {
                     }
                     return;
                 };
-                let in_content = self.panes[pi].content_rect.contains(pos.x, pos.y);
+                let in_content = self.current_tab().panes[pi]
+                    .content_rect
+                    .contains(pos.x, pos.y);
 
                 if pressed {
                     // Clicking a pane focuses it, including clicks on chrome padding/borders.
-                    let clicked = self.panes[pi].id;
-                    if self.active != clicked {
-                        self.active = clicked;
+                    let clicked = self.current_tab().panes[pi].id;
+                    if self.current_tab().active != clicked {
+                        self.current_tab_mut().active = clicked;
                         self.request_redraw();
                     }
                 }
@@ -1093,7 +1201,11 @@ impl ApplicationHandler for App {
                     self.pressed_mouse_button = Some(btn_num);
                 }
 
-                let mouse_mode = self.panes[pi].terminal.lock().unwrap().mouse_mode();
+                let mouse_mode = self.current_tab().panes[pi]
+                    .terminal
+                    .lock()
+                    .unwrap()
+                    .mouse_mode();
                 // The program receives the event only when it enabled mouse reporting and
                 // the user is not holding Shift (the override for local selection/paste).
                 let report_to_program = should_report_mouse_input(mouse_mode)
@@ -1119,7 +1231,7 @@ impl ApplicationHandler for App {
 
                 if let Some(metrics) = self.font_metrics {
                     let (sgr_mouse, urxvt_mouse, cols, rows) = {
-                        let term = self.panes[pi].terminal.lock().unwrap();
+                        let term = self.current_tab().panes[pi].terminal.lock().unwrap();
                         (
                             term.sgr_mouse(),
                             term.urxvt_mouse(),
@@ -1127,7 +1239,7 @@ impl ApplicationHandler for App {
                             term.grid().rows(),
                         )
                     };
-                    let rect = self.panes[pi].content_rect;
+                    let rect = self.current_tab().panes[pi].content_rect;
                     if let Some((col, row)) = mouse_cell_position(
                         pos.x - rect.x as f64,
                         pos.y - rect.y as f64,
@@ -1154,10 +1266,17 @@ impl ApplicationHandler for App {
                 let Some(pi) = self.pane_index_at(pos.x, pos.y) else {
                     return;
                 };
-                if !self.panes[pi].content_rect.contains(pos.x, pos.y) {
+                if !self.current_tab().panes[pi]
+                    .content_rect
+                    .contains(pos.x, pos.y)
+                {
                     return;
                 }
-                let mouse_mode = self.panes[pi].terminal.lock().unwrap().mouse_mode();
+                let mouse_mode = self.current_tab().panes[pi]
+                    .terminal
+                    .lock()
+                    .unwrap()
+                    .mouse_mode();
                 if mouse_mode == MouseMode::None {
                     let lines: isize = match delta {
                         winit::event::MouseScrollDelta::LineDelta(_x, y) => (y * 3.0) as isize,
@@ -1170,14 +1289,14 @@ impl ApplicationHandler for App {
                         }
                     };
                     if lines != 0 {
-                        self.panes[pi]
+                        self.current_tab().panes[pi]
                             .terminal
                             .lock()
                             .unwrap()
                             .grid_mut()
                             .scroll_viewport(lines);
-                        self.panes[pi].redraw_pending = true;
-                        self.panes[pi].full_redraw_pending = true;
+                        self.current_tab_mut().panes[pi].redraw_pending = true;
+                        self.current_tab_mut().panes[pi].full_redraw_pending = true;
                         // The cell under the pointer changed; re-evaluate the hovered link
                         // against the new viewport so the highlight does not go stale.
                         self.update_hover(pi, pos);
@@ -1203,7 +1322,7 @@ impl ApplicationHandler for App {
                 };
                 if let Some(metrics) = self.font_metrics {
                     let (sgr_mouse, urxvt_mouse, cols, rows) = {
-                        let term = self.panes[pi].terminal.lock().unwrap();
+                        let term = self.current_tab().panes[pi].terminal.lock().unwrap();
                         (
                             term.sgr_mouse(),
                             term.urxvt_mouse(),
@@ -1211,7 +1330,7 @@ impl ApplicationHandler for App {
                             term.grid().rows(),
                         )
                     };
-                    let rect = self.panes[pi].content_rect;
+                    let rect = self.current_tab().panes[pi].content_rect;
                     let Some((col, row)) = mouse_cell_position(
                         pos.x - rect.x as f64,
                         pos.y - rect.y as f64,
