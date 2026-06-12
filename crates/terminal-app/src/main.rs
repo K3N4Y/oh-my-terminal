@@ -288,11 +288,148 @@ impl App {
         }
     }
 
+    /// Make `index` the active tab, resizing its panes (which may carry stale placeholder
+    /// rects) and repainting. The single choke-point every tab switch routes through.
+    // Wired up in Task 3 (tab keybindings); not yet reachable from input.
+    #[allow(dead_code)]
+    fn switch_to_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return;
+        }
+        self.active_tab = index;
+        // Resizes the now-visible tab's panes and flags them for a full redraw.
+        self.recompute_layout();
+        let title = self.current_tab().title.clone();
+        if let Some(window) = &self.window {
+            window.set_title(&title);
+        }
+        self.request_redraw();
+    }
+
+    /// Open a fresh tab with a single shell pane and switch to it. The new shell inherits the
+    /// current focused pane's working directory, mirroring `split_active`'s spawn setup.
+    // Wired up in Task 3 (tab keybindings); not yet reachable from input.
+    #[allow(dead_code)]
+    fn new_tab(&mut self) {
+        let Some(area) = self.pane_area() else {
+            return;
+        };
+        let Some(metrics) = self.font_metrics else {
+            return;
+        };
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        let palette = config.palette.clone();
+        // Clone to release the immutable `config` borrow before taking `&mut self`.
+        let chrome = config.panes.clone();
+
+        let cwd = self
+            .active_index()
+            .and_then(|i| self.current_tab().panes[i].working_directory());
+        let mut command = Self::default_shell();
+        if let Some(dir) = cwd {
+            command = command.cwd(dir);
+        }
+
+        // Size the PTY from the full area up front so the shell starts at a sane size; the
+        // relayout that follows assigns the pane's true rect.
+        let content = pane_content_rect(area, &chrome);
+        let pty_size = pane_terminal_size(content, metrics);
+        let id = self.alloc_id();
+        match Pane::spawn(id, palette, command, pty_size, area) {
+            Ok(pane) => {
+                let tab = Tab::new(LayoutState::new(id), pane, id, "Terminal".to_string());
+                self.tabs.push(tab);
+                self.active_tab = self.tabs.len() - 1;
+                self.recompute_layout();
+                let title = self.current_tab().title.clone();
+                if let Some(window) = &self.window {
+                    window.set_title(&title);
+                }
+                self.request_redraw();
+            }
+            Err(e) => {
+                tracing::error!("failed to spawn tab pane: {}", e);
+            }
+        }
+    }
+
+    /// Switch to the next tab, wrapping around. No-op with a single tab.
+    // Wired up in Task 3 (tab keybindings); not yet reachable from input.
+    #[allow(dead_code)]
+    fn next_tab(&mut self) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        self.switch_to_tab(wrapping_next(self.active_tab, self.tabs.len()));
+    }
+
+    /// Switch to the previous tab, wrapping around. No-op with a single tab.
+    // Wired up in Task 3 (tab keybindings); not yet reachable from input.
+    #[allow(dead_code)]
+    fn prev_tab(&mut self) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        self.switch_to_tab(wrapping_prev(self.active_tab, self.tabs.len()));
+    }
+
+    /// Jump to the `n`-th tab (1-based). Out-of-range `n` is ignored.
+    // Wired up in Task 3 (tab keybindings); not yet reachable from input.
+    #[allow(dead_code)]
+    fn go_to_tab(&mut self, n: usize) {
+        if n >= 1 && n <= self.tabs.len() {
+            self.switch_to_tab(n - 1);
+        }
+    }
+
+    /// Close the current tab, shutting down all its panes. Closing the only tab quits.
+    // Wired up in Task 3 (tab keybindings); not yet reachable from input.
+    #[allow(dead_code)]
+    fn close_tab(&mut self, event_loop: &ActiveEventLoop) {
+        for pane in &mut self.current_tab_mut().panes {
+            pane.runtime.signal_shutdown();
+        }
+        if self.tabs.len() == 1 {
+            event_loop.exit();
+            return;
+        }
+        self.tabs.remove(self.active_tab);
+        self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+        self.recompute_layout();
+        let title = self.current_tab().title.clone();
+        if let Some(window) = &self.window {
+            window.set_title(&title);
+        }
+        self.request_redraw();
+    }
+
+    /// Remove the tab at `index` and fix up `active_tab` so it keeps pointing at the same
+    /// logical tab where possible. Returns whether the active tab effectively changed (the
+    /// removed tab was the active one, or the active tab shifted) so the caller can relayout.
+    /// The caller is responsible for shutting down the removed tab's panes first.
+    fn remove_tab_fixup_active(&mut self, index: usize) -> bool {
+        self.tabs.remove(index);
+        if index < self.active_tab {
+            // A tab before the active one went away; shift the index to follow it.
+            self.active_tab -= 1;
+            false
+        } else if index == self.active_tab {
+            // The active tab itself closed; clamp to stay in range and relayout the new one.
+            self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+            true
+        } else {
+            // A later tab closed; the active tab is unaffected.
+            false
+        }
+    }
+
     /// Close a pane: shut down its runtime and collapse its slot in its tab's layout tree.
-    /// Closing the last pane of the (only) tab quits the application — the "close the tab
-    /// instead of exiting" multi-tab behavior is a later task.
+    /// Closing the last pane of a tab closes that whole tab; closing the last pane of the
+    /// last tab quits the application.
     fn close_pane(&mut self, id: PaneId, event_loop: &ActiveEventLoop) {
-        // Locate the tab owning this pane (the only tab in this task, but written tab-aware).
+        // Locate the tab owning this pane (may be a background tab, e.g. its shell ran `exit`).
         let Some(ti) = self
             .tabs
             .iter()
@@ -302,10 +439,22 @@ impl App {
         };
 
         if self.tabs[ti].layout.len() <= 1 {
+            // Last pane of this tab: shut it down, then either quit (only tab) or drop the tab.
             if let Some(pane) = self.tabs[ti].panes.iter_mut().find(|p| p.id == id) {
                 pane.runtime.signal_shutdown();
             }
-            event_loop.exit();
+            if self.tabs.len() == 1 {
+                event_loop.exit();
+                return;
+            }
+            if self.remove_tab_fixup_active(ti) {
+                self.recompute_layout();
+                let title = self.current_tab().title.clone();
+                if let Some(window) = &self.window {
+                    window.set_title(&title);
+                }
+            }
+            self.request_redraw();
             return;
         }
 
@@ -389,10 +538,15 @@ impl App {
     fn handle_terminal_event(&mut self, pane_id: PaneId, event: TerminalEvent) {
         match event {
             TerminalEvent::SetTitle(title) => {
-                if pane_id == self.current_tab().active
-                    && let Some(window) = &self.window
-                {
-                    window.set_title(&title);
+                // The label tracks each tab's focused pane: find the tab whose active pane is
+                // the reporter and update its title. Titles from non-focused panes are ignored.
+                if let Some(ti) = self.tabs.iter().position(|t| t.active == pane_id) {
+                    self.tabs[ti].title = title.clone();
+                    if ti == self.active_tab
+                        && let Some(window) = &self.window
+                    {
+                        window.set_title(&title);
+                    }
                 }
             }
             TerminalEvent::ClipboardWrite { primary, text } => {
@@ -1351,6 +1505,20 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Index of the next tab, wrapping past the end back to 0. `len` is assumed non-zero.
+// Used by `next_tab`, wired up in Task 3 (tab keybindings).
+#[allow(dead_code)]
+fn wrapping_next(i: usize, len: usize) -> usize {
+    (i + 1) % len
+}
+
+/// Index of the previous tab, wrapping past 0 back to the last. `len` is assumed non-zero.
+// Used by `prev_tab`, wired up in Task 3 (tab keybindings).
+#[allow(dead_code)]
+fn wrapping_prev(i: usize, len: usize) -> usize {
+    (i + len - 1) % len
+}
+
 fn print_error_chain(err: &(dyn Error + 'static)) {
     eprintln!("error: {}", err);
     let mut source = err.source();
@@ -1379,5 +1547,28 @@ fn main() {
         eprintln!("event loop error");
         print_error_chain(&e);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{wrapping_next, wrapping_prev};
+
+    #[test]
+    fn wrapping_next_advances_and_wraps() {
+        assert_eq!(wrapping_next(0, 3), 1);
+        assert_eq!(wrapping_next(1, 3), 2);
+        assert_eq!(wrapping_next(2, 3), 0);
+        // Single tab: next stays put.
+        assert_eq!(wrapping_next(0, 1), 0);
+    }
+
+    #[test]
+    fn wrapping_prev_retreats_and_wraps() {
+        assert_eq!(wrapping_prev(2, 3), 1);
+        assert_eq!(wrapping_prev(1, 3), 0);
+        assert_eq!(wrapping_prev(0, 3), 2);
+        // Single tab: prev stays put.
+        assert_eq!(wrapping_prev(0, 1), 0);
     }
 }
