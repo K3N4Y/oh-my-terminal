@@ -1390,24 +1390,33 @@ impl ApplicationHandler for App {
 
                 // Intercept clicks on the tab bar before pane hit-testing. The bar only exists with
                 // more than one tab and known metrics, and occupies the top `bar_h` pixels across
-                // the full window width. A bar click never starts a pane selection/drag, so it does
-                // not touch `pressed_mouse_button` and needs no `finish_mouse_release`; we just
-                // consume it so it cannot fall through to pane focus/selection.
+                // the full window width. Only the press path switches/closes a tab; a bar press
+                // never starts a pane selection/drag. A release over the bar may, however, be the
+                // end of a drag that began inside a pane, so we still finish it (matching the
+                // no-pane fall-through below) to finish any selection and clear
+                // `pressed_mouse_button`. A pure bar release leaves that state `None`, so the call
+                // is then a harmless no-op.
                 if self.tabs.len() > 1
                     && let Some(metrics) = self.font_metrics
                 {
                     let bar_h = terminal_app::tabbar::tab_bar_height(&metrics);
                     if pos.y < bar_h as f64 {
-                        if pressed
-                            && let Some(width) = self.window_rect().map(|r| r.width)
-                            && let Some(i) =
-                                terminal_app::tabbar::segment_at(width, self.tabs.len(), pos.x as u32)
-                        {
-                            match button {
-                                MouseButton::Left => self.switch_to_tab(i),
-                                MouseButton::Middle => self.close_tab_at(i, event_loop),
-                                _ => {}
+                        if pressed {
+                            if let Some(width) = self.window_rect().map(|r| r.width)
+                                && let Some(i) = terminal_app::tabbar::segment_at(
+                                    width,
+                                    self.tabs.len(),
+                                    pos.x as u32,
+                                )
+                            {
+                                match button {
+                                    MouseButton::Left => self.switch_to_tab(i),
+                                    MouseButton::Middle => self.close_tab_at(i, event_loop),
+                                    _ => {}
+                                }
                             }
+                        } else {
+                            self.finish_mouse_release(btn_num);
                         }
                         return;
                     }
