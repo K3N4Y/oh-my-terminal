@@ -118,10 +118,19 @@ impl App {
         self.current_tab().pane_index_at(x, y)
     }
 
-    /// The pixel area available for the active tab's panes. A later task subtracts a tab bar
-    /// from the top; for now it returns the whole window verbatim.
+    /// The pixel area available for the active tab's panes. When more than one tab is open the
+    /// top strip is reserved for the tab bar, so the area is shrunk from the top by its height;
+    /// with a single tab (or before metrics are known) the whole window is returned verbatim.
     fn pane_area(&self) -> Option<PaneRect> {
-        self.window_rect()
+        let mut area = self.window_rect()?;
+        if self.tabs.len() > 1
+            && let Some(metrics) = self.font_metrics
+        {
+            let h = terminal_app::tabbar::tab_bar_height(&metrics);
+            area.y += h;
+            area.height = area.height.saturating_sub(h);
+        }
+        Some(area)
     }
 
     fn window_rect(&self) -> Option<PaneRect> {
@@ -1177,6 +1186,38 @@ impl ApplicationHandler for App {
                         combined.backgrounds.push(cursor);
                     }
                     combined.glyphs.append(&mut pf.glyphs);
+                }
+
+                // Tab bar: a top strip with one labeled segment per tab, shown only with more
+                // than one tab open. Built before the atlas upload so any freshly rasterized
+                // label glyphs are uploaded this frame. `pane_area` reserves the same strip, so
+                // the bar and panes don't overlap and no translation is needed here.
+                if self.tabs.len() > 1
+                    && let Some(metrics) = self.font_metrics
+                    && let Some(config) = self.config.as_ref()
+                {
+                    let width = self
+                        .window
+                        .as_ref()
+                        .map(|w| w.inner_size().width)
+                        .unwrap_or(0);
+                    let bar = PaneRect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height: terminal_app::tabbar::tab_bar_height(&metrics),
+                    };
+                    let palette = config.palette.clone();
+                    let infos: Vec<(&str, bool)> = self
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| (t.title.as_str(), i == active_tab))
+                        .collect();
+                    let (bg, glyphs) =
+                        terminal_app::tabbar::build_tab_bar(bar, &infos, &metrics, fonts, &palette);
+                    combined.backgrounds.extend(bg);
+                    combined.glyphs.extend(glyphs);
                 }
 
                 let atlas_regions = fonts.take_atlas_dirty_regions();

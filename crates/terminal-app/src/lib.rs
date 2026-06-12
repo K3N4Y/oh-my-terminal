@@ -5,4 +5,5 @@ pub mod keybinds;
 pub mod layout;
 pub mod pane;
 pub mod tab;
+pub mod tabbar;
 pub mod window_chrome;
