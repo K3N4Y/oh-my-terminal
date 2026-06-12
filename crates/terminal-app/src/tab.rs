@@ -9,8 +9,8 @@ use crate::geometry::PaneRect;
 use crate::layout::{LayoutState, PaneId};
 use crate::pane::Pane;
 
-/// Position of the first id equal to `target`. Pure helper behind [`Tab::active_index`] and
-/// [`Tab::pane_by_id`]; takes just the ids so it can be unit-tested without a real `Pane`.
+/// Position of the first id equal to `target`. Pure helper behind [`Tab::active_index`];
+/// takes just the ids so it can be unit-tested without a real `Pane`.
 fn index_by_id(ids: impl IntoIterator<Item = PaneId>, target: PaneId) -> Option<usize> {
     ids.into_iter().position(|id| id == target)
 }
@@ -51,20 +51,15 @@ impl Tab {
     pub fn pane_index_at(&self, x: f64, y: f64) -> Option<usize> {
         index_at(self.panes.iter().map(|p| p.outer_rect), x, y)
     }
-
-    /// Look up a pane in this tab by its stable id.
-    pub fn pane_by_id(&self, id: PaneId) -> Option<&Pane> {
-        index_by_id(self.panes.iter().map(|p| p.id), id).map(|i| &self.panes[i])
-    }
 }
 
 #[cfg(test)]
 mod tests {
     // `Pane::spawn` forks a PTY and starts an I/O runtime, so a real `Pane` cannot be
     // constructed without side effects in a unit test. The index logic lives in the pure
-    // `index_by_id`/`index_at` helpers — the very functions `Tab::active_index`,
-    // `Tab::pane_index_at`, and `Tab::pane_by_id` delegate to — so testing them here covers
-    // the same production code without building a `Pane`.
+    // `index_by_id`/`index_at` helpers — the very functions `Tab::active_index` and
+    // `Tab::pane_index_at` delegate to — so testing them here covers the same production
+    // code without building a `Pane`.
     use super::{index_at, index_by_id};
     use crate::geometry::PaneRect;
 
