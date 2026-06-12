@@ -387,18 +387,9 @@ impl App {
 
     /// Close the current tab, shutting down all its panes. Closing the only tab quits.
     fn close_tab(&mut self, event_loop: &ActiveEventLoop) {
-        for pane in &mut self.current_tab_mut().panes {
-            pane.runtime.signal_shutdown();
-        }
-        if self.tabs.len() == 1 {
-            event_loop.exit();
-            return;
-        }
-        self.tabs.remove(self.active_tab);
-        self.active_tab = self.active_tab.min(self.tabs.len() - 1);
-        self.recompute_layout();
-        self.sync_window_title();
-        self.request_redraw();
+        // Closing the active tab always changes which tab is shown, so `close_tab_at` takes its
+        // relayout+title path here; this is the active-tab special case of the same routine.
+        self.close_tab_at(self.active_tab, event_loop);
     }
 
     /// Remove the tab at `index` and fix up `active_tab` so it keeps pointing at the same
