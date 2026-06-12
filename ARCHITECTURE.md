@@ -119,14 +119,20 @@ shutdown signaling enables zero-CPU idle (blocking poll).
 
 Owns `winit` event loop, window, pane layout, input handling, and config.
 
-- **Layout:** Hyprland-style "dwindle" binary tree split. Max 8 panes.
-  Auto-flips split axis based on aspect ratio.
+- **Tabs:** Each tab owns an independent "dwindle" layout tree and its own panes;
+  only the active tab renders. A tab bar (a strip across the top) is shown when
+  more than one tab exists. Background tabs keep their PTYs drained so their
+  programs never block on a full pipe; only rendering is gated to the active tab.
+- **Layout:** Hyprland-style "dwindle" binary tree split, per tab. Max 8 panes per
+  tab. Auto-flips split axis based on aspect ratio.
 - **Per-pane state:** Independent `Terminal`, PTY, frame builder, selection.
-- **Keyboard:** Ctrl+Shift+Enter (split), Ctrl+Shift+Tab (cycle focus),
-  Ctrl+Shift+W (close pane), Ctrl+Shift+C (copy selection). Rebindable via the
-  `[keybindings]` config table (see Configuration).
+- **Keyboard:** Ctrl+Shift+Enter (split), Ctrl+Shift+J (cycle pane focus),
+  Ctrl+Shift+W (close pane), Ctrl+Shift+C (copy selection); Ctrl+Shift+T (new tab),
+  Ctrl+Tab / Ctrl+Shift+Tab (next / previous tab), Ctrl+Shift+1–9 (go to tab).
+  Rebindable via the `[keybindings]` config table (see Configuration).
 - **Mouse:** Click-to-focus, left-drag selection, middle-click paste (primary),
-  scroll wheel and PageUp/PageDown for scrollback.
+  scroll wheel and PageUp/PageDown for scrollback. On the tab bar: left-click to
+  switch tabs, middle-click to close a tab.
 - **Clipboard:** `wl-copy`/`wl-paste` (Wayland) with `xclip` fallback (X11).
 - **Config:** TOML at `~/.config/oh-my-terminal/config.toml`. Font family/size,
   16 ANSI colors, fg/bg/cursor/selection colors, window blur/opacity,
@@ -246,20 +252,29 @@ Modifier matching is **exact**: `"ctrl+shift+c"` does not fire if Alt is also
 held.
 
 **Actions** — `split`, `cycle_focus`, `close_pane`, `copy`, `paste`,
-`scroll_page_up`, `scroll_page_down`. The special value `unbind` (or `none`)
-removes a binding.
+`scroll_page_up`, `scroll_page_down`, `new_tab`, `next_tab`, `prev_tab`,
+`close_tab`, and `go_to_tab_1`–`go_to_tab_9`. The special value `unbind` (or
+`none`) removes a binding.
+
+`close_tab` (close the whole focused tab) has no default chord — bind it yourself
+if you want one. Closing a pane with `close_pane` collapses its tab when it was the
+tab's last pane; closing the last pane of the last tab quits.
 
 **Default bindings:**
 
 | Chord              | Action             |
 | ------------------ | ------------------ |
 | `ctrl+shift+enter` | `split`            |
-| `ctrl+shift+tab`   | `cycle_focus`      |
+| `ctrl+tab`         | `next_tab`         |
+| `ctrl+shift+tab`   | `prev_tab`         |
+| `ctrl+shift+j`     | `cycle_focus`      |
+| `ctrl+shift+t`     | `new_tab`          |
 | `ctrl+shift+w`     | `close_pane`       |
 | `ctrl+shift+c`     | `copy`             |
 | `shift+insert`     | `paste`            |
 | `pageup`           | `scroll_page_up`   |
 | `pagedown`         | `scroll_page_down` |
+| `ctrl+shift+1`–`9` | `go_to_tab_1`–`9`  |
 
 Invalid chords and unknown actions are ignored with a warning; the remaining
 entries and the untouched defaults still apply.
