@@ -218,6 +218,26 @@ impl App {
         }
     }
 
+    /// Build the default shell command, inheriting the focused pane's working directory.
+    fn inherited_shell_command(&self) -> CommandSpec {
+        let cwd = self
+            .active_index()
+            .and_then(|i| self.current_tab().panes[i].working_directory());
+        let mut command = Self::default_shell();
+        if let Some(dir) = cwd {
+            command = command.cwd(dir);
+        }
+        command
+    }
+
+    /// Sync the OS window title to the active tab's title, if a window exists.
+    fn sync_window_title(&self) {
+        let title = self.current_tab().title.clone();
+        if let Some(window) = &self.window {
+            window.set_title(&title);
+        }
+    }
+
     /// Split the focused pane, opening a new pane in the clockwise (right/bottom) half.
     /// Ignored once the maximum pane count is reached. The new pane inherits the focused
     /// pane's working directory.
@@ -235,13 +255,7 @@ impl App {
         let palette = config.palette.clone();
         let pane_gap = config.panes.gap;
 
-        let cwd = self
-            .active_index()
-            .and_then(|i| self.current_tab().panes[i].working_directory());
-        let mut command = Self::default_shell();
-        if let Some(dir) = cwd {
-            command = command.cwd(dir);
-        }
+        let command = self.inherited_shell_command();
 
         let new_id = self.alloc_id();
         let active = self.current_tab().active;
@@ -299,10 +313,7 @@ impl App {
         self.active_tab = index;
         // Resizes the now-visible tab's panes and flags them for a full redraw.
         self.recompute_layout();
-        let title = self.current_tab().title.clone();
-        if let Some(window) = &self.window {
-            window.set_title(&title);
-        }
+        self.sync_window_title();
         self.request_redraw();
     }
 
@@ -324,13 +335,7 @@ impl App {
         // Clone to release the immutable `config` borrow before taking `&mut self`.
         let chrome = config.panes.clone();
 
-        let cwd = self
-            .active_index()
-            .and_then(|i| self.current_tab().panes[i].working_directory());
-        let mut command = Self::default_shell();
-        if let Some(dir) = cwd {
-            command = command.cwd(dir);
-        }
+        let command = self.inherited_shell_command();
 
         // Size the PTY from the full area up front so the shell starts at a sane size; the
         // relayout that follows assigns the pane's true rect.
@@ -343,10 +348,7 @@ impl App {
                 self.tabs.push(tab);
                 self.active_tab = self.tabs.len() - 1;
                 self.recompute_layout();
-                let title = self.current_tab().title.clone();
-                if let Some(window) = &self.window {
-                    window.set_title(&title);
-                }
+                self.sync_window_title();
                 self.request_redraw();
             }
             Err(e) => {
@@ -398,10 +400,7 @@ impl App {
         self.tabs.remove(self.active_tab);
         self.active_tab = self.active_tab.min(self.tabs.len() - 1);
         self.recompute_layout();
-        let title = self.current_tab().title.clone();
-        if let Some(window) = &self.window {
-            window.set_title(&title);
-        }
+        self.sync_window_title();
         self.request_redraw();
     }
 
@@ -449,10 +448,7 @@ impl App {
             }
             if self.remove_tab_fixup_active(ti) {
                 self.recompute_layout();
-                let title = self.current_tab().title.clone();
-                if let Some(window) = &self.window {
-                    window.set_title(&title);
-                }
+                self.sync_window_title();
             }
             self.request_redraw();
             return;
