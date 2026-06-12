@@ -326,28 +326,25 @@ impl Screen {
             return;
         }
         if top == 0 && self.scrollback_enabled {
-            // Capture only rows that leave the top of the main screen. Rows
-            // discarded from a partial scroll region are not terminal history.
+            // Capture rows that leave the top of the main screen. Rows discarded
+            // from a partial scroll region are not terminal history.
+            //
+            // Move each leaving row's buffer straight into scrollback instead of
+            // cloning it, swapping in a fresh blank row. This transfers the row's
+            // style refs with it (no per-cell use_/release churn) and avoids the
+            // full-row memcpy. The blank rows then rotate down to the bottom of the
+            // region, so they need no separate clear pass — they are born clear.
+            let cols = self.grid.cols();
             for r in top..top + n {
-                if let Some(row) = self.grid.row(r) {
-                    let mut cloned = Row::new(self.grid.cols());
-                    cloned.cells.clone_from(&row.cells);
-                    cloned.styled = row.styled;
-                    cloned.wrapped = row.wrapped;
-                    // Acquire style refs for the cloned row
-                    if cloned.styled {
-                        for c in 0..self.grid.cols() {
-                            let sid = cloned.cells[c].style_id;
-                            if sid != 0 {
-                                self.styles.use_(sid);
-                            }
-                        }
-                    }
-                    self.scrollback.push_row(cloned);
+                if let Some(slot) = self.grid.row_mut(r) {
+                    let leaving = std::mem::replace(slot, Row::new(cols));
+                    self.scrollback.push_row(leaving);
                 }
             }
             self.scrollback.prune(&mut self.styles);
             self.grid.set_max_viewport(self.scrollback.total_rows());
+            self.grid.scroll_region_up(top, bottom, n);
+            return;
         }
         self.grid.scroll_region_up(top, bottom, n);
         let clear_start = bottom + 1 - n;
