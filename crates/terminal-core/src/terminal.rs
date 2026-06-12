@@ -692,6 +692,12 @@ impl Terminal {
         None
     }
 
+    /// Find every occurrence of `query` in scrollback + the live grid, in buffer order
+    /// (oldest first), case-insensitively. See [`crate::search::search_screen`].
+    pub fn search(&self, query: &str) -> Vec<crate::search::SearchMatch> {
+        crate::search::search_screen(&self.screen, query)
+    }
+
     /// The URI of an OSC 8 hyperlink id, or `None` for `0` / unknown ids.
     pub fn hyperlink_uri(&self, id: u16) -> Option<&str> {
         self.hyperlinks.uri(id)

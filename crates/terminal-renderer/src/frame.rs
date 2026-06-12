@@ -35,9 +35,10 @@ pub struct GlyphInstance {
     pub color: [f32; 4],
 }
 
-/// A run of cells on one logical row to highlight as a hovered hyperlink. Coordinates are
-/// absolute logical rows (not viewport-relative) so the highlight stays anchored to its
-/// content as the user scrolls, exactly like the selection overlay.
+/// A run of cells on one logical row to highlight as an overlay (hovered hyperlink,
+/// search match). Coordinates are absolute logical rows (not viewport-relative) so the
+/// highlight stays anchored to its content as the user scrolls, exactly like the
+/// selection overlay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HoverSpan {
     pub logical_row: usize,
@@ -51,6 +52,11 @@ pub struct PreparedFrame {
     pub backgrounds: Vec<BackgroundInstance>,
     pub glyphs: Vec<GlyphInstance>,
     pub cursor: Option<BackgroundInstance>,
+    /// Chrome quads drawn *after* the glyph pass, so they cover terminal content
+    /// (e.g. the search bar). Regular `backgrounds` render beneath glyphs.
+    pub overlay_backgrounds: Vec<BackgroundInstance>,
+    /// Text drawn after `overlay_backgrounds`, on top of everything else.
+    pub overlay_glyphs: Vec<GlyphInstance>,
     recycle: Option<FrameRecycle>,
 }
 
@@ -106,6 +112,10 @@ pub struct FrameBuilder {
     /// Cells of the currently hovered hyperlink, drawn as an underline overlay each frame.
     /// Set per-frame by the app; empty when nothing is hovered.
     hover: Vec<HoverSpan>,
+    /// Cells of every search match, tinted each frame. Empty when search is closed.
+    search: Vec<HoverSpan>,
+    /// Cells of the focused search match, tinted more strongly over `search`.
+    search_focus: Vec<HoverSpan>,
 }
 
 enum RowsToRender {
@@ -126,6 +136,8 @@ impl FrameBuilder {
             cache_valid: false,
             recycled: Rc::new(RefCell::new(FrameBuffers::default())),
             hover: Vec::new(),
+            search: Vec::new(),
+            search_focus: Vec::new(),
         }
     }
 
@@ -133,6 +145,14 @@ impl FrameBuilder {
     /// changed). Drawn as an overlay, so it does not touch the per-row glyph cache.
     pub fn set_hover(&mut self, hover: Vec<HoverSpan>) {
         self.hover = hover;
+    }
+
+    /// Set the search-match cells to tint this frame (and subsequent frames until changed):
+    /// `matches` covers every match, `focused` the current one. Drawn as overlays like the
+    /// selection, so they track viewport scrolling without touching the per-row cache.
+    pub fn set_search(&mut self, matches: Vec<HoverSpan>, focused: Vec<HoverSpan>) {
+        self.search = matches;
+        self.search_focus = focused;
     }
 
     pub fn prepare_full(&mut self, terminal: &Terminal, fonts: &mut FontSystem) -> PreparedFrame {
@@ -291,6 +311,32 @@ impl FrameBuilder {
             }
         }
 
+        // Search matches: a translucent tint over every match, with a stronger tint over
+        // the focused one layered on top. Same per-frame viewport mapping as the selection.
+        if !self.search.is_empty() || !self.search_focus.is_empty() {
+            let base = sb_len.saturating_sub(viewport_offset);
+            push_span_fills(
+                &mut self.backgrounds,
+                &self.search,
+                base,
+                rows,
+                cols,
+                cell_w,
+                cell_h,
+                self.palette.search_match,
+            );
+            push_span_fills(
+                &mut self.backgrounds,
+                &self.search_focus,
+                base,
+                rows,
+                cols,
+                cell_w,
+                cell_h,
+                self.palette.search_focus,
+            );
+        }
+
         // Hovered hyperlink: an underline drawn over the cached rows, recomputed every frame
         // from the viewport mapping so it tracks scrolling without invalidating the cache.
         if !self.hover.is_empty() {
@@ -364,6 +410,8 @@ impl FrameBuilder {
             backgrounds: std::mem::take(&mut self.backgrounds),
             glyphs: std::mem::take(&mut self.glyphs),
             cursor: cursor_instance,
+            overlay_backgrounds: Vec::new(),
+            overlay_glyphs: Vec::new(),
             recycle: Some(FrameRecycle {
                 buffers: Rc::clone(&self.recycled),
             }),
@@ -588,6 +636,41 @@ impl FrameBuilder {
         }
 
         (fg, bg)
+    }
+}
+
+/// Emit a full-cell-height fill for each span's visible portion, mapping absolute logical
+/// rows to the viewport via `base` (the logical row at the top of the viewport).
+#[allow(clippy::too_many_arguments)]
+fn push_span_fills(
+    backgrounds: &mut Vec<BackgroundInstance>,
+    spans: &[HoverSpan],
+    base: usize,
+    rows: usize,
+    cols: usize,
+    cell_w: f32,
+    cell_h: f32,
+    color: [f32; 4],
+) {
+    for span in spans {
+        if span.logical_row < base {
+            continue;
+        }
+        let row = span.logical_row - base;
+        if row >= rows || span.start_col >= cols {
+            continue;
+        }
+        let last_col = span.end_col.min(cols - 1);
+        if last_col < span.start_col {
+            continue;
+        }
+        let x = span.start_col as f32 * cell_w;
+        let w = (last_col - span.start_col + 1) as f32 * cell_w;
+        backgrounds.push(BackgroundInstance {
+            position: [x, row as f32 * cell_h],
+            size: [w, cell_h],
+            color,
+        });
     }
 }
 

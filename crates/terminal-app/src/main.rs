@@ -13,7 +13,7 @@ use terminal_app::layout::{LayoutState, PaneId};
 use terminal_app::pane::Pane;
 use terminal_app::tab::Tab;
 use terminal_app::window_chrome::apply_window_chrome;
-use terminal_core::{MouseMode, Selection, SelectionPoint, TerminalEvent};
+use terminal_core::{MouseMode, SearchMatch, Selection, SelectionPoint, TerminalEvent};
 use terminal_font::FontSystem;
 use terminal_pty::{CommandSpec, PtySize};
 use terminal_renderer::{HoverSpan, PanelChromeInstance, PreparedFrame, RenderError, Renderer};
@@ -23,7 +23,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{Key, ModifiersState};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use std::sync::Arc;
@@ -37,6 +37,19 @@ struct HoveredLink {
     pane: PaneId,
     url: String,
     spans: Vec<HoverSpan>,
+}
+
+/// An open scrollback search: the pane it targets, the query as typed so far, and the
+/// current result set. Matches live in absolute logical coordinates (the selection's
+/// space), so they stay anchored while the viewport scrolls; `dirty` marks them stale
+/// after new PTY output or a relayout, and they are recomputed before the next frame.
+struct SearchState {
+    pane: PaneId,
+    query: String,
+    matches: Vec<SearchMatch>,
+    /// Index into `matches` of the focused result.
+    current: usize,
+    dirty: bool,
 }
 
 struct App {
@@ -71,6 +84,9 @@ struct App {
     /// Whether the window cursor is currently the pointer (hand) icon, to avoid issuing a
     /// redundant `set_cursor` on every mouse move.
     cursor_is_pointer: bool,
+    /// The scrollback search in progress, if any. Keyboard input is captured by the
+    /// search bar while this is set and the searched pane keeps focus.
+    search: Option<SearchState>,
 }
 
 impl App {
@@ -93,6 +109,7 @@ impl App {
             pending_resize: None,
             hovered_link: None,
             cursor_is_pointer: false,
+            search: None,
         }
     }
 
@@ -216,6 +233,11 @@ impl App {
                 pane.redraw_pending = true;
                 pane.full_redraw_pending = true;
             }
+        }
+        // Reflow moves content across rows, so search match coordinates are stale too;
+        // unlike the selection the query survives — results recompute before the next frame.
+        if let Some(s) = self.search.as_mut() {
+            s.dirty = true;
         }
         self.request_redraw();
     }
@@ -439,6 +461,10 @@ impl App {
     /// Closing the last pane of a tab closes that whole tab; closing the last pane of the
     /// last tab quits the application.
     fn close_pane(&mut self, id: PaneId, event_loop: &ActiveEventLoop) {
+        // A search targeting the closing pane dies with it.
+        if self.search.as_ref().map(|s| s.pane) == Some(id) {
+            self.search = None;
+        }
         // Locate the tab owning this pane (may be a background tab, e.g. its shell ran `exit`).
         let Some(ti) = self
             .tabs
@@ -494,6 +520,14 @@ impl App {
                         Ok(RuntimeEvent::OutputProcessed) => {
                             self.tabs[t].panes[i].redraw_pending = true;
                             need_redraw = true;
+                            // New output shifts absolute rows once scrollback prunes and
+                            // can add matches: recompute the search before the next frame.
+                            let pane_id = self.tabs[t].panes[i].id;
+                            if let Some(s) = self.search.as_mut()
+                                && s.pane == pane_id
+                            {
+                                s.dirty = true;
+                            }
                         }
                         Ok(RuntimeEvent::ChildExited(status)) => {
                             tracing::info!(
@@ -602,7 +636,11 @@ impl App {
     /// Resolve the link under physical position `pos` in pane `pi`, preferring an explicit
     /// OSC 8 hyperlink and falling back to an auto-detected URL in the visible text. Returns
     /// the destination URL and the cells to underline, in absolute logical coordinates.
-    fn link_under(&self, pi: usize, pos: PhysicalPosition<f64>) -> Option<(String, Vec<HoverSpan>)> {
+    fn link_under(
+        &self,
+        pi: usize,
+        pos: PhysicalPosition<f64>,
+    ) -> Option<(String, Vec<HoverSpan>)> {
         let metrics = self.font_metrics?;
         let rect = self.current_tab().panes[pi].content_rect;
         let term = self.current_tab().panes[pi].terminal.lock().unwrap();
@@ -861,6 +899,181 @@ impl App {
         self.send_input_to_pane(pi, bytes);
     }
 
+    /// Open the search bar on the focused pane, or close it if already open.
+    fn toggle_search(&mut self) {
+        if self.search.is_some() {
+            self.close_search();
+            return;
+        }
+        self.search = Some(SearchState {
+            pane: self.current_tab().active,
+            query: String::new(),
+            matches: Vec::new(),
+            current: 0,
+            dirty: false,
+        });
+        self.request_redraw();
+    }
+
+    /// Dismiss the search bar. The per-frame `set_search` in the render loop clears the
+    /// match tint on the next redraw.
+    fn close_search(&mut self) {
+        if self.search.take().is_some() {
+            self.request_redraw();
+        }
+    }
+
+    /// Re-run the open search against its pane's current buffer. With `query_changed`
+    /// the focus jumps to the bottom-most (most recent) match and is revealed; otherwise
+    /// (stale results after new output) the focused index is just clamped into range.
+    fn refresh_search(&mut self, query_changed: bool) {
+        let Some((pane_id, query)) = self.search.as_ref().map(|s| (s.pane, s.query.clone())) else {
+            return;
+        };
+        let Some(pi) = self
+            .current_tab()
+            .panes
+            .iter()
+            .position(|p| p.id == pane_id)
+        else {
+            self.close_search();
+            return;
+        };
+        let matches = self.current_tab().panes[pi]
+            .terminal
+            .lock()
+            .unwrap()
+            .search(&query);
+        let state = self.search.as_mut().expect("checked above");
+        state.dirty = false;
+        state.current = if query_changed {
+            matches.len().saturating_sub(1)
+        } else {
+            state.current.min(matches.len().saturating_sub(1))
+        };
+        state.matches = matches;
+        if query_changed {
+            self.reveal_current_match();
+        }
+        self.request_redraw();
+    }
+
+    /// Move the focused match by `delta` (wrapping) and scroll it into view. Negative
+    /// delta walks toward older output, positive toward newer.
+    fn search_step(&mut self, delta: isize) {
+        let Some(state) = self.search.as_mut() else {
+            return;
+        };
+        let len = state.matches.len() as isize;
+        if len == 0 {
+            return;
+        }
+        state.current = ((state.current as isize + delta).rem_euclid(len)) as usize;
+        self.reveal_current_match();
+    }
+
+    /// Scroll the searched pane so the focused match is visible, centering it when it is
+    /// currently off-screen (an already-visible match leaves the viewport alone).
+    fn reveal_current_match(&mut self) {
+        let Some(state) = self.search.as_ref() else {
+            return;
+        };
+        let pane_id = state.pane;
+        let Some(row) = state
+            .matches
+            .get(state.current)
+            .and_then(|m| m.spans.first())
+            .map(|s| s.row)
+        else {
+            return;
+        };
+        let Some(pi) = self
+            .current_tab()
+            .panes
+            .iter()
+            .position(|p| p.id == pane_id)
+        else {
+            return;
+        };
+        {
+            let mut term = self.current_tab().panes[pi].terminal.lock().unwrap();
+            let sb_len = term.scrollback().total_rows();
+            let rows = term.grid().rows();
+            let offset = term.grid().viewport_offset();
+            let top = sb_len.saturating_sub(offset);
+            if row < top || row >= top + rows {
+                let target_top = row.saturating_sub(rows / 2);
+                let target_offset = sb_len.saturating_sub(target_top);
+                // scroll_viewport clamps to the valid range on both ends.
+                term.grid_mut()
+                    .scroll_viewport(target_offset as isize - offset as isize);
+            }
+        }
+        let tab = self.current_tab_mut();
+        tab.panes[pi].redraw_pending = true;
+        tab.panes[pi].full_redraw_pending = true;
+        self.request_redraw();
+    }
+
+    /// Handle a key press while the search bar is open. Returns true when the key was
+    /// consumed by the search (which is every key: the mode is modal — keymap chords were
+    /// already dispatched by the caller). Returns false when search is closed or its pane
+    /// lost focus, in which case the bar is dismissed and the key processes normally.
+    fn handle_search_key(&mut self, event: &winit::event::KeyEvent) -> bool {
+        let Some(state) = self.search.as_ref() else {
+            return false;
+        };
+        if state.pane != self.current_tab().active {
+            self.close_search();
+            return false;
+        }
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.close_search();
+                true
+            }
+            // Enter walks toward older output (the natural direction when searching
+            // history from the prompt); Shift+Enter and the arrows go the other way.
+            Key::Named(NamedKey::Enter) => {
+                let delta = if self.modifiers.contains(ModifiersState::SHIFT) {
+                    1
+                } else {
+                    -1
+                };
+                self.search_step(delta);
+                true
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                self.search_step(-1);
+                true
+            }
+            Key::Named(NamedKey::ArrowDown) => {
+                self.search_step(1);
+                true
+            }
+            Key::Named(NamedKey::Backspace) => {
+                let state = self.search.as_mut().expect("checked above");
+                if state.query.pop().is_some() {
+                    self.refresh_search(true);
+                } else {
+                    self.request_redraw();
+                }
+                true
+            }
+            Key::Character(text)
+                if !self.modifiers.intersects(
+                    ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER,
+                ) =>
+            {
+                let state = self.search.as_mut().expect("checked above");
+                state.query.push_str(text);
+                self.refresh_search(true);
+                true
+            }
+            _ => true,
+        }
+    }
+
     /// Perform a keymap-bound action. Returns true if the key was consumed and must not be
     /// forwarded to the PTY; false means the key should fall through to PTY encoding (only
     /// scroll actions while the program has mouse mode enabled return false).
@@ -896,6 +1109,10 @@ impl App {
             }
             Action::GoToTab(n) => {
                 self.go_to_tab(n as usize);
+                true
+            }
+            Action::Search => {
+                self.toggle_search();
                 true
             }
             Action::Copy => {
@@ -1052,6 +1269,12 @@ impl ApplicationHandler for App {
                     return;
                 }
 
+                // An open search bar captures whatever the keymap didn't: characters
+                // edit the query instead of reaching the PTY.
+                if self.handle_search_key(&event) {
+                    return;
+                }
+
                 let Some(ai) = self.active_index() else {
                     return;
                 };
@@ -1100,6 +1323,11 @@ impl ApplicationHandler for App {
                 if let Some(size) = self.pending_resize.take() {
                     self.apply_resize(size);
                 }
+                // Recompute stale search results (new output / relayout) before building
+                // the frame so highlights and the counter reflect the current buffer.
+                if self.search.as_ref().is_some_and(|s| s.dirty) {
+                    self.refresh_search(false);
+                }
                 let (Some(renderer), Some(fonts)) = (self.renderer.as_mut(), self.fonts.as_mut())
                 else {
                     return;
@@ -1136,6 +1364,22 @@ impl ApplicationHandler for App {
                 let hovered_pane = self.hovered_link.as_ref().map(|h| h.pane);
                 let hovered_spans = self.hovered_link.as_ref().map(|h| h.spans.as_slice());
 
+                // Likewise for the search: flatten the matches into highlight spans once,
+                // splitting out the focused match so it can be tinted more strongly.
+                let search_overlay = self.search.as_ref().map(|s| {
+                    let mut all = Vec::new();
+                    let mut focus = Vec::new();
+                    for (i, m) in s.matches.iter().enumerate() {
+                        let dst = if i == s.current { &mut focus } else { &mut all };
+                        dst.extend(m.spans.iter().map(|sp| HoverSpan {
+                            logical_row: sp.row,
+                            start_col: sp.start_col,
+                            end_col: sp.end_col,
+                        }));
+                    }
+                    (s.pane, all, focus)
+                });
+
                 for pane in self.tabs[active_tab].panes.iter_mut() {
                     {
                         let mut term = pane.terminal.lock().unwrap();
@@ -1152,6 +1396,15 @@ impl ApplicationHandler for App {
                         Vec::new()
                     };
                     pane.frame_builder.set_hover(hover);
+
+                    // Feed (or clear) the search tint; clearing keeps panes from holding a
+                    // stale highlight after the bar closes or moves to another pane.
+                    match &search_overlay {
+                        Some((pid, all, focus)) if *pid == pane.id => {
+                            pane.frame_builder.set_search(all.clone(), focus.clone());
+                        }
+                        _ => pane.frame_builder.set_search(Vec::new(), Vec::new()),
+                    }
 
                     let mut pf = {
                         let term = pane.terminal.lock().unwrap();
@@ -1236,6 +1489,27 @@ impl ApplicationHandler for App {
                     );
                     combined.backgrounds.extend(bg);
                     combined.glyphs.extend(glyphs);
+                }
+
+                // Search bar: floating chrome in the searched pane's top-right corner.
+                // Emitted as overlay instances so it draws above the pane's glyphs, and
+                // only when its pane is in the visible tab.
+                if let Some(s) = self.search.as_ref()
+                    && let Some(metrics) = self.font_metrics
+                    && let Some(config) = self.config.as_ref()
+                    && let Some(pane) = self.tabs[active_tab].panes.iter().find(|p| p.id == s.pane)
+                {
+                    let (bg, glyphs) = terminal_app::searchbar::build_search_bar(
+                        pane.content_rect,
+                        &s.query,
+                        s.current,
+                        s.matches.len(),
+                        &metrics,
+                        fonts,
+                        &config.palette,
+                    );
+                    combined.overlay_backgrounds.extend(bg);
+                    combined.overlay_glyphs.extend(glyphs);
                 }
 
                 let atlas_regions = fonts.take_atlas_dirty_regions();

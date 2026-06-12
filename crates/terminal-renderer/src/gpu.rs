@@ -545,8 +545,14 @@ impl Renderer {
         };
 
         self.ensure_panel_chrome_capacity(frame.panel_chrome.len());
-        self.ensure_bg_capacity(frame.backgrounds.len() + frame.cursor.is_some() as usize);
-        self.ensure_glyph_capacity(frame.glyphs.len());
+        // Overlay instances ride at the tail of the same buffers and are drawn by a
+        // second pair of draw calls after the glyph pass, so they cover terminal content.
+        self.ensure_bg_capacity(
+            frame.backgrounds.len()
+                + frame.cursor.is_some() as usize
+                + frame.overlay_backgrounds.len(),
+        );
+        self.ensure_glyph_capacity(frame.glyphs.len() + frame.overlay_glyphs.len());
 
         if !frame.panel_chrome.is_empty() {
             self.queue.write_buffer(
@@ -573,11 +579,28 @@ impl Renderer {
             );
         }
 
+        let total_bg = frame.backgrounds.len() + frame.cursor.is_some() as usize;
+        if !frame.overlay_backgrounds.is_empty() {
+            self.queue.write_buffer(
+                &self.bg_instance_buffer,
+                (total_bg * std::mem::size_of::<BackgroundInstance>()) as u64,
+                bytemuck::cast_slice(&frame.overlay_backgrounds),
+            );
+        }
+
         if !frame.glyphs.is_empty() {
             self.queue.write_buffer(
                 &self.glyph_instance_buffer,
                 0,
                 bytemuck::cast_slice(&frame.glyphs),
+            );
+        }
+
+        if !frame.overlay_glyphs.is_empty() {
+            self.queue.write_buffer(
+                &self.glyph_instance_buffer,
+                (frame.glyphs.len() * std::mem::size_of::<GlyphInstance>()) as u64,
+                bytemuck::cast_slice(&frame.overlay_glyphs),
             );
         }
 
@@ -618,7 +641,6 @@ impl Renderer {
                 render_pass.draw_indexed(0..6, 0, 0..frame.panel_chrome.len() as u32);
             }
 
-            let total_bg = frame.backgrounds.len() + frame.cursor.is_some() as usize;
             if total_bg > 0 {
                 render_pass.set_pipeline(&self.bg_pipeline);
                 render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
@@ -638,6 +660,34 @@ impl Renderer {
                 render_pass
                     .set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
                 render_pass.draw_indexed(0..6, 0, 0..frame.glyphs.len() as u32);
+            }
+
+            // Overlay passes: chrome that must cover the glyphs above (e.g. the search
+            // bar), then its text. Instance ranges select the tail segments uploaded after
+            // the regular content in the shared buffers.
+            if !frame.overlay_backgrounds.is_empty() {
+                let start = total_bg as u32;
+                let end = start + frame.overlay_backgrounds.len() as u32;
+                render_pass.set_pipeline(&self.bg_pipeline);
+                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                render_pass.set_vertex_buffer(1, self.bg_instance_buffer.slice(..));
+                render_pass
+                    .set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                render_pass.draw_indexed(0..6, 0, start..end);
+            }
+
+            if !frame.overlay_glyphs.is_empty() {
+                let start = frame.glyphs.len() as u32;
+                let end = start + frame.overlay_glyphs.len() as u32;
+                render_pass.set_pipeline(&self.glyph_pipeline);
+                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                render_pass.set_bind_group(1, &self.atlas_bind_group, &[]);
+                render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                render_pass.set_vertex_buffer(1, self.glyph_instance_buffer.slice(..));
+                render_pass
+                    .set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                render_pass.draw_indexed(0..6, 0, start..end);
             }
         }
 

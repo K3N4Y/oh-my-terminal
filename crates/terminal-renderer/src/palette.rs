@@ -8,6 +8,10 @@ pub struct TerminalPalette {
     /// Translucent overlay drawn over selected cells. Its alpha (< 1.0) lets the cell
     /// background and glyph show through, so it reads as a tint rather than a fill.
     pub selection: [f32; 4],
+    /// Translucent overlay drawn over every search match (same layering as `selection`).
+    pub search_match: [f32; 4],
+    /// Stronger overlay for the focused search match, so it stands out from the rest.
+    pub search_focus: [f32; 4],
     pub ansi_colors: [[f32; 4]; 16],
     pub cube_colors: [[f32; 4]; 216],
     pub gray_colors: [[f32; 4]; 24],
@@ -18,6 +22,12 @@ impl TerminalPalette {
     /// 216-color cube and 24-level grayscale computed with standard xterm formulas.
     /// Default selection overlay: Nord "polar night" (#4C566A) at 50% alpha.
     pub const DEFAULT_SELECTION: [f32; 4] = [76.0 / 255.0, 86.0 / 255.0, 106.0 / 255.0, 0.5];
+
+    /// Default search-match overlay: Nord yellow (#EBCB8B) at 35% alpha.
+    pub const DEFAULT_SEARCH_MATCH: [f32; 4] = [235.0 / 255.0, 203.0 / 255.0, 139.0 / 255.0, 0.35];
+
+    /// Default focused-match overlay: Nord orange (#D08770) at 60% alpha.
+    pub const DEFAULT_SEARCH_FOCUS: [f32; 4] = [208.0 / 255.0, 135.0 / 255.0, 112.0 / 255.0, 0.6];
 
     pub fn new(
         foreground: [f32; 4],
@@ -56,6 +66,8 @@ impl TerminalPalette {
             background,
             cursor,
             selection: Self::DEFAULT_SELECTION,
+            search_match: Self::DEFAULT_SEARCH_MATCH,
+            search_focus: Self::DEFAULT_SEARCH_FOCUS,
             ansi_colors,
             cube_colors,
             gray_colors,

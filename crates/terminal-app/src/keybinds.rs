@@ -20,6 +20,8 @@ pub enum Action {
     NextTab,
     PrevTab,
     CloseTab,
+    /// Toggle the scrollback search overlay on the focused pane.
+    Search,
     /// Jump to the `n`-th tab (1-based). Only `1..=9` are bindable via `from_name`.
     GoToTab(u8),
 }
@@ -39,6 +41,7 @@ impl Action {
             "next_tab" => Some(Action::NextTab),
             "prev_tab" => Some(Action::PrevTab),
             "close_tab" => Some(Action::CloseTab),
+            "search" => Some(Action::Search),
             // `go_to_tab_1`..`go_to_tab_9`: parse the single-digit suffix. `0`, multi-digit,
             // empty, and non-digit suffixes all fall through to `None`.
             other => other
@@ -246,6 +249,7 @@ impl Default for Keymap {
             ("ctrl+shift+t", Action::NewTab),
             ("ctrl+shift+w", Action::ClosePane),
             ("ctrl+shift+c", Action::Copy),
+            ("ctrl+shift+f", Action::Search),
             ("shift+insert", Action::Paste),
             ("pageup", Action::ScrollPageUp),
             ("pagedown", Action::ScrollPageDown),
@@ -433,6 +437,18 @@ mod tests {
         assert_eq!(Action::from_name("next_tab"), Some(Action::NextTab));
         assert_eq!(Action::from_name("prev_tab"), Some(Action::PrevTab));
         assert_eq!(Action::from_name("close_tab"), Some(Action::CloseTab));
+    }
+
+    #[test]
+    fn action_from_name_search() {
+        assert_eq!(Action::from_name("search"), Some(Action::Search));
+    }
+
+    #[test]
+    fn lookup_default_search() {
+        let m = Keymap::default();
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(m.lookup(mods, &char_key("f")), Some(Action::Search));
     }
 
     #[test]

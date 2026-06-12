@@ -128,8 +128,16 @@ Owns `winit` event loop, window, pane layout, input handling, and config.
 - **Per-pane state:** Independent `Terminal`, PTY, frame builder, selection.
 - **Keyboard:** Ctrl+Shift+Enter (split), Ctrl+Shift+J (cycle pane focus),
   Ctrl+Shift+W (close pane), Ctrl+Shift+C (copy selection); Ctrl+Shift+T (new tab),
-  Ctrl+Tab / Ctrl+Shift+Tab (next / previous tab), Ctrl+Shift+1–9 (go to tab).
+  Ctrl+Tab / Ctrl+Shift+Tab (next / previous tab), Ctrl+Shift+1–9 (go to tab),
+  Ctrl+Shift+F (scrollback search).
   Rebindable via the `[keybindings]` config table (see Configuration).
+- **Search:** Ctrl+Shift+F opens a floating bar on the focused pane and searches
+  the whole buffer (scrollback + screen, case-insensitive, finds matches across
+  soft-wrapped lines). All matches are tinted, the focused one highlighted;
+  Enter walks toward older output, Shift+Enter / the arrow keys the other way,
+  scrolling the match into view. Escape closes; results refresh live as output
+  arrives. While the bar is open, unbound keys edit the query instead of
+  reaching the PTY.
 - **Mouse:** Click-to-focus, left-drag selection, middle-click paste (primary),
   scroll wheel and PageUp/PageDown for scrollback. On the tab bar: left-click to
   switch tabs, middle-click to close a tab.
@@ -251,7 +259,7 @@ trimmed, so do not pad the `+` separators.
 Modifier matching is **exact**: `"ctrl+shift+c"` does not fire if Alt is also
 held.
 
-**Actions** — `split`, `cycle_focus`, `close_pane`, `copy`, `paste`,
+**Actions** — `split`, `cycle_focus`, `close_pane`, `copy`, `paste`, `search`,
 `scroll_page_up`, `scroll_page_down`, `new_tab`, `next_tab`, `prev_tab`,
 `close_tab`, and `go_to_tab_1`–`go_to_tab_9`. The special value `unbind` (or
 `none`) removes a binding.
@@ -271,6 +279,7 @@ tab's last pane; closing the last pane of the last tab quits.
 | `ctrl+shift+t`     | `new_tab`          |
 | `ctrl+shift+w`     | `close_pane`       |
 | `ctrl+shift+c`     | `copy`             |
+| `ctrl+shift+f`     | `search`           |
 | `shift+insert`     | `paste`            |
 | `pageup`           | `scroll_page_up`   |
 | `pagedown`         | `scroll_page_down` |
