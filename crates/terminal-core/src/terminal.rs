@@ -1425,6 +1425,27 @@ fn write_cell(
     style_id: u16,
     flags: CellFlags,
 ) {
+    // Fast path: the target cell is not part of a wide pair, so the erase pass below
+    // would touch exactly this one cell before it gets overwritten anyway. Fuse the
+    // erase + style write + flag write into a single row lookup. Refcount-equivalent
+    // to the slow path (`use_`/`release` ignore style id 0).
+    if let Some(r) = screen.grid.row_mut(row)
+        && let Some(cell) = r.cells.get_mut(col)
+        && !cell
+            .flags
+            .intersects(CellFlags::WIDE | CellFlags::WIDE_SPACER_TAIL)
+    {
+        cell.character = character;
+        cell.flags = flags;
+        let old_id = cell.style_id;
+        if old_id != style_id {
+            cell.style_id = style_id;
+            r.styled = true;
+            screen.styles.release(old_id);
+            screen.styles.use_(style_id);
+        }
+        return;
+    }
     erase_overlapped_wide_cells(screen, row, col, 1);
     screen.set_cell_style(row, col, character, style_id);
     if let Some(cell) = screen.grid.cell_mut(row, col) {

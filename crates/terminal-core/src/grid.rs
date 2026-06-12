@@ -19,9 +19,17 @@ impl Row {
     }
 }
 
+/// Row storage is a ring buffer: logical row `i` (0 = top of the screen) lives at
+/// physical slot `(start + i) % rows.len()`. A full-grid scroll is then a bump of
+/// `start` instead of a `rotate_left` over every row. All public APIs take and
+/// yield LOGICAL indices; only this module knows about physical slots.
 pub struct Grid {
     rows: Vec<Row>,
+    /// Physical index of logical row 0.
+    start: usize,
     cols: usize,
+    /// Dirty flags, indexed LOGICALLY (flag i refers to the row currently shown
+    /// at logical position i, not to a physical slot).
     dirty: Vec<bool>,
     viewport_offset: usize,
     max_viewport_offset: usize,
@@ -32,6 +40,7 @@ impl Grid {
     pub fn new(rows: usize, cols: usize) -> Self {
         Grid {
             rows: (0..rows).map(|_| Row::new(cols)).collect(),
+            start: 0,
             cols,
             dirty: vec![true; rows],
             viewport_offset: 0,
@@ -40,9 +49,59 @@ impl Grid {
         }
     }
 
+    /// Map a logical row index (`< self.rows.len()`) to its physical slot.
+    /// Conditional subtract instead of `%`: no division on the hot path.
+    ///
+    /// INVARIANT: `self.start < self.rows.len()` whenever `rows` is non-empty
+    /// (`start` is only ever assigned 0 or a value reduced mod `rows.len()`),
+    /// so for `logical < rows.len()` the result is `< rows.len()`. The accessors
+    /// below rely on this for their unchecked physical-slot lookups.
+    #[inline(always)]
+    fn phys(&self, logical: usize) -> usize {
+        let i = self.start + logical;
+        let len = self.rows.len();
+        if i >= len {
+            i - len
+        } else {
+            i
+        }
+    }
+
+    /// Shared body of [`Grid::row`]/[`Grid::cell`]: logical-to-physical lookup
+    /// without the redundant bounds check the safe indexing would re-do.
+    #[inline(always)]
+    fn row_at(&self, row: usize) -> &Row {
+        debug_assert!(row < self.rows.len());
+        let p = self.phys(row);
+        // SAFETY: caller checked `row < rows.len()`; by the `phys` invariant
+        // `p < rows.len()`.
+        unsafe { self.rows.get_unchecked(p) }
+    }
+
+    /// Mutable counterpart of [`Grid::row_at`]. Does NOT mark the row dirty.
+    #[inline(always)]
+    fn row_at_mut(&mut self, row: usize) -> &mut Row {
+        debug_assert!(row < self.rows.len());
+        let p = self.phys(row);
+        // SAFETY: caller checked `row < rows.len()`; by the `phys` invariant
+        // `p < rows.len()`.
+        unsafe { self.rows.get_unchecked_mut(p) }
+    }
+
+    /// Rotate physical storage so logical index 0 sits at slot 0 again. O(rows),
+    /// only used on the cold paths (partial-region scrolls, swap) where slice
+    /// operations need a contiguous logical view. Logical content is unchanged,
+    /// so dirty flags are untouched.
+    fn make_contiguous(&mut self) {
+        if self.start != 0 {
+            self.rows.rotate_left(self.start);
+            self.start = 0;
+        }
+    }
+
     pub fn cell(&self, row: usize, col: usize) -> Option<&Cell> {
         if row < self.rows.len() && col < self.cols {
-            Some(&self.rows[row].cells[col])
+            Some(&self.row_at(row).cells[col])
         } else {
             None
         }
@@ -51,22 +110,27 @@ impl Grid {
     pub fn cell_mut(&mut self, row: usize, col: usize) -> Option<&mut Cell> {
         if row < self.rows.len() && col < self.cols {
             self.dirty[row] = true;
-            Some(&mut self.rows[row].cells[col])
+            Some(&mut self.row_at_mut(row).cells[col])
         } else {
             None
         }
     }
 
     pub fn row(&self, row: usize) -> Option<&Row> {
-        self.rows.get(row)
+        if row < self.rows.len() {
+            Some(self.row_at(row))
+        } else {
+            None
+        }
     }
 
     pub fn row_mut(&mut self, row: usize) -> Option<&mut Row> {
-        #[allow(clippy::manual_inspect)]
-        self.rows.get_mut(row).map(|r| {
+        if row < self.rows.len() {
             self.dirty[row] = true;
-            r
-        })
+            Some(self.row_at_mut(row))
+        } else {
+            None
+        }
     }
 
     pub fn rows(&self) -> usize {
@@ -85,12 +149,11 @@ impl Grid {
 
         let mut new_rows_vec = Vec::with_capacity(new_rows);
         for r in 0..copy_rows {
+            let src = &self.rows[self.phys(r)];
             let mut new_row = Row::new(new_cols);
-            for c in 0..copy_cols {
-                new_row.cells[c] = self.rows[r].cells[c].clone();
-            }
-            new_row.styled = self.rows[r].styled;
-            new_row.wrapped = self.rows[r].wrapped;
+            new_row.cells[..copy_cols].clone_from_slice(&src.cells[..copy_cols]);
+            new_row.styled = src.styled;
+            new_row.wrapped = src.wrapped;
             new_rows_vec.push(new_row);
         }
         for _ in copy_rows..new_rows {
@@ -98,6 +161,7 @@ impl Grid {
         }
 
         self.rows = new_rows_vec;
+        self.start = 0;
         self.cols = new_cols;
         self.dirty = vec![true; new_rows];
     }
@@ -108,6 +172,7 @@ impl Grid {
     pub fn install_rows(&mut self, rows: Vec<Row>, cols: usize) {
         let n = rows.len();
         self.rows = rows;
+        self.start = 0;
         self.cols = cols;
         self.dirty = vec![true; n];
         self.viewport_offset = 0;
@@ -128,16 +193,10 @@ impl Grid {
 
     pub fn swap_rows(&mut self, a: usize, b: usize) {
         if a < self.rows.len() && b < self.rows.len() {
-            self.rows.swap(a, b);
+            let (pa, pb) = (self.phys(a), self.phys(b));
+            self.rows.swap(pa, pb);
             self.dirty[a] = true;
             self.dirty[b] = true;
-        }
-    }
-
-    pub fn rotate_rows_left(&mut self, count: usize) {
-        self.rows.rotate_left(count);
-        for d in &mut self.dirty {
-            *d = true;
         }
     }
 
@@ -150,6 +209,24 @@ impl Grid {
         if n == 0 || top >= self.rows.len() || bottom >= self.rows.len() {
             return;
         }
+        let len = self.rows.len();
+        if top == 0 && bottom == len - 1 {
+            // Full-viewport scroll (the hot path): bump the ring head. The rows that
+            // logically leave the top reappear at the bottom; callers either blanked
+            // them beforehand (scrollback capture swaps in fresh rows) or clear them
+            // right after (Screen::scroll_region_up's clear pass).
+            self.start += n;
+            if self.start >= len {
+                self.start -= len;
+            }
+            for d in &mut self.dirty {
+                *d = true;
+            }
+            return;
+        }
+        // Partial region (DECSTBM margins): not the hot path. Make the storage
+        // contiguous so the logical region is a physical slice, then rotate it.
+        self.make_contiguous();
         self.rows[top..=bottom].rotate_left(n);
         for d in &mut self.dirty[top..=bottom] {
             *d = true;
@@ -165,6 +242,19 @@ impl Grid {
         if n == 0 || top >= self.rows.len() || bottom >= self.rows.len() {
             return;
         }
+        let len = self.rows.len();
+        if top == 0 && bottom == len - 1 {
+            // Full-viewport reverse scroll: bump the ring head backwards.
+            self.start += len - n;
+            if self.start >= len {
+                self.start -= len;
+            }
+            for d in &mut self.dirty {
+                *d = true;
+            }
+            return;
+        }
+        self.make_contiguous();
         self.rows[top..=bottom].rotate_right(n);
         for d in &mut self.dirty[top..=bottom] {
             *d = true;
@@ -238,6 +328,7 @@ impl Grid {
 
 #[cfg(test)]
 mod tests {
+    use crate::cell::Cell;
     use crate::grid::Grid;
 
     #[test]
@@ -359,6 +450,121 @@ mod tests {
         assert!(!grid.needs_auto_scroll());
         grid.set_needs_auto_scroll();
         assert!(grid.needs_auto_scroll());
+    }
+
+    /// Stamp each row's first cell with a marker character.
+    fn stamp(grid: &mut Grid, markers: &[char]) {
+        for (r, &m) in markers.iter().enumerate() {
+            grid.cell_mut(r, 0).unwrap().character = m;
+        }
+    }
+
+    fn col0(grid: &Grid) -> Vec<char> {
+        (0..grid.rows())
+            .map(|r| grid.cell(r, 0).unwrap().character)
+            .collect()
+    }
+
+    #[test]
+    fn full_grid_scroll_up_wraps_ring_and_keeps_logical_order() {
+        let mut grid = Grid::new(4, 2);
+        stamp(&mut grid, &['A', 'B', 'C', 'D']);
+        grid.scroll_region_up(0, 3, 1);
+        assert_eq!(col0(&grid), vec!['B', 'C', 'D', 'A']);
+        grid.scroll_region_up(0, 3, 2);
+        assert_eq!(col0(&grid), vec!['D', 'A', 'B', 'C']);
+        // Logical writes land on the right ring slots after wrapping.
+        grid.cell_mut(3, 0).unwrap().character = 'Z';
+        assert_eq!(col0(&grid), vec!['D', 'A', 'B', 'Z']);
+    }
+
+    #[test]
+    fn repeated_scrolls_wrap_the_ring_multiple_times() {
+        let mut grid = Grid::new(3, 1);
+        stamp(&mut grid, &['A', 'B', 'C']);
+        for _ in 0..7 {
+            grid.scroll_region_up(0, 2, 1);
+        }
+        // 7 % 3 == 1: one net rotation.
+        assert_eq!(col0(&grid), vec!['B', 'C', 'A']);
+    }
+
+    #[test]
+    fn full_grid_scroll_down_reverses_scroll_up() {
+        let mut grid = Grid::new(4, 1);
+        stamp(&mut grid, &['A', 'B', 'C', 'D']);
+        grid.scroll_region_down(0, 3, 1);
+        assert_eq!(col0(&grid), vec!['D', 'A', 'B', 'C']);
+        grid.scroll_region_up(0, 3, 1);
+        assert_eq!(col0(&grid), vec!['A', 'B', 'C', 'D']);
+    }
+
+    #[test]
+    fn partial_region_scroll_with_nonzero_start() {
+        let mut grid = Grid::new(4, 1);
+        stamp(&mut grid, &['A', 'B', 'C', 'D']);
+        // Wrap the ring first so the partial scroll has to handle start != 0.
+        grid.scroll_region_up(0, 3, 3);
+        assert_eq!(col0(&grid), vec!['D', 'A', 'B', 'C']);
+        grid.scroll_region_up(1, 2, 1);
+        assert_eq!(col0(&grid), vec!['D', 'B', 'A', 'C']);
+        grid.scroll_region_down(1, 2, 1);
+        assert_eq!(col0(&grid), vec!['D', 'A', 'B', 'C']);
+    }
+
+    #[test]
+    fn swap_rows_respects_ring_mapping() {
+        let mut grid = Grid::new(3, 1);
+        stamp(&mut grid, &['A', 'B', 'C']);
+        grid.scroll_region_up(0, 2, 1);
+        grid.swap_rows(0, 2);
+        assert_eq!(col0(&grid), vec!['A', 'C', 'B']);
+    }
+
+    #[test]
+    fn resize_resets_ring_and_preserves_logical_content() {
+        let mut grid = Grid::new(3, 2);
+        stamp(&mut grid, &['A', 'B', 'C']);
+        grid.scroll_region_up(0, 2, 2);
+        assert_eq!(col0(&grid), vec!['C', 'A', 'B']);
+        grid.resize(4, 2);
+        assert_eq!(&col0(&grid)[..3], ['C', 'A', 'B']);
+        assert_eq!(
+            grid.cell(3, 0).unwrap().character,
+            Cell::default().character
+        );
+    }
+
+    #[test]
+    fn dirty_rows_are_logical_after_ring_wrap() {
+        let mut grid = Grid::new(4, 1);
+        grid.scroll_region_up(0, 3, 3); // start is now 3
+        grid.clear_dirty();
+        grid.cell_mut(1, 0).unwrap().character = 'X';
+        assert_eq!(grid.dirty_rows().collect::<Vec<_>>(), vec![1]);
+        grid.clear_dirty();
+        grid.row_mut(3).unwrap().wrapped = true;
+        assert_eq!(grid.dirty_rows().collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[test]
+    fn full_grid_scroll_marks_all_rows_dirty() {
+        let mut grid = Grid::new(4, 1);
+        grid.clear_dirty();
+        grid.scroll_region_up(0, 3, 1);
+        assert_eq!(grid.dirty_rows().count(), 4);
+        grid.clear_dirty();
+        grid.scroll_region_down(0, 3, 1);
+        assert_eq!(grid.dirty_rows().count(), 4);
+    }
+
+    #[test]
+    fn partial_region_scroll_marks_only_region_dirty() {
+        let mut grid = Grid::new(4, 1);
+        grid.scroll_region_up(0, 3, 1); // wrap the ring first
+        grid.clear_dirty();
+        grid.scroll_region_up(1, 2, 1);
+        assert_eq!(grid.dirty_rows().collect::<Vec<_>>(), vec![1, 2]);
     }
 
     #[test]
