@@ -421,6 +421,29 @@ impl App {
         }
     }
 
+    /// Close the tab at an arbitrary `index`, shutting down all its panes (used by middle-click
+    /// on the tab bar). Out-of-range `index` is ignored. Closing the only tab quits. Otherwise the
+    /// tab is removed with `active_tab` fixed up, relaying out and resyncing the title only when
+    /// the active tab effectively changed, mirroring `close_pane`'s background-tab path.
+    fn close_tab_at(&mut self, index: usize, event_loop: &ActiveEventLoop) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        for pane in &mut self.tabs[index].panes {
+            pane.runtime.signal_shutdown();
+        }
+        if self.tabs.len() == 1 {
+            event_loop.exit();
+            return;
+        }
+        let changed = self.remove_tab_fixup_active(index);
+        if changed {
+            self.recompute_layout();
+            self.sync_window_title();
+        }
+        self.request_redraw();
+    }
+
     /// Close a pane: shut down its runtime and collapse its slot in its tab's layout tree.
     /// Closing the last pane of a tab closes that whole tab; closing the last pane of the
     /// last tab quits the application.
@@ -1364,6 +1387,32 @@ impl ApplicationHandler for App {
                     }
                     return;
                 };
+
+                // Intercept clicks on the tab bar before pane hit-testing. The bar only exists with
+                // more than one tab and known metrics, and occupies the top `bar_h` pixels across
+                // the full window width. A bar click never starts a pane selection/drag, so it does
+                // not touch `pressed_mouse_button` and needs no `finish_mouse_release`; we just
+                // consume it so it cannot fall through to pane focus/selection.
+                if self.tabs.len() > 1
+                    && let Some(metrics) = self.font_metrics
+                {
+                    let bar_h = terminal_app::tabbar::tab_bar_height(&metrics);
+                    if pos.y < bar_h as f64 {
+                        if pressed
+                            && let Some(width) = self.window_rect().map(|r| r.width)
+                            && let Some(i) =
+                                terminal_app::tabbar::segment_at(width, self.tabs.len(), pos.x as u32)
+                        {
+                            match button {
+                                MouseButton::Left => self.switch_to_tab(i),
+                                MouseButton::Middle => self.close_tab_at(i, event_loop),
+                                _ => {}
+                            }
+                        }
+                        return;
+                    }
+                }
+
                 let Some(pi) = self.pane_index_at(pos.x, pos.y) else {
                     if !pressed {
                         self.finish_mouse_release(btn_num);

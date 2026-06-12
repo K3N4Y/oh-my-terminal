@@ -39,6 +39,21 @@ pub fn tab_segments(width: u32, count: usize) -> Vec<(u32, u32)> {
     segments
 }
 
+/// The index of the segment containing horizontal position `x`, using the same tiling as
+/// [`tab_segments`] so hit-testing matches what's drawn. Segments are half-open `[x, x + width)`
+/// like [`PaneRect::contains`], so a boundary pixel belongs to the segment it starts. Returns
+/// `None` when `count == 0` or `x` is past the bar's right edge (`x >= width`).
+pub fn segment_at(width: u32, count: usize, x: u32) -> Option<usize> {
+    if count == 0 || x >= width {
+        return None;
+    }
+    // Walk the same spans `tab_segments` produces; the last absorbs the remainder, so `x < width`
+    // always lands in a segment.
+    tab_segments(width, count)
+        .iter()
+        .position(|&(seg_x, seg_w)| x >= seg_x && x < seg_x + seg_w)
+}
+
 /// The label to draw for `title` given a per-segment capacity in character cells. Returns the
 /// title unchanged when it fits; otherwise truncates to `capacity_cells - 1` chars plus an
 /// ellipsis. Operates on `char`s, so multi-byte titles truncate cleanly.
@@ -211,6 +226,51 @@ mod tests {
     fn tab_segments_divide_evenly() {
         let segs = tab_segments(120, 4);
         assert_eq!(segs, vec![(0, 30), (30, 30), (60, 30), (90, 30)]);
+    }
+
+    #[test]
+    fn segment_at_finds_the_segment_for_an_interior_click() {
+        // Mirrors `tab_segments(100, 3)` -> (0,33), (33,33), (66,34).
+        assert_eq!(segment_at(100, 3, 10), Some(0));
+        assert_eq!(segment_at(100, 3, 40), Some(1));
+        assert_eq!(segment_at(100, 3, 80), Some(2));
+    }
+
+    #[test]
+    fn segment_at_boundary_belongs_to_the_segment_it_starts() {
+        // Half-open `[x, x + width)`: the first pixel of a segment maps to that segment, while
+        // the last pixel of the previous one still maps to the previous.
+        assert_eq!(segment_at(100, 3, 0), Some(0));
+        assert_eq!(segment_at(100, 3, 32), Some(0));
+        assert_eq!(segment_at(100, 3, 33), Some(1));
+        assert_eq!(segment_at(100, 3, 65), Some(1));
+        assert_eq!(segment_at(100, 3, 66), Some(2));
+        // Last in-range pixel still hits the final segment.
+        assert_eq!(segment_at(100, 3, 99), Some(2));
+    }
+
+    #[test]
+    fn segment_at_out_of_range_is_none() {
+        // At or past `width`.
+        assert_eq!(segment_at(100, 3, 100), None);
+        assert_eq!(segment_at(100, 3, 200), None);
+        // No tabs -> no segment.
+        assert_eq!(segment_at(100, 0, 10), None);
+    }
+
+    #[test]
+    fn segment_at_matches_tab_segments_across_the_whole_width() {
+        // Draw and hit-test must never disagree: every pixel maps to the span that contains it.
+        let width = 100;
+        let count = 7;
+        let segs = tab_segments(width, count);
+        for x in 0..width {
+            let expected = segs
+                .iter()
+                .position(|&(sx, sw)| x >= sx && x < sx + sw)
+                .unwrap();
+            assert_eq!(segment_at(width, count, x), Some(expected), "x = {x}");
+        }
     }
 
     #[test]
