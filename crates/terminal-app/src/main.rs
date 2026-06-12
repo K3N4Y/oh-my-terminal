@@ -1207,15 +1207,19 @@ impl ApplicationHandler for App {
                         width,
                         height: terminal_app::tabbar::tab_bar_height(&metrics),
                     };
-                    let palette = config.palette.clone();
                     let infos: Vec<(&str, bool)> = self
                         .tabs
                         .iter()
                         .enumerate()
                         .map(|(i, t)| (t.title.as_str(), i == active_tab))
                         .collect();
-                    let (bg, glyphs) =
-                        terminal_app::tabbar::build_tab_bar(bar, &infos, &metrics, fonts, &palette);
+                    let (bg, glyphs) = terminal_app::tabbar::build_tab_bar(
+                        bar,
+                        &infos,
+                        &metrics,
+                        fonts,
+                        &config.palette,
+                    );
                     combined.backgrounds.extend(bg);
                     combined.glyphs.extend(glyphs);
                 }

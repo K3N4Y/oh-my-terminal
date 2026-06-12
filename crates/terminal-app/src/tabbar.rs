@@ -137,6 +137,8 @@ pub fn build_tab_bar(
 }
 
 /// Multiply the RGB channels by `factor`, leaving alpha untouched.
+///
+/// Does NOT clamp: callers must keep `factor <= 1.0` to stay in gamut.
 fn scale_rgb(color: [f32; 4], factor: f32) -> [f32; 4] {
     [
         color[0] * factor,
@@ -147,6 +149,8 @@ fn scale_rgb(color: [f32; 4], factor: f32) -> [f32; 4] {
 }
 
 /// Linear blend of `from` toward `to` by `t` (0..1) on RGB, keeping `from`'s alpha.
+///
+/// Does NOT clamp: callers must keep `t` in `0..=1` to stay in gamut.
 fn blend(from: [f32; 4], to: [f32; 4], t: f32) -> [f32; 4] {
     [
         from[0] + (to[0] - from[0]) * t,
