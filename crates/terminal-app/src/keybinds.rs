@@ -108,11 +108,21 @@ fn parse_modifier(token: &str) -> Option<ModifiersState> {
 
 /// Maps a lowercased key token to a `KeySpec`. Named keys map to `NamedKey`; any other
 /// token of exactly one char becomes a `KeySpec::Char`. Everything else is `None`.
+///
+/// Only F1–F12 are recognized as function keys; tokens like `"f0"` or `"f13"` are
+/// intentionally rejected (they fall through to the single-char rule and fail).
+///
+/// `"space"` maps to `KeySpec::Char(' ')` rather than a named key, because winit delivers
+/// the space bar as `Key::Character(" ")`. `key_to_spec` normalizes the named-space form to
+/// the same canonical char so a `"space"` binding matches regardless of how winit delivers it.
 fn parse_key(token: &str) -> Option<KeySpec> {
+    // Space is canonicalized to a char so it matches winit's `Key::Character(" ")` delivery.
+    if token == "space" {
+        return Some(KeySpec::Char(' '));
+    }
     let named = match token {
         "enter" | "return" => NamedKey::Enter,
         "tab" => NamedKey::Tab,
-        "space" => NamedKey::Space,
         "insert" => NamedKey::Insert,
         "delete" => NamedKey::Delete,
         "backspace" => NamedKey::Backspace,
@@ -154,6 +164,9 @@ fn parse_key(token: &str) -> Option<KeySpec> {
 /// trigger (e.g. a multi-char character or a dead/unidentified key).
 fn key_to_spec(key: &Key) -> Option<KeySpec> {
     match key {
+        // Normalize named-space to the canonical char form so it matches a `"space"` binding
+        // regardless of whether winit delivers space as Named or Character (it uses Character).
+        Key::Named(NamedKey::Space) => Some(KeySpec::Char(' ')),
         Key::Named(named) => Some(KeySpec::Named(*named)),
         Key::Character(s) => {
             let mut chars = s.chars();
@@ -303,6 +316,30 @@ mod tests {
     }
 
     #[test]
+    fn parse_super_and_logo_aliases() {
+        assert_eq!(
+            Keybinding::parse("super+a").unwrap().mods,
+            ModifiersState::SUPER
+        );
+        assert_eq!(
+            Keybinding::parse("logo+a").unwrap().mods,
+            ModifiersState::SUPER
+        );
+    }
+
+    #[test]
+    fn parse_space_is_canonical_char() {
+        // "space" canonicalizes to a char so it matches winit's `Key::Character(" ")` delivery.
+        assert_eq!(Keybinding::parse("space").unwrap().key, ch(' '));
+    }
+
+    #[test]
+    fn parse_does_not_trim_whitespace() {
+        // Whitespace around tokens is intentionally not trimmed.
+        assert_eq!(Keybinding::parse("ctrl + c"), None);
+    }
+
+    #[test]
     fn parse_rejects_empty() {
         assert_eq!(Keybinding::parse(""), None);
     }
@@ -429,6 +466,24 @@ mod tests {
         let m = Keymap::default();
         assert_eq!(
             m.lookup(ModifiersState::empty(), &Key::Named(NamedKey::PageDown)),
+            Some(Action::ScrollPageDown)
+        );
+    }
+
+    #[test]
+    fn lookup_space_binding_matches_character_delivery() {
+        // winit delivers the space bar as `Key::Character(" ")`, NOT `Key::Named(Space)`.
+        // A "space" binding must match that real-input form.
+        let mut m = Keymap::default();
+        let bind = Keybinding::parse("space").unwrap();
+        m.set(bind, Action::ScrollPageDown);
+        assert_eq!(
+            m.lookup(ModifiersState::empty(), &char_key(" ")),
+            Some(Action::ScrollPageDown)
+        );
+        // It must also match if winit happens to deliver the named-space form.
+        assert_eq!(
+            m.lookup(ModifiersState::empty(), &Key::Named(NamedKey::Space)),
             Some(Action::ScrollPageDown)
         );
     }
