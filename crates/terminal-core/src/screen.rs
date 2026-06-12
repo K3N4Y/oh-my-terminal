@@ -8,10 +8,6 @@ pub struct Screen {
     pub styles: StyleTable,
     pub scrollback: ScrollbackBuffer,
     scrollback_enabled: bool,
-    /// Free-list of blank-resettable `Row` buffers recycled from scrollback eviction
-    /// (see [`ScrollbackBuffer::prune`]). Lets long-running sessions reuse row allocations
-    /// across scrolls instead of allocating a fresh `Row` every time one leaves the screen.
-    row_pool: Vec<Row>,
 }
 
 impl Screen {
@@ -21,37 +17,11 @@ impl Screen {
             styles: StyleTable::new(64),
             scrollback: ScrollbackBuffer::new(10000, cols),
             scrollback_enabled: true,
-            row_pool: Vec::new(),
-        }
-    }
-
-    /// Take a blank `cols`-wide row, reusing a recycled buffer from `row_pool` when one is
-    /// available and allocating a fresh one otherwise. A recycled row may carry stale cell
-    /// content and a stale width, so it is resized to `cols` and wiped to defaults. The reset
-    /// must not touch style refs: pooled rows already had their refs released by prune, and a
-    /// blank cell is `style_id` 0 (a no-op for the style table).
-    fn take_blank_row(&mut self, cols: usize) -> Row {
-        match self.row_pool.pop() {
-            Some(mut row) => {
-                if row.cells.len() != cols {
-                    row.cells.resize(cols, Cell::default());
-                }
-                row.cells.fill(Cell::default());
-                row.styled = false;
-                row.wrapped = false;
-                row
-            }
-            None => Row::new(cols),
         }
     }
 
     pub(crate) fn disable_scrollback(&mut self) {
         self.scrollback_enabled = false;
-    }
-
-    #[cfg(test)]
-    fn row_pool_len(&self) -> usize {
-        self.row_pool.len()
     }
 
     /// Set character and style_id on a cell at (row, col), managing ref counts.
@@ -188,8 +158,7 @@ impl Screen {
                     self.scrollback.push_row(cloned);
                 }
             }
-            self.scrollback
-                .prune(&mut self.styles, &mut self.row_pool);
+            self.scrollback.prune(&mut self.styles);
         }
 
         // 3. use_ for all cells being copied to the new grid
@@ -336,7 +305,7 @@ impl Screen {
             grid_rows.push(Row::new(new_cols));
         }
 
-        new_sb.prune(&mut self.styles, &mut self.row_pool);
+        new_sb.prune(&mut self.styles);
         self.scrollback = new_sb;
         self.grid.install_rows(grid_rows, new_cols);
         self.grid.set_max_viewport(self.scrollback.total_rows());
@@ -367,14 +336,12 @@ impl Screen {
             // region, so they need no separate clear pass — they are born clear.
             let cols = self.grid.cols();
             for r in top..top + n {
-                let blank = self.take_blank_row(cols);
                 if let Some(slot) = self.grid.row_mut(r) {
-                    let leaving = std::mem::replace(slot, blank);
+                    let leaving = std::mem::replace(slot, Row::new(cols));
                     self.scrollback.push_row(leaving);
                 }
             }
-            self.scrollback
-                .prune(&mut self.styles, &mut self.row_pool);
+            self.scrollback.prune(&mut self.styles);
             self.grid.set_max_viewport(self.scrollback.total_rows());
             self.grid.scroll_region_up(top, bottom, n);
             return;
@@ -786,48 +753,6 @@ mod tests {
 
         assert_eq!(screen.scrollback.total_rows(), 0);
         assert_eq!(screen_text(&screen), ["111", "   ", "222", "444"]);
-    }
-
-    #[test]
-    fn scroll_recycles_rows_through_pool_past_small_scrollback() {
-        // A tiny scrollback cap so prune fires on every scroll once it fills, feeding the
-        // row pool. After enough scrolls the pool must be non-empty and subsequent scrolls
-        // reuse those buffers instead of allocating fresh rows.
-        let mut screen = Screen::new(3, 3);
-        screen.scrollback = ScrollbackBuffer::new(2, 3);
-
-        for i in 0..20 {
-            write_row(&mut screen, 0, "abc");
-            screen.set_cell_style(0, 0, char::from(b'0' + (i % 10)), 0);
-            screen.scroll_region_up(0, 2, 1);
-        }
-
-        // Scrollback stayed capped; the evicted rows landed in the pool for reuse.
-        assert!(screen.scrollback.total_rows() <= 2);
-        assert!(screen.row_pool_len() > 0);
-        assert!(screen.row_pool_len() <= crate::scrollback::ROW_POOL_CAP);
-
-        // The visible grid + scrollback content is still correct (most-recent rows visible).
-        assert_eq!(screen.scrollback.total_rows(), 2);
-    }
-
-    #[test]
-    fn recycled_row_reused_at_new_width_is_resized_and_blank() {
-        // Fill the pool at width 3, then take a blank row at a different width: it must come
-        // back exactly `cols` wide and fully blank, no stale content or wrong-width buffer.
-        let mut screen = Screen::new(3, 3);
-        screen.scrollback = ScrollbackBuffer::new(1, 3);
-        for _ in 0..5 {
-            write_row(&mut screen, 0, "xyz");
-            screen.scroll_region_up(0, 2, 1);
-        }
-        assert!(screen.row_pool_len() > 0);
-
-        let row = screen.take_blank_row(7);
-        assert_eq!(row.cells.len(), 7);
-        assert!(!row.styled);
-        assert!(!row.wrapped);
-        assert!(row.cells.iter().all(|c| *c == Cell::default()));
     }
 
     #[test]

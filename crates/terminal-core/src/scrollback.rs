@@ -4,10 +4,6 @@ use crate::style::StyleTable;
 
 const PAGE_ROWS: usize = 256;
 
-/// Upper bound on recycled rows held in a [`prune`](ScrollbackBuffer::prune) pool. A couple
-/// pages worth is plenty to absorb scroll churn without letting the pool grow unbounded.
-pub(crate) const ROW_POOL_CAP: usize = 512;
-
 struct Page {
     rows: Vec<Row>,
     prev: *mut Page,
@@ -66,12 +62,7 @@ impl ScrollbackBuffer {
         }
     }
 
-    /// Evict whole head pages while over `max_rows`, releasing each evicted cell's style
-    /// ref and recycling the now-style-free row buffers into `pool` so the caller can reuse
-    /// them instead of allocating fresh `Row`s. Recycled rows keep stale cell content but
-    /// carry no live style refs (released here); the caller must blank-reset them before use.
-    /// `pool` growth is capped at [`ROW_POOL_CAP`] — overflow rows are dropped.
-    pub fn prune(&mut self, styles: &mut StyleTable, pool: &mut Vec<Row>) {
+    pub fn prune(&mut self, styles: &mut StyleTable) {
         unsafe {
             while self.total_rows > self.max_rows && !self.head.is_null() {
                 let old_head = self.head;
@@ -92,14 +83,6 @@ impl ScrollbackBuffer {
                     (*self.head).prev = std::ptr::null_mut();
                 } else {
                     self.tail = std::ptr::null_mut();
-                }
-                // Recycle the evicted row buffers (style refs already released above) up to
-                // the pool cap, then drop the page shell. Overflow rows drop with the page.
-                for row in page.rows.drain(..) {
-                    if pool.len() >= ROW_POOL_CAP {
-                        break;
-                    }
-                    pool.push(row);
                 }
                 drop(Box::from_raw(old_head));
                 self.total_rows = self.total_rows.saturating_sub(removed);
@@ -243,21 +226,16 @@ mod tests {
             sb.push_row(Row::new(80));
         }
         let mut styles = StyleTable::new(64);
-        let mut pool = Vec::new();
-        sb.prune(&mut styles, &mut pool);
+        sb.prune(&mut styles);
         assert!(sb.total_rows() <= 2);
-        // The evicted page's rows are recycled rather than dropped.
-        assert!(!pool.is_empty());
     }
 
     #[test]
     fn prune_handles_empty_buffer() {
         let mut sb = ScrollbackBuffer::new(10000, 80);
         let mut styles = StyleTable::new(64);
-        let mut pool = Vec::new();
-        sb.prune(&mut styles, &mut pool);
+        sb.prune(&mut styles);
         assert_eq!(sb.total_rows(), 0);
-        assert!(pool.is_empty());
     }
 
     #[test]
@@ -267,8 +245,7 @@ mod tests {
             sb.push_row(Row::new(80));
         }
         let mut styles = StyleTable::new(64);
-        let mut pool = Vec::new();
-        sb.prune(&mut styles, &mut pool);
+        sb.prune(&mut styles);
         assert!(sb.total_rows() < PAGE_ROWS);
         unsafe {
             let head = &*sb.head;
