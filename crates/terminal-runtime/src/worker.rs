@@ -45,6 +45,7 @@ impl<T: PtyTransport> PtyTransport for SharedTransport<T> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_reader<T: PtyTransport + 'static>(
     transport: T,
     terminal: Arc<Mutex<Terminal>>,
@@ -52,6 +53,7 @@ pub(crate) fn spawn_reader<T: PtyTransport + 'static>(
     input_tx: Sender<Vec<u8>>,
     shutdown_rx: Receiver<()>,
     config: &RuntimeConfig,
+    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(target_os = "linux")] shutdown_fd: Option<RawFd>,
 ) -> JoinHandle<()> {
     let read_buffer_size = config.read_buffer_size;
@@ -63,12 +65,14 @@ pub(crate) fn spawn_reader<T: PtyTransport + 'static>(
             input_tx,
             shutdown_rx,
             read_buffer_size,
+            wakeup,
             #[cfg(target_os = "linux")]
             shutdown_fd,
         );
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reader_loop<T: PtyTransport>(
     mut transport: T,
     terminal: Arc<Mutex<Terminal>>,
@@ -76,6 +80,7 @@ fn reader_loop<T: PtyTransport>(
     input_tx: Sender<Vec<u8>>,
     shutdown_rx: Receiver<()>,
     read_buffer_size: usize,
+    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(target_os = "linux")] shutdown_fd: Option<std::os::fd::RawFd>,
 ) {
     let mut buf = vec![0u8; read_buffer_size];
@@ -149,6 +154,11 @@ fn reader_loop<T: PtyTransport>(
                     if !send_runtime_events(&event_tx, &shutdown_rx, should_redraw, events) {
                         break;
                     }
+                    // Wake the host event loop so it drains and renders this output even
+                    // when otherwise idle (winit `Wait` sleeps until a window event).
+                    if let Some(w) = &wakeup {
+                        w();
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     continue;
@@ -194,6 +204,11 @@ fn reader_loop<T: PtyTransport>(
                 // events can't starve it out of the bounded channel and freeze the view.
                 if !send_runtime_events(&event_tx, &shutdown_rx, should_redraw, events) {
                     break;
+                }
+                // Wake the host event loop so it drains and renders this output even
+                // when otherwise idle (winit `Wait` sleeps until a window event).
+                if let Some(w) = &wakeup {
+                    w();
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -365,6 +380,7 @@ mod tests {
                     input_tx,
                     shutdown_rx,
                     4096,
+                    None,
                     #[cfg(target_os = "linux")]
                     None,
                 );

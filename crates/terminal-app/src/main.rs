@@ -87,10 +87,14 @@ struct App {
     /// The scrollback search in progress, if any. Keyboard input is captured by the
     /// search bar while this is set and the searched pane keeps focus.
     search: Option<SearchState>,
+    /// Handle to wake the (idle, `Wait`-blocked) event loop. Cloned into a `Send + Sync`
+    /// closure for each spawned pane's reader thread so async PTY output gets drained and
+    /// rendered promptly instead of waiting for the next unrelated window event.
+    proxy: winit::event_loop::EventLoopProxy<()>,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(proxy: winit::event_loop::EventLoopProxy<()>) -> Self {
         Self {
             window: None,
             renderer: None,
@@ -110,7 +114,17 @@ impl App {
             hovered_link: None,
             cursor_is_pointer: false,
             search: None,
+            proxy,
         }
+    }
+
+    /// Build a `Send + Sync` wakeup closure from a proxy clone. Handed to each spawned pane
+    /// so its reader/monitor threads can break the event loop out of its idle `Wait` sleep.
+    fn make_wakeup(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let proxy = self.proxy.clone();
+        Arc::new(move || {
+            let _ = proxy.send_event(());
+        })
     }
 
     fn alloc_id(&mut self) -> PaneId {
@@ -307,7 +321,8 @@ impl App {
             width: 0,
             height: 0,
         };
-        match Pane::spawn(new_id, palette, command, placeholder, placeholder_rect) {
+        let wakeup = self.make_wakeup();
+        match Pane::spawn(new_id, palette, command, placeholder, placeholder_rect, wakeup) {
             Ok(pane) => {
                 let tab = self.current_tab_mut();
                 tab.panes.push(pane);
@@ -369,7 +384,8 @@ impl App {
         let content = pane_content_rect(area, &chrome);
         let pty_size = pane_terminal_size(content, metrics);
         let id = self.alloc_id();
-        match Pane::spawn(id, palette, command, pty_size, area) {
+        let wakeup = self.make_wakeup();
+        match Pane::spawn(id, palette, command, pty_size, area, wakeup) {
             Ok(pane) => {
                 let tab = Tab::new(LayoutState::new(id), pane, id, "Terminal".to_string());
                 self.tabs.push(tab);
@@ -1223,7 +1239,9 @@ impl ApplicationHandler for App {
         let content_area = pane_content_rect(area, &pane_chrome);
         let pty_size = pane_terminal_size(content_area, metrics);
         let id = self.alloc_id();
-        let mut pane = match Pane::spawn(id, palette, Self::default_shell(), pty_size, area) {
+        let wakeup = self.make_wakeup();
+        let mut pane = match Pane::spawn(id, palette, Self::default_shell(), pty_size, area, wakeup)
+        {
             Ok(p) => p,
             Err(e) => {
                 print_error_chain(e.as_ref());
@@ -1901,7 +1919,9 @@ fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let event_loop = match EventLoop::new() {
+    // Build with a (unit) user-event type so a background-thread `EventLoopProxy` can wake
+    // the loop out of its idle `Wait` sleep when async PTY output arrives.
+    let event_loop = match EventLoop::with_user_event().build() {
         Ok(el) => el,
         Err(e) => {
             eprintln!("failed to create event loop");
@@ -1909,8 +1929,9 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let proxy = event_loop.create_proxy();
 
-    let mut app = App::new();
+    let mut app = App::new(proxy);
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("event loop error");
         print_error_chain(&e);

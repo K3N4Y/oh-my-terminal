@@ -43,6 +43,7 @@ impl Pane {
         command: CommandSpec,
         size: PtySize,
         rect: PaneRect,
+        wakeup: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, Box<dyn Error>> {
         let terminal = Arc::new(Mutex::new(Terminal::new(
             size.rows as usize,
@@ -58,7 +59,7 @@ impl Pane {
             }
         };
 
-        let runtime = Runtime::start(pty, Arc::clone(&terminal))?;
+        let runtime = Runtime::start(pty, Arc::clone(&terminal), wakeup)?;
 
         Ok(Self {
             id,

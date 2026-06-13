@@ -234,6 +234,7 @@ impl Runtime {
     pub fn start(
         pty: PtySession,
         terminal: Arc<Mutex<terminal_core::Terminal>>,
+        wakeup: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, RuntimeError> {
         let reader_file = pty.try_clone_reader()?;
         let writer_file = pty.try_clone_writer()?;
@@ -260,11 +261,13 @@ impl Runtime {
             input_tx.clone(),
             shutdown_rx.clone(),
             &config,
+            Some(wakeup.clone()),
             #[cfg(target_os = "linux")]
             Some(eventfd),
         );
         let writer_handle = worker::spawn_writer(writer_file, input_rx);
 
+        let monitor_wakeup = wakeup.clone();
         let monitor_handle = std::thread::spawn(move || {
             let mut pty = pty;
             match pty.wait() {
@@ -275,6 +278,9 @@ impl Runtime {
                     let _ = event_tx.send(RuntimeEvent::Fatal(RuntimeError::Pty(e)));
                 }
             }
+            // Wake the UI so a child that exits with no user interaction still gets its
+            // pane closed promptly instead of lingering until the next window event.
+            monitor_wakeup();
         });
 
         let transport_shutdown = Box::new(move || {
@@ -324,6 +330,7 @@ impl Runtime {
             input_tx.clone(),
             shutdown_rx.clone(),
             &config,
+            None,
             #[cfg(target_os = "linux")]
             None,
         );

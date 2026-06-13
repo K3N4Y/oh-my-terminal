@@ -112,7 +112,8 @@ fn shutdown_terminates_long_running_child_without_hanging() {
     )
     .unwrap();
     let terminal = Arc::new(Mutex::new(Terminal::new(24, 80)));
-    let mut runtime = Runtime::start(pty, terminal).unwrap();
+    let wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+    let mut runtime = Runtime::start(pty, terminal, wakeup).unwrap();
 
     let start = Instant::now();
     runtime.shutdown().unwrap();
