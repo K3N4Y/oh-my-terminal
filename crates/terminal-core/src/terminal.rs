@@ -1031,12 +1031,23 @@ impl Terminal {
                 _ => {
                     // Gather the maximal run of bytes `>= 0x80` (the UTF-8 multibyte stretch).
                     // SWAR finds the boundary 8 bytes at a time; mirror of the printable-ASCII
-                    // scan above. The per-char decode in `put_utf8_run` dominates this gather,
-                    // so the win here is small, but it is the same cheap win as the ASCII side.
+                    // scan above.
                     let start = i;
                     i += non_ascii_run_len(&bytes[i..]);
                     let run = &bytes[start..i];
-                    // Inline UTF-8 decode of the multibyte text run.
+                    // Common case: no codepoint is carried over from a previous run and the
+                    // whole run is valid UTF-8 (the dominant CJK/emoji streaming case). Decode
+                    // once and bulk-write via `put_simple_str`, which batches stretches of
+                    // simple same-width glyphs. Anything with a carried partial or an invalid
+                    // byte falls back to the per-char `put_utf8_run`, which owns the exact
+                    // U+FFFD / C1-drop / partial-carry semantics. `put_utf8_run` is left
+                    // byte-identical to keep the hot ASCII path's codegen unperturbed.
+                    if self.partial_utf8_len == 0
+                        && let Ok(valid) = std::str::from_utf8(run)
+                    {
+                        self.performer().put_simple_str(valid);
+                        continue;
+                    }
                     self.put_utf8_run(run);
                 }
             }
@@ -1139,6 +1150,22 @@ impl Terminal {
         // Persist any carried-over partial state for the next run.
         self.partial_utf8 = partial_utf8;
         self.partial_utf8_len = partial_utf8_len;
+    }
+
+    /// Test-only: write a valid `&str` via the bulk run-writer (`put_simple_str`).
+    #[cfg(test)]
+    fn put_str_bulk(&mut self, s: &str) {
+        self.performer().put_simple_str(s);
+    }
+
+    /// Test-only oracle: write a valid `&str` strictly char-by-char through `put_char` — the
+    /// reference semantics `put_simple_str` must reproduce exactly.
+    #[cfg(test)]
+    fn put_str_per_char(&mut self, s: &str) {
+        let mut performer = self.performer();
+        for c in s.chars() {
+            performer.put_char(c);
+        }
     }
 
     /// Resume decoding an incomplete UTF-8 codepoint stashed in `partial_utf8` by appending
@@ -1692,6 +1719,45 @@ fn write_ascii_cells(screen: &mut Screen, row: usize, col: usize, bytes: &[u8], 
     screen.set_ascii_cells(row, col, bytes, style_id);
 }
 
+/// Bulk-write a contiguous run of `count` simple chars of uniform `width` (1 or 2) starting at
+/// `(row, col)`, clearing any wide-cell pair that straddles the run's boundaries first (the
+/// interior is fully overwritten, so only the two edges can leave an orphaned wide head/tail).
+/// The char-based counterpart of [`write_ascii_cells`]; mirrors its edge-clearing exactly.
+fn write_run_cells(
+    screen: &mut Screen,
+    row: usize,
+    col: usize,
+    chars: impl Iterator<Item = char>,
+    width: usize,
+    count: usize,
+    style_id: u16,
+) {
+    if count == 0 {
+        return;
+    }
+    let cols = screen.grid.cols();
+    let last = col + count * width - 1;
+    // Left edge: overwriting a wide-spacer tail orphans its head one cell to the left.
+    if col > 0
+        && screen
+            .grid
+            .cell(row, col)
+            .is_some_and(|c| c.flags.contains(CellFlags::WIDE_SPACER_TAIL))
+    {
+        screen.erase_range(row, row + 1, col - 1, col);
+    }
+    // Right edge: overwriting a wide head orphans its tail one cell to the right.
+    if last + 1 < cols
+        && screen
+            .grid
+            .cell(row, last)
+            .is_some_and(|c| c.flags.contains(CellFlags::WIDE))
+    {
+        screen.erase_range(row, row + 1, last + 1, last + 2);
+    }
+    screen.set_run_cells(row, col, chars, width, count, style_id);
+}
+
 fn erase_overlapped_wide_cells(screen: &mut Screen, row: usize, col: usize, width: usize) {
     let cols = screen.grid.cols();
     if cols == 0 || col >= cols {
@@ -2099,6 +2165,111 @@ impl Performer<'_> {
             if self.cursor.row > *self.scroll_bottom {
                 self.cursor.row = *self.scroll_bottom;
                 self.scroll_up();
+            }
+        }
+    }
+
+    /// Write a run of valid UTF-8 text, bulk-writing maximal stretches of "simple" chars
+    /// (uniform width 1 or 2, not a grapheme-cluster continuation, well clear of the wrap
+    /// edge) one row-segment at a time and falling back to [`Performer::put_char`] for every
+    /// tricky char (zero-width / cluster continuation, the post-ZWJ join, the autowrap-off
+    /// case, and the single char that lands on the right edge). Observably identical to
+    /// calling `put_char` for each char of `valid`, but amortizes the per-char machinery
+    /// (width lookup, double `wrap_bounds`, per-cell row lookup) across the common stretch.
+    /// Called from the `process_plain_text` multibyte fast path on fully-valid runs; the
+    /// invalid / partial-carry cases stay on `put_utf8_run`'s per-char path.
+    fn put_simple_str(&mut self, valid: &str) {
+        let bytes = valid.as_bytes();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            // SAFETY: `pos` is always advanced to a char boundary (it starts at 0 and only
+            // moves by whole-char byte counts), so the suffix is valid UTF-8.
+            let rest = unsafe { std::str::from_utf8_unchecked(&bytes[pos..]) };
+            let mut chars = rest.chars();
+            let c = chars.next().expect("non-empty rest");
+
+            // Anything that is not a plain advancing write goes through the per-char path,
+            // which owns the exact ZWJ / zero-width / skin-tone / wrap-arming semantics.
+            let width = printable_width(c);
+            let simple = !*self.pending_zwj
+                && width != 0
+                && !(width == 2 && is_skin_tone_modifier(c));
+            if !simple || !*self.autowrap {
+                self.put_char(c);
+                pos += c.len_utf8();
+                continue;
+            }
+
+            self.wrap_if_needed();
+            let cols = self.screen.grid.cols();
+            if width == 2 && cols < 2 {
+                // A wide glyph can never be placed: `put_char` drops it (and any further
+                // ones) exactly. Hand off this char and re-evaluate from the next.
+                self.put_char(c);
+                pos += c.len_utf8();
+                continue;
+            }
+            let col = self.cursor.col;
+            let (right_edge, _) =
+                wrap_bounds(col, cols, *self.scroll_left, *self.scroll_right);
+            if col > right_edge || col + width > right_edge + 1 {
+                // No room for even one width-`w` char at the cursor: let `put_char` arm the
+                // wrap (or drop, when autowrap is off — handled above) and re-evaluate.
+                self.put_char(c);
+                pos += c.len_utf8();
+                continue;
+            }
+
+            // Gather the maximal stretch of same-width simple chars that strictly fits before
+            // the wrap edge. The byte offset within `rest` bounds the bulk `&str` slice; the
+            // char count drives the cell geometry.
+            let capacity = right_edge + 1 - col;
+            let fit = capacity / width;
+            let mut count = 1usize;
+            let mut byte_len = c.len_utf8();
+            for nc in chars {
+                if count == fit {
+                    break;
+                }
+                let w = printable_width(nc);
+                if w != width || (width == 2 && is_skin_tone_modifier(nc)) {
+                    break;
+                }
+                count += 1;
+                byte_len += nc.len_utf8();
+            }
+            // The last char of the segment ends at `col + count*width - 1`. If that is the
+            // wrap column, defer that one char to `put_char` so its exact edge handling
+            // (park-at-edge + arm `pending_wrap`) is preserved; every char we bulk-write
+            // strictly fits and simply advances the cursor.
+            let touches_edge = col + count * width - 1 == right_edge;
+            let bulk = if touches_edge { count - 1 } else { count };
+            if bulk > 0 {
+                let seg = &rest[..byte_len];
+                let seg_chars = seg.chars().take(bulk);
+                write_run_cells(
+                    self.screen,
+                    self.cursor.row,
+                    col,
+                    seg_chars,
+                    width,
+                    bulk,
+                    *self.current_style_id,
+                );
+                self.cursor.col = col + bulk * width;
+                pos += seg
+                    .char_indices()
+                    .nth(bulk)
+                    .map_or(byte_len, |(off, _)| off);
+            }
+            if touches_edge {
+                // SAFETY: `pos` is a char boundary; the edge char is the next whole char.
+                let edge = unsafe { std::str::from_utf8_unchecked(&bytes[pos..]) }
+                    .chars()
+                    .next()
+                    .expect("edge char present");
+                self.put_char(edge);
+                pos += edge.len_utf8();
             }
         }
     }
@@ -3417,6 +3588,273 @@ mod parser_regression_tests {
                 t.process(chunk);
             }
             assert_eq!(row(&t, 0), *expected, "chunks {chunks:02x?}");
+        }
+    }
+
+    // ----- Bulk multibyte run-writer: geometry must match the per-char path exactly -----
+
+    /// Process `input` through a fresh `rows`x`cols` terminal.
+    fn run_sized(input: &[u8], rows: usize, cols: usize) -> Terminal {
+        let mut t = Terminal::new(rows, cols);
+        t.process(input);
+        t
+    }
+
+    #[test]
+    fn bulk_wide_run_fills_consecutive_cells() {
+        // A run of wide chars well clear of the edge: each becomes a WIDE head + spacer tail,
+        // cursor advances by 2 per char. Bulk-written in one segment.
+        let t = run("日本語中文".as_bytes());
+        for (k, ch) in "日本語中文".chars().enumerate() {
+            let head = t.screen.grid.cell(0, k * 2).unwrap();
+            assert_eq!(head.character, ch, "head at col {}", k * 2);
+            assert!(head.flags.contains(CellFlags::WIDE));
+            assert!(!head.flags.contains(CellFlags::HAS_GRAPHEME));
+            let tail = t.screen.grid.cell(0, k * 2 + 1).unwrap();
+            assert_eq!(tail.character, ' ');
+            assert!(tail.flags.contains(CellFlags::WIDE_SPACER_TAIL));
+        }
+        assert_eq!((t.cursor.row, t.cursor.col), (0, 10));
+    }
+
+    #[test]
+    fn bulk_narrow_nonascii_run_fills_consecutive_cells() {
+        // Width-1 non-ASCII (Arabic) bulk-writes 1:1 like ASCII, no wide flags.
+        let t = run("العربية".as_bytes());
+        assert_eq!(row(&t, 0), "العربية");
+        for c in 0..7 {
+            assert!(t.screen.grid.cell(0, c).unwrap().flags.is_empty());
+        }
+        assert_eq!(t.cursor.col, 7);
+    }
+
+    #[test]
+    fn bulk_wide_run_wraps_at_right_edge() {
+        // 6-col grid: 3 wide chars fill cols 0-5; the 4th wraps to row 1. The char landing on
+        // the edge (3rd) is the one deferred to the per-char path, which arms pending_wrap.
+        let t = run_sized("日本語中".as_bytes(), 4, 6);
+        assert_eq!(t.screen.grid.cell(0, 0).unwrap().character, '日');
+        assert_eq!(t.screen.grid.cell(0, 2).unwrap().character, '本');
+        assert_eq!(t.screen.grid.cell(0, 4).unwrap().character, '語');
+        assert_eq!(t.screen.grid.cell(1, 0).unwrap().character, '中');
+        assert_eq!((t.cursor.row, t.cursor.col), (1, 2));
+        // Row 0 was soft-wrapped.
+        assert!(t.screen.grid.row(0).unwrap().wrapped);
+    }
+
+    #[test]
+    fn bulk_wide_run_with_one_column_left_wraps_whole_char() {
+        // 5-col grid: 2 wide chars fill cols 0-3, leaving 1 column. The 3rd wide char cannot
+        // fit in col 4 and must wrap entirely (no half-write), matching `put_char`.
+        let t = run_sized("日本語".as_bytes(), 4, 5);
+        assert_eq!(t.screen.grid.cell(0, 0).unwrap().character, '日');
+        assert_eq!(t.screen.grid.cell(0, 2).unwrap().character, '本');
+        // col 4 stays blank (no half of 語), and 語 lands on row 1.
+        assert_eq!(t.screen.grid.cell(0, 4).unwrap().character, ' ');
+        assert_eq!(t.screen.grid.cell(1, 0).unwrap().character, '語');
+        assert_eq!((t.cursor.row, t.cursor.col), (1, 2));
+    }
+
+    #[test]
+    fn bulk_narrow_run_wraps_at_right_edge() {
+        // Width-1 run longer than the row: fills the row, wraps, continues. Compared against
+        // the documented per-char autowrap behavior (park at edge, then wrap).
+        let t = run_sized("Привет".as_bytes(), 4, 4); // 6 Cyrillic chars, 4-col grid
+        assert_eq!(row(&t, 0), "Прив");
+        assert_eq!(row(&t, 1), "ет");
+        assert_eq!((t.cursor.row, t.cursor.col), (1, 2));
+        assert!(t.screen.grid.row(0).unwrap().wrapped);
+    }
+
+    #[test]
+    fn bulk_mixed_width_run_transitions() {
+        // One `>= 0x80` run mixing width-2 and width-1: 你 (2) ω (1) 好 (2). Each segment is a
+        // distinct width, so the bulk writer flushes at every width change.
+        let t = run("你ω好".as_bytes());
+        assert_eq!(t.screen.grid.cell(0, 0).unwrap().character, '你');
+        assert!(t.screen.grid.cell(0, 0).unwrap().flags.contains(CellFlags::WIDE));
+        assert_eq!(t.screen.grid.cell(0, 2).unwrap().character, 'ω');
+        assert!(t.screen.grid.cell(0, 2).unwrap().flags.is_empty());
+        assert_eq!(t.screen.grid.cell(0, 3).unwrap().character, '好');
+        assert!(t.screen.grid.cell(0, 3).unwrap().flags.contains(CellFlags::WIDE));
+        assert_eq!(t.cursor.col, 5);
+    }
+
+    #[test]
+    fn bulk_overwrite_clears_straddling_wide_pairs() {
+        // Write a wide char at col 1-2, move home, then bulk-write narrow text starting at col
+        // 0. Overwriting col 1 (the wide head) must clear the orphaned tail at col 2.
+        let mut t = Terminal::new(4, 10);
+        t.process("x你".as_bytes()); // x at col 0, 你 head col 1, tail col 2
+        t.process(b"\x1b[H"); // cursor home
+        t.process("αβ".as_bytes()); // narrow Greek over cols 0,1
+        assert_eq!(t.screen.grid.cell(0, 0).unwrap().character, 'α');
+        assert_eq!(t.screen.grid.cell(0, 1).unwrap().character, 'β');
+        // The wide head at col 1 was overwritten; its tail at col 2 must no longer be a spacer.
+        let tail = t.screen.grid.cell(0, 2).unwrap();
+        assert!(!tail.flags.contains(CellFlags::WIDE_SPACER_TAIL), "orphan tail must be cleared");
+        assert_eq!(tail.character, ' ');
+    }
+
+    #[test]
+    fn bulk_overwrite_clears_left_straddling_spacer_tail() {
+        // Bulk-write narrow text starting on a wide char's spacer tail: the head one cell to
+        // the left must be cleared so it does not survive as a lone WIDE.
+        let mut t = Terminal::new(4, 10);
+        t.process("你".as_bytes()); // head col 0, tail col 1
+        t.process(b"\x1b[1;2H"); // cursor to col 1 (the spacer tail)
+        t.process("αβ".as_bytes()); // narrow over cols 1,2
+        let head = t.screen.grid.cell(0, 0).unwrap();
+        assert!(!head.flags.contains(CellFlags::WIDE), "orphan wide head must be cleared");
+        assert_eq!(t.screen.grid.cell(0, 1).unwrap().character, 'α');
+        assert_eq!(t.screen.grid.cell(0, 2).unwrap().character, 'β');
+    }
+
+    #[test]
+    fn bulk_run_with_autowrap_off_does_not_wrap() {
+        // With autowrap disabled (DECRST 7) the whole run is routed to the per-char path
+        // (`put_simple_str` bails on `!autowrap`). 6-col grid, autowrap off, 4 wide chars:
+        // 日 fills 0-1, 本 fills 2-3, then 語 and 中 both land at col 4 (the last fitting
+        // position) overwriting each other — exactly the legacy per-char no-autowrap behavior.
+        // No wrap occurs.
+        let mut t = Terminal::new(4, 6);
+        t.process(b"\x1b[?7l"); // autowrap off
+        t.process("日本語中".as_bytes());
+        assert_eq!(t.screen.grid.cell(0, 0).unwrap().character, '日');
+        assert_eq!(t.screen.grid.cell(0, 2).unwrap().character, '本');
+        // The last wide char written wins col 4-5.
+        assert_eq!(t.screen.grid.cell(0, 4).unwrap().character, '中');
+        // No wrap: row 1 stays blank, cursor parked on row 0.
+        assert_eq!(t.screen.grid.cell(1, 0).unwrap().character, ' ');
+        assert_eq!(t.cursor.row, 0);
+    }
+
+    #[test]
+    fn bulk_run_preserves_zwj_and_combining_clusters() {
+        // A run containing ZWJ family emoji and a combining mark must still cluster correctly:
+        // the bulk path defers every continuation + post-ZWJ char to `put_char`.
+        // "👨‍👩x́" : family pair (man ZWJ woman) then x + combining acute.
+        let t = run("👨\u{200D}👩x\u{0301}".as_bytes());
+        // The family emoji is one WIDE cluster at col 0 (man, ZWJ, woman appended).
+        let head = t.screen.grid.cell(0, 0).unwrap();
+        assert_eq!(head.character, '👨');
+        assert!(head.flags.contains(CellFlags::WIDE));
+        assert!(head.flags.contains(CellFlags::HAS_GRAPHEME));
+        assert_eq!(
+            t.screen.grid.row(0).unwrap().cluster_continuation(0),
+            Some(['\u{200D}', '👩'].as_slice())
+        );
+        // x + combining acute → single cell at col 2 (x has no NFC composition with U+0301?
+        // 'x' + U+0301 does not compose, so it stays a stored cluster).
+        let xcell = t.screen.grid.cell(0, 2).unwrap();
+        assert_eq!(xcell.character, 'x');
+        assert!(xcell.flags.contains(CellFlags::HAS_GRAPHEME));
+    }
+
+    #[test]
+    fn bulk_left_right_margins_respected() {
+        // With left/right margins (DECSLRM) active, the wrap edge is the right margin, not the
+        // last column. A wide run must wrap within the margin band exactly as per-char does.
+        let mut t = Terminal::new(4, 20);
+        t.process(b"\x1b[?69h"); // enable left/right margin mode
+        t.process(b"\x1b[3;8s"); // left margin col 3 (idx 2), right margin col 8 (idx 7)
+        t.process(b"\x1b[1;3H"); // move into the band at col 3 (idx 2)
+        t.process("日本語中".as_bytes()); // band is cols 2..=7 (6 cols) → 3 wide fit, 4th wraps
+        assert_eq!(t.screen.grid.cell(0, 2).unwrap().character, '日');
+        assert_eq!(t.screen.grid.cell(0, 4).unwrap().character, '本');
+        assert_eq!(t.screen.grid.cell(0, 6).unwrap().character, '語');
+        // 4th wraps to next row at the left margin (col idx 2).
+        assert_eq!(t.screen.grid.cell(1, 2).unwrap().character, '中');
+    }
+
+    /// Full observable state of a terminal's primary grid: per-cell `(char, flags, style)`,
+    /// the per-row grapheme sidecars, then `(cursor_row, cursor_col, pending_wrap, pending_zwj)`.
+    type GridSnapshot = (
+        Vec<(char, CellFlags, u16)>,
+        Vec<Vec<(u16, Box<[char]>)>>,
+        usize,
+        usize,
+        bool,
+        bool,
+    );
+
+    /// Full observable state of a terminal's primary grid: every cell's character + flags +
+    /// style, the grapheme sidecars, and the cursor/wrap state. Two terminals fed equivalent
+    /// input must have identical snapshots.
+    fn grid_snapshot(t: &Terminal) -> GridSnapshot {
+        let rows = t.screen.grid.rows();
+        let cols = t.screen.grid.cols();
+        let mut cells = Vec::with_capacity(rows * cols);
+        let mut sidecars = Vec::with_capacity(rows);
+        for r in 0..rows {
+            for c in 0..cols {
+                let cell = t.screen.grid.cell(r, c).unwrap();
+                cells.push((cell.character, cell.flags, cell.style_id));
+            }
+            let mut g = t.screen.grid.row(r).unwrap().graphemes.clone();
+            g.sort_by_key(|(col, _)| *col);
+            sidecars.push(g);
+        }
+        (cells, sidecars, t.cursor.row, t.cursor.col, t.pending_wrap, t.pending_zwj)
+    }
+
+    /// The bulk run-writer must be byte-identical to the per-char path for any valid string,
+    /// at any grid width, regardless of how many runs the string is split into.
+    #[test]
+    fn bulk_str_matches_per_char_path_exhaustive() {
+        // A palette spanning every relevant class: ASCII, width-1 non-ASCII (Greek/Cyrillic/
+        // Arabic), width-2 CJK/emoji, skin-tone modifier, ZWJ, combining marks, VS16, ZWSP.
+        let palette: &[char] = &[
+            'a', 'Z', ' ', 'ω', 'Ω', 'П', 'и', 'ا', 'ل', // narrow
+            '你', '好', '日', '🚀', '🎉', '🦀', '👨', '👩', '👍', // wide
+            '\u{1F3FD}', // skin tone (width-2 continuation)
+            '\u{200D}',  // ZWJ
+            '\u{0301}', '\u{0308}', // combining marks (width 0)
+            '\u{FE0F}',  // VS16 (width 0)
+            '\u{200B}',  // ZWSP (width 0, dropped — not an extender)
+            '☂',         // width-1 base that VS16 can follow
+        ];
+        // Exhaustively cover short strings (lengths 0..=3) plus assorted longer ones, across a
+        // spread of grid widths that put the wrap edge in different places.
+        let widths = [2usize, 3, 4, 5, 7, 8, 16, 80];
+        // Deterministic pseudo-random longer strings.
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut strings: Vec<String> = Vec::new();
+        // All length-1 and length-2 sequences over the palette.
+        for &a in palette {
+            strings.push(a.to_string());
+            for &b in palette {
+                strings.push([a, b].iter().collect());
+            }
+        }
+        // A batch of longer random strings (length 3..=40).
+        for _ in 0..2000 {
+            let len = 3 + (next() as usize % 38);
+            let s: String = (0..len).map(|_| palette[next() as usize % palette.len()]).collect();
+            strings.push(s);
+        }
+
+        for &cols in &widths {
+            for s in &strings {
+                // Only feed valid `>= 0x80`-or-ASCII text; `put_simple_str` is called on
+                // already-decoded valid UTF-8, so any `&str` is a legitimate input.
+                let mut a = Terminal::new(6, cols);
+                a.put_str_per_char(s);
+                let mut b = Terminal::new(6, cols);
+                b.put_str_bulk(s);
+                assert_eq!(
+                    grid_snapshot(&a),
+                    grid_snapshot(&b),
+                    "mismatch at cols={cols} for {s:?} (chars {:04X?})",
+                    s.chars().map(|c| c as u32).collect::<Vec<_>>()
+                );
+            }
         }
     }
 

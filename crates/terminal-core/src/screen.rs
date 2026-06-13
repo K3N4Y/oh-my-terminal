@@ -121,6 +121,72 @@ impl Screen {
         }
     }
 
+    /// Bulk-write a contiguous run of `count` simple grapheme-cluster-free chars of uniform
+    /// `width` (1 or 2) into `[col, col + count * width)` on `row`, all with `style_id`. The
+    /// char-based counterpart of [`Screen::set_ascii_cells`] for the multibyte fast path: it
+    /// resolves the row once, marks it dirty once, and only touches the style table for cells
+    /// whose style actually changes. For width-2 chars each char becomes a `WIDE` head cell
+    /// plus a `WIDE_SPACER_TAIL` cell.
+    ///
+    /// The caller guarantees: `chars` yields exactly `count` chars, each of the given `width`;
+    /// none is a grapheme-cluster continuation; the full range fits the row; and any wide-cell
+    /// pair straddling the range boundaries has been cleared beforehand (the interior is fully
+    /// overwritten, so only the two edges could orphan a wide head/tail).
+    pub fn set_run_cells(
+        &mut self,
+        row: usize,
+        col: usize,
+        chars: impl Iterator<Item = char>,
+        width: usize,
+        count: usize,
+        style_id: u16,
+    ) {
+        let Some(r) = self.grid.row_mut(row) else {
+            return;
+        };
+        let span = count * width;
+        // One predictable branch per run: only rows that actually hold clusters pay for the
+        // sidecar cleanup; the cells' HAS_GRAPHEME flags are overwritten below regardless.
+        if !r.graphemes.is_empty() {
+            r.remove_cluster_continuations_in(col, col + span);
+        }
+        let mut style_changed = false;
+        let mut k = col;
+        let (head_flags, tail_flags) = if width == 2 {
+            (CellFlags::WIDE, CellFlags::WIDE_SPACER_TAIL)
+        } else {
+            (CellFlags::empty(), CellFlags::empty())
+        };
+        for c in chars {
+            let cell = &mut r.cells[k];
+            cell.character = c;
+            cell.flags = head_flags;
+            let old_id = cell.style_id;
+            if old_id != style_id {
+                self.styles.release(old_id);
+                self.styles.use_(style_id);
+                cell.style_id = style_id;
+                style_changed = true;
+            }
+            if width == 2 {
+                let tail = &mut r.cells[k + 1];
+                tail.character = ' ';
+                tail.flags = tail_flags;
+                let old_id = tail.style_id;
+                if old_id != style_id {
+                    self.styles.release(old_id);
+                    self.styles.use_(style_id);
+                    tail.style_id = style_id;
+                    style_changed = true;
+                }
+            }
+            k += width;
+        }
+        if style_changed {
+            r.styled = true;
+        }
+    }
+
     /// Write Cell::default() to all cells in the given range, releasing old style refs.
     /// Uses Row.styled for fast-path on rows that never had non-zero styles.
     pub fn erase_range(
