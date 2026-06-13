@@ -122,9 +122,6 @@ pub fn build_search_bar(
     let capacity = (bar.width / cell_w).saturating_sub(2) as usize;
     let label = fit_bar_text(&text, capacity);
 
-    let (atlas_w, atlas_h) = fonts.atlas_size();
-    let atlas_w = atlas_w as f32;
-    let atlas_h = atlas_h as f32;
     let cell_top = bar.y as f32 + (bar.height as f32 - metrics.cell_height) * 0.5;
 
     let mut glyphs = Vec::new();
@@ -141,11 +138,9 @@ pub fn build_search_bar(
                     cell_top + metrics.baseline - glyph.top as f32,
                 ],
                 size: [atlas.width as f32, atlas.height as f32],
-                uv_min: [atlas.x as f32 / atlas_w, atlas.y as f32 / atlas_h],
-                uv_max: [
-                    (atlas.x + atlas.width) as f32 / atlas_w,
-                    (atlas.y + atlas.height) as f32 / atlas_h,
-                ],
+                // Absolute atlas pixels; the shader normalizes by atlas size.
+                atlas_min: [atlas.x as f32, atlas.y as f32],
+                atlas_max: [(atlas.x + atlas.width) as f32, (atlas.y + atlas.height) as f32],
                 color: palette.foreground,
             });
         }

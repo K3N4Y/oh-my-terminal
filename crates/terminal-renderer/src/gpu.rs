@@ -41,8 +41,17 @@ const INDICES: [u16; 6] = [0, 2, 1, 1, 2, 3];
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct Uniforms {
     screen_size: [f32; 2],
-    _padding: [f32; 2],
+    /// Current font-atlas dimensions in pixels. The glyph shader divides the
+    /// per-instance absolute atlas coordinates by this; updating it (in
+    /// [`Renderer::resize_atlas`]) is the *only* GPU-side change needed when the
+    /// atlas grows. Conveniently also keeps the 16-byte alignment the previous
+    /// explicit padding provided.
+    atlas_size: [f32; 2],
 }
+
+/// The initial square atlas size, matching `terminal_font`'s default. The atlas
+/// grows from here on demand; [`Renderer::resize_atlas`] tracks the live size.
+const INITIAL_ATLAS_SIZE: u32 = 1024;
 
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
@@ -63,6 +72,12 @@ pub struct Renderer {
     uniform_bind_group: wgpu::BindGroup,
     atlas_texture: wgpu::Texture,
     atlas_bind_group: wgpu::BindGroup,
+    // Retained so the atlas texture + bind group can be rebuilt on a grow.
+    atlas_bind_group_layout: wgpu::BindGroupLayout,
+    atlas_sampler: wgpu::Sampler,
+    /// Live atlas dimension (square). Mirrors `terminal_font`'s atlas size and
+    /// feeds both the texture extent and the `atlas_size` uniform.
+    atlas_size: u32,
     panel_chrome_instance_capacity: usize,
     bg_instance_capacity: usize,
     glyph_instance_capacity: usize,
@@ -158,9 +173,10 @@ impl Renderer {
             mapped_at_creation: false,
         });
 
+        let atlas_size = INITIAL_ATLAS_SIZE;
         let uniforms = Uniforms {
             screen_size: [size.width as f32, size.height as f32],
-            _padding: [0.0; 2],
+            atlas_size: [atlas_size as f32, atlas_size as f32],
         };
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("uniform_buffer"),
@@ -195,8 +211,8 @@ impl Renderer {
         let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("atlas_texture"),
             size: wgpu::Extent3d {
-                width: 1024,
-                height: 1024,
+                width: atlas_size,
+                height: atlas_size,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -452,6 +468,9 @@ impl Renderer {
             uniform_bind_group,
             atlas_texture,
             atlas_bind_group,
+            atlas_bind_group_layout,
+            atlas_sampler,
+            atlas_size,
             panel_chrome_instance_capacity: initial_capacity,
             bg_instance_capacity: initial_capacity,
             glyph_instance_capacity: initial_capacity,
@@ -469,7 +488,8 @@ impl Renderer {
 
         let uniforms = Uniforms {
             screen_size: [size.width as f32, size.height as f32],
-            _padding: [0.0; 2],
+            // Preserve the live atlas size; a window resize must not clobber it.
+            atlas_size: [self.atlas_size as f32, self.atlas_size as f32],
         };
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
@@ -479,6 +499,7 @@ impl Renderer {
         if data.is_empty() {
             return;
         }
+        let size = self.atlas_size;
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.atlas_texture,
@@ -489,15 +510,79 @@ impl Renderer {
             data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(1024),
-                rows_per_image: Some(1024),
+                bytes_per_row: Some(size),
+                rows_per_image: Some(size),
             },
             wgpu::Extent3d {
-                width: 1024,
-                height: 1024,
+                width: size,
+                height: size,
                 depth_or_array_layers: 1,
             },
         );
+    }
+
+    /// Grow the GPU atlas texture to a new square `size` and upload the full
+    /// `pixels` buffer (`size * size` R8 bytes).
+    ///
+    /// Called when [`terminal_font::FontSystem::take_atlas_resized`] reports a
+    /// grow. A larger texture cannot be resized in place, so we allocate a fresh
+    /// one and rebuild the atlas bind group to point at it; the glyph pipeline
+    /// references the bind group each frame, so the new texture is picked up
+    /// immediately. The `atlas_size` uniform is updated in lockstep so the shader
+    /// normalizes against the new dimensions — together with the unchanged
+    /// per-glyph pixel coordinates, this is the entire GPU-side cost of a grow.
+    ///
+    /// A full re-upload (rather than incremental regions) is required because the
+    /// new texture starts empty; the caller passes `FontSystem::atlas_pixels()`.
+    pub fn resize_atlas(&mut self, size: u32, pixels: &[u8]) {
+        if size == self.atlas_size {
+            // No actual size change; fall back to a plain full upload so callers
+            // can route any "resized" signal here unconditionally.
+            self.upload_atlas(pixels);
+            return;
+        }
+
+        self.atlas_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("atlas_texture"),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let atlas_view = self
+            .atlas_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.atlas_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("atlas_bind_group"),
+            layout: &self.atlas_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
+                },
+            ],
+        });
+
+        self.atlas_size = size;
+        let uniforms = Uniforms {
+            screen_size: [self.size.width as f32, self.size.height as f32],
+            atlas_size: [size as f32, size as f32],
+        };
+        self.queue
+            .write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
+
+        self.upload_atlas(pixels);
     }
 
     pub fn upload_atlas_regions(&mut self, regions: &[DirtyAtlasRegion]) {

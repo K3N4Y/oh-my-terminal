@@ -1,5 +1,10 @@
 struct Uniforms {
     screen_size: vec2<f32>,
+    // Current font-atlas dimensions in pixels. Glyph instances carry absolute
+    // atlas pixel coordinates; dividing by this here (rather than baking
+    // normalized UVs into each instance) keeps cached glyph coords valid when the
+    // atlas grows — only this uniform changes on a resize.
+    atlas_size: vec2<f32>,
 };
 
 @group(0) @binding(0)
@@ -116,8 +121,8 @@ fn vs_glyph(
     @location(0) vertex_pos: vec2<f32>,
     @location(1) instance_pos: vec2<f32>,
     @location(2) instance_size: vec2<f32>,
-    @location(3) uv_min: vec2<f32>,
-    @location(4) uv_max: vec2<f32>,
+    @location(3) atlas_min: vec2<f32>,
+    @location(4) atlas_max: vec2<f32>,
     @location(5) instance_color: vec4<f32>,
 ) -> VsGlyphOut {
     let world_pos = instance_pos + vertex_pos * instance_size;
@@ -127,7 +132,10 @@ fn vs_glyph(
         0.0,
         1.0,
     );
-    let uv = uv_min + vertex_pos * (uv_max - uv_min);
+    // atlas_min/atlas_max are absolute pixels; normalize against the live atlas
+    // size so the sample stays correct after the atlas grows.
+    let atlas_pixel = atlas_min + vertex_pos * (atlas_max - atlas_min);
+    let uv = atlas_pixel / uniforms.atlas_size;
     return VsGlyphOut(clip, uv, instance_color);
 }
 

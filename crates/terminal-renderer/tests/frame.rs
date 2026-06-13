@@ -1,7 +1,7 @@
 use terminal_core::{Attributes, Terminal};
 use terminal_font::FontSystem;
 use terminal_renderer::palette::TerminalPalette;
-use terminal_renderer::{FrameBuilder, PanelChromeInstance, PreparedFrame};
+use terminal_renderer::{FrameBuilder, GlyphInstance, PanelChromeInstance, PreparedFrame};
 
 #[test]
 fn full_frame_counts() {
@@ -250,9 +250,64 @@ fn dirty_frame_updates_visible_grid_row_when_viewport_is_scrolled() {
 }
 
 #[test]
+fn glyph_instance_carries_absolute_atlas_pixel_coordinates() {
+    // The growable atlas relies on glyph instances storing *absolute* atlas
+    // pixels (normalized in the shader against the live atlas size), not
+    // pre-divided UVs. Assert the emitted rect matches the rasterizer's pixel
+    // coordinates exactly, with no division by the atlas size.
+    let mut terminal = Terminal::new(1, 1);
+    terminal.process(b"X");
+
+    let mut fonts = FontSystem::load_default("monospace", 14.0).unwrap();
+    // The expected pixel rect comes straight from the atlas entry.
+    let glyph = fonts.rasterize('X').unwrap();
+    let atlas = glyph.atlas;
+    let (atlas_w, atlas_h) = fonts.atlas_size();
+
+    let palette = TerminalPalette::nord();
+    let mut builder = FrameBuilder::new(palette);
+    let frame = builder.prepare_full_with_cursor(&terminal, &mut fonts, false, None);
+
+    assert_eq!(frame.glyphs.len(), 1);
+    let g = frame.glyphs[0];
+    assert_eq!(g.atlas_min, [atlas.x as f32, atlas.y as f32]);
+    assert_eq!(
+        g.atlas_max,
+        [(atlas.x + atlas.width) as f32, (atlas.y + atlas.height) as f32]
+    );
+    // Sanity: the coordinates are in pixel space (>1 for any real glyph), not the
+    // 0..1 range a normalized UV would occupy in a 1024-wide atlas.
+    assert!(g.atlas_max[0] > 1.0 && g.atlas_max[1] > 1.0);
+    assert!(atlas_w >= 1024 && atlas_h >= 1024);
+}
+
+#[test]
 fn prepared_frame_defaults_with_empty_panel_chrome() {
     let frame = PreparedFrame::default();
     assert!(frame.panel_chrome.is_empty());
+}
+
+#[test]
+fn glyph_instance_is_pod_layout_safe() {
+    // The glyph vertex attributes in gpu.rs (locations 1..=5) hardcode these
+    // offsets/stride; lock them so a field reorder cannot silently corrupt the
+    // instance stream. 48 bytes = 2+2+2+2 f32 vecs + one f32x4 color.
+    let instance = GlyphInstance {
+        position: [1.0, 2.0],
+        size: [3.0, 4.0],
+        atlas_min: [5.0, 6.0],
+        atlas_max: [7.0, 8.0],
+        color: [0.1, 0.2, 0.3, 0.4],
+    };
+
+    let bytes = bytemuck::bytes_of(&instance);
+    assert_eq!(bytes.len(), std::mem::size_of::<GlyphInstance>());
+    assert_eq!(std::mem::size_of::<GlyphInstance>(), 48);
+    assert_eq!(std::mem::offset_of!(GlyphInstance, position), 0);
+    assert_eq!(std::mem::offset_of!(GlyphInstance, size), 8);
+    assert_eq!(std::mem::offset_of!(GlyphInstance, atlas_min), 16);
+    assert_eq!(std::mem::offset_of!(GlyphInstance, atlas_max), 24);
+    assert_eq!(std::mem::offset_of!(GlyphInstance, color), 32);
 }
 
 #[test]

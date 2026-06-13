@@ -1,6 +1,6 @@
 mod atlas;
 
-pub use atlas::{AtlasAllocator, AtlasEntry};
+pub use atlas::{AtlasAllocator, AtlasEntry, AtlasFull};
 
 use std::collections::HashMap;
 use swash::FontRef;
@@ -13,6 +13,16 @@ use swash::zeno::Format;
 /// (`fontdb::Database::load_system_fonts`) walks every font directory on disk and is
 /// the main startup cost, so the embedded path keeps the default launch fast.
 pub const EMBEDDED_FONT_FAMILY: &str = "JetBrains Mono";
+
+/// Hard ceiling for atlas growth, in pixels per side. The atlas starts at
+/// 1024×1024 and doubles (→2048→4096→8192) whenever a glyph cannot be packed;
+/// once a side would exceed this it stops growing and the renderer falls back
+/// to the replacement glyph instead. 8192 matches `wgpu::Limits::default()`'s
+/// `max_texture_dimension_2d`, the most conservative widely-supported texture
+/// limit, so the grown atlas always fits in a single GPU texture. A caller that
+/// has queried a larger device limit can raise it via
+/// [`FontSystem::load_default_with_atlas_bounds`].
+pub const MAX_ATLAS_SIZE: u32 = 8192;
 
 const EMBEDDED_REGULAR: &[u8] = include_bytes!("../fonts/JetBrainsMono-Regular.ttf");
 const EMBEDDED_BOLD: &[u8] = include_bytes!("../fonts/JetBrainsMono-Bold.ttf");
@@ -91,7 +101,15 @@ pub struct FontSystem {
     atlas: AtlasAllocator,
     atlas_width: u32,
     atlas_height: u32,
+    /// Upper bound for atlas growth (per side). Defaults to [`MAX_ATLAS_SIZE`].
+    atlas_max_size: u32,
     atlas_dirty: bool,
+    /// Set when [`Self::grow_atlas`] enlarged the atlas. Signals the renderer
+    /// that the GPU texture must be recreated at the new size and the whole
+    /// atlas re-uploaded (the incremental dirty regions alone are not enough,
+    /// since the freshly allocated texture starts empty). Mirrors Ghostty's
+    /// `resized` atomic counter.
+    atlas_resized: bool,
     dirty_regions: Vec<DirtyAtlasRegion>,
     replacement_key: GlyphCacheKey,
 }
@@ -107,6 +125,26 @@ impl FontSystem {
         atlas_width: u32,
         atlas_height: u32,
     ) -> Result<Self, FontError> {
+        Self::load_default_with_atlas_bounds(
+            family,
+            pixel_size,
+            atlas_width,
+            atlas_height,
+            MAX_ATLAS_SIZE,
+        )
+    }
+
+    /// Like [`Self::load_default_with_atlas_size`] but with an explicit growth
+    /// ceiling. The atlas doubles on demand up to `atlas_max_size` per side; a
+    /// caller that has queried its GPU's `max_texture_dimension_2d` can pass it
+    /// here. Passing the initial size as the max disables growth entirely.
+    pub fn load_default_with_atlas_bounds(
+        family: &str,
+        pixel_size: f32,
+        atlas_width: u32,
+        atlas_height: u32,
+        atlas_max_size: u32,
+    ) -> Result<Self, FontError> {
         // Embedded fast path: the default family, an empty family, or the generic
         // "monospace" alias all load from the bundled bytes, avoiding the system font scan
         // that dominates startup. fontdb does not resolve the generic "monospace" alias
@@ -121,7 +159,7 @@ impl FontSystem {
         } else {
             Self::system_faces(family)?
         };
-        Self::from_faces(faces, pixel_size, atlas_width, atlas_height)
+        Self::from_faces(faces, pixel_size, atlas_width, atlas_height, atlas_max_size)
     }
 
     /// Build the four faces (normal, bold, italic, bold-italic) from the embedded
@@ -211,6 +249,7 @@ impl FontSystem {
         pixel_size: f32,
         atlas_width: u32,
         atlas_height: u32,
+        atlas_max_size: u32,
     ) -> Result<Self, FontError> {
         let normal_face = &faces[0];
         let font_ref = FontRef::from_index(&normal_face.data, normal_face.index)
@@ -283,7 +322,9 @@ impl FontSystem {
             atlas: AtlasAllocator::new(atlas_width, atlas_height),
             atlas_width,
             atlas_height,
+            atlas_max_size: atlas_max_size.max(atlas_width).max(atlas_height),
             atlas_dirty: false,
+            atlas_resized: false,
             dirty_regions: Vec::new(),
             replacement_key,
         };
@@ -307,6 +348,18 @@ impl FontSystem {
         // a caller has not migrated to `take_atlas_dirty_regions` yet.
         self.dirty_regions.clear();
         dirty
+    }
+
+    /// Consume and return the "atlas was resized" flag. When `true`, the renderer
+    /// must recreate the GPU texture at the current [`Self::atlas_size`] and
+    /// re-upload the full atlas via [`Self::atlas_pixels`] — the retained dirty
+    /// regions describe only the newly added glyphs, which is insufficient for a
+    /// freshly allocated (empty) texture. Because glyph pixel coordinates are
+    /// absolute and unchanged across a grow, no glyph re-rasterization is needed.
+    pub fn take_atlas_resized(&mut self) -> bool {
+        let resized = self.atlas_resized;
+        self.atlas_resized = false;
+        resized
     }
 
     pub fn take_atlas_dirty_regions(&mut self) -> Vec<DirtyAtlasRegion> {
@@ -415,10 +468,7 @@ impl FontSystem {
         let left = image.placement.left;
         let top = image.placement.top;
 
-        let atlas = self
-            .atlas
-            .allocate(width, height)
-            .ok_or(FontError::AtlasFull)?;
+        let atlas = self.allocate_or_grow(width, height)?;
 
         let alpha = image.data;
         let cached = CachedGlyph {
@@ -444,6 +494,49 @@ impl FontSystem {
             top,
             alpha,
         })
+    }
+
+    /// Pack a glyph rectangle, growing the atlas if it does not fit.
+    ///
+    /// The shelf packer returns `None` when no live shelf has room; rather than
+    /// give up (the old behavior, which dropped glyphs once 1024×1024 filled) we
+    /// double the atlas and retry. Doubling adds a full-width band at the bottom
+    /// plus extra width on every existing shelf, so a glyph that is no taller
+    /// than the *current* size is guaranteed to fit after at most a few grows.
+    /// Growth stops at `atlas_max_size`; once there, [`AtlasFull`] surfaces as
+    /// [`FontError::AtlasFull`] and the caller substitutes the replacement glyph.
+    fn allocate_or_grow(&mut self, width: u32, height: u32) -> Result<AtlasEntry, FontError> {
+        loop {
+            if let Some(entry) = self.atlas.allocate(width, height) {
+                return Ok(entry);
+            }
+            // A glyph taller/wider than the *maxed-out* atlas can never fit; bail
+            // immediately so we fall back to the replacement glyph instead of
+            // looping. (At realistic font sizes this never triggers.)
+            self.grow_atlas().map_err(|AtlasFull| FontError::AtlasFull)?;
+        }
+    }
+
+    /// Double the atlas dimensions and mark it for full GPU re-upload.
+    ///
+    /// Cached glyph coordinates are deliberately left untouched: they are
+    /// absolute pixel offsets that stay valid after a grow (the renderer divides
+    /// by the live atlas size in the shader). Only `atlas_resized` is raised so
+    /// the renderer recreates the texture and re-uploads every cached glyph via
+    /// [`Self::atlas_pixels`]. Returns [`AtlasFull`] (without mutating) once the
+    /// ceiling is reached.
+    fn grow_atlas(&mut self) -> Result<(), AtlasFull> {
+        let (new_width, new_height) = self.atlas.grow(self.atlas_max_size)?;
+        self.atlas_width = new_width;
+        self.atlas_height = new_height;
+        // The new texture starts empty, so the whole atlas — not just the
+        // pending dirty regions — must be re-sent. Flag the resize; the dirty
+        // regions are now redundant for this frame, but a full re-upload (keyed
+        // off `take_atlas_resized`) covers them, so we leave them in place to
+        // keep `take_atlas_dirty_regions` callers correct if they ignore resize.
+        self.atlas_resized = true;
+        self.atlas_dirty = true;
+        Ok(())
     }
 
     fn cache_and_return_replacement(

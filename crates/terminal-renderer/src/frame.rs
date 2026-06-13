@@ -30,8 +30,16 @@ pub struct PanelChromeInstance {
 pub struct GlyphInstance {
     pub position: [f32; 2],
     pub size: [f32; 2],
-    pub uv_min: [f32; 2],
-    pub uv_max: [f32; 2],
+    /// Top-left of the glyph in the atlas, in **absolute pixels** (not normalized
+    /// UVs). The shader divides by the `atlas_size` uniform to obtain the sample
+    /// coordinate. Storing pixels — instead of `pixel / atlas_size` — is what lets
+    /// the atlas grow without touching cached glyphs: a grow only changes the
+    /// uniform, leaving every glyph's pixel rect valid (see `terminal_font`'s
+    /// growable atlas). With normalized UVs, doubling the atlas would halve every
+    /// cached UV and require re-uploading the whole instance stream.
+    pub atlas_min: [f32; 2],
+    /// Bottom-right of the glyph in the atlas, in absolute pixels.
+    pub atlas_max: [f32; 2],
     pub color: [f32; 4],
 }
 
@@ -226,9 +234,6 @@ impl FrameBuilder {
         let baseline = metrics.baseline;
 
         let default_bg = self.resolve_color(&Color::Default, false);
-        let (atlas_w, atlas_h) = fonts.atlas_size();
-        let atlas_w = atlas_w as f32;
-        let atlas_h = atlas_h as f32;
 
         let underline_height = (cell_h * 0.1).max(1.0);
 
@@ -255,8 +260,6 @@ impl FrameBuilder {
                     cell_h,
                     baseline,
                     default_bg,
-                    atlas_w,
-                    atlas_h,
                     underline_height,
                 );
             }
@@ -276,8 +279,6 @@ impl FrameBuilder {
                         cell_h,
                         baseline,
                         default_bg,
-                        atlas_w,
-                        atlas_h,
                         underline_height,
                     );
                 }
@@ -441,8 +442,6 @@ impl FrameBuilder {
         cell_h: f32,
         baseline: f32,
         default_bg: [f32; 4],
-        atlas_w: f32,
-        atlas_h: f32,
         underline_height: f32,
     ) {
         self.row_backgrounds.clear();
@@ -458,8 +457,6 @@ impl FrameBuilder {
             cell_h,
             baseline,
             default_bg,
-            atlas_w,
-            atlas_h,
             underline_height,
         );
 
@@ -481,8 +478,6 @@ impl FrameBuilder {
         cell_h: f32,
         baseline: f32,
         default_bg: [f32; 4],
-        atlas_w: f32,
-        atlas_h: f32,
         underline_height: f32,
     ) {
         let grid = terminal.grid();
@@ -535,14 +530,13 @@ impl FrameBuilder {
                     let w = atlas.width as f32;
                     let h = atlas.height as f32;
 
+                    // Absolute atlas pixel coordinates; the shader divides by the
+                    // (possibly grown) atlas size. See `GlyphInstance::atlas_min`.
                     self.row_glyphs.push(GlyphInstance {
                         position: [x, y],
                         size: [w, h],
-                        uv_min: [atlas.x as f32 / atlas_w, atlas.y as f32 / atlas_h],
-                        uv_max: [
-                            (atlas.x + atlas.width) as f32 / atlas_w,
-                            (atlas.y + atlas.height) as f32 / atlas_h,
-                        ],
+                        atlas_min: [atlas.x as f32, atlas.y as f32],
+                        atlas_max: [(atlas.x + atlas.width) as f32, (atlas.y + atlas.height) as f32],
                         color: fg_color,
                     });
                 }

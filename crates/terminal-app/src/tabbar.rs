@@ -92,9 +92,6 @@ pub fn build_tab_bar(
     });
 
     let segments = tab_segments(bar.width, tabs.len());
-    let (atlas_w, atlas_h) = fonts.atlas_size();
-    let atlas_w = atlas_w as f32;
-    let atlas_h = atlas_h as f32;
 
     // Baseline so glyphs sit vertically centered within the bar.
     let cell_top = bar.y as f32 + (bar.height as f32 - metrics.cell_height) * 0.5;
@@ -136,11 +133,9 @@ pub fn build_tab_bar(
                 glyphs.push(GlyphInstance {
                     position: [x, y],
                     size: [atlas.width as f32, atlas.height as f32],
-                    uv_min: [atlas.x as f32 / atlas_w, atlas.y as f32 / atlas_h],
-                    uv_max: [
-                        (atlas.x + atlas.width) as f32 / atlas_w,
-                        (atlas.y + atlas.height) as f32 / atlas_h,
-                    ],
+                    // Absolute atlas pixels; the shader normalizes by atlas size.
+                    atlas_min: [atlas.x as f32, atlas.y as f32],
+                    atlas_max: [(atlas.x + atlas.width) as f32, (atlas.y + atlas.height) as f32],
                     color,
                 });
             }

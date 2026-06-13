@@ -1530,9 +1530,23 @@ impl ApplicationHandler for App {
                     combined.overlay_glyphs.extend(glyphs);
                 }
 
-                let atlas_regions = fonts.take_atlas_dirty_regions();
-                if !atlas_regions.is_empty() {
-                    renderer.upload_atlas_regions(&atlas_regions);
+                // A grow recreates the GPU texture, so the incremental dirty
+                // regions are not enough (the new texture starts empty): take the
+                // resize flag first and, when set, re-upload the whole atlas at the
+                // new size. Glyph pixel coordinates are unchanged across a grow, so
+                // only the texture + atlas_size uniform need updating.
+                if fonts.take_atlas_resized() {
+                    let (atlas_w, _atlas_h) = fonts.atlas_size();
+                    let pixels = fonts.atlas_pixels();
+                    renderer.resize_atlas(atlas_w, &pixels);
+                    // The full upload supersedes any pending regions; clear them so
+                    // they are not re-applied (harmlessly) on top.
+                    let _ = fonts.take_atlas_dirty_regions();
+                } else {
+                    let atlas_regions = fonts.take_atlas_dirty_regions();
+                    if !atlas_regions.is_empty() {
+                        renderer.upload_atlas_regions(&atlas_regions);
+                    }
                 }
 
                 match renderer.render(&combined) {
