@@ -1,3 +1,9 @@
 /target/
 *.profraw
 .worktrees/
+
+notes/
+
+# Claude Code local/personal settings (keep shared .claude/settings.json committable)
+.claude/settings.local.json
+.claude/worktrees/

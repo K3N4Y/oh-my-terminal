@@ -1,0 +1,44 @@
+name: Release
+
+# Publishes a GitHub Release with a prebuilt Linux binary whenever a version
+# tag is pushed, e.g.:
+#   git tag v0.1.0 && git push origin v0.1.0
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # required to create the Release and upload assets
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN_NAME: terminal-app # cargo package / binary name
+  DIST_NAME: oh-my-terminal # user-facing name inside the tarball
+
+jobs:
+  release:
+    name: Build & publish (x86_64 Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo build --release
+        run: cargo build --release -p "$BIN_NAME"
+      - name: Package tarball
+        run: |
+          mkdir -p dist
+          install -m 0755 "target/release/$BIN_NAME" "dist/$DIST_NAME"
+          cp README.md dist/
+          tar -C dist -czf "${DIST_NAME}-${GITHUB_REF_NAME}-x86_64-linux.tar.gz" "$DIST_NAME" README.md
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.DIST_NAME }}-${{ github.ref_name }}-x86_64-linux.tar.gz
+          generate_release_notes: true

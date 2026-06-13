@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit configuration — https://docs.coderabbit.ai/getting-started/configure-coderabbit
+language: en-US
+
+reviews:
+  # "chill" keeps reviews focused and low-noise; switch to "assertive" for
+  # more thorough (and more opinionated) feedback.
+  profile: chill
+  # Post a summary + walkthrough, but don't block merges via review state.
+  request_changes_workflow: false
+  high_level_summary: true
+  review_status: true
+  poem: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+  # Project-specific guidance so reviews understand this is a hot-path-sensitive
+  # terminal emulator, not a typical CRUD app.
+  path_instructions:
+    - path: "crates/**/*.rs"
+      instructions: >
+        This is a performance-sensitive, GPU-rendered terminal emulator.
+        In hot paths (VT parser, grid/scrollback, frame builder, font atlas)
+        flag unnecessary allocations, clones, and per-character work; prefer
+        zero-copy, bulk/run-based, and SWAR/SIMD-friendly patterns. Keep
+        `unsafe` minimal and justified. Don't suggest adding heavy dependencies.
+
+chat:
+  auto_reply: true

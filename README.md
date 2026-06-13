@@ -1,5 +1,8 @@
 # Oh My Terminal
 
+<!-- Replace OWNER below with your GitHub username/org once the repo is pushed. -->
+[![CI](https://github.com/OWNER/oh-my-terminal/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/oh-my-terminal/actions/workflows/ci.yml)
+
 A native, GPU-rendered Linux terminal emulator written in Rust.
 
 ## Prerequisites
