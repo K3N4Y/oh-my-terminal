@@ -9,6 +9,7 @@ rust-version.workspace = true
 bitflags = "2.13.0"
 memchr = "2"
 thiserror = "2.0.18"
+unicode-normalization = "0.1"
 unicode-width = "0.2"
 
 [dev-dependencies]

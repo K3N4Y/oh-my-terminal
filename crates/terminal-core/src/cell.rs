@@ -25,6 +25,10 @@ bitflags::bitflags! {
         const WIDE = 1 << 0;
         const WIDE_SPACER_HEAD = 1 << 1;
         const WIDE_SPACER_TAIL = 1 << 2;
+        /// The cell holds a multi-codepoint grapheme cluster. The base (or NFC-composed)
+        /// codepoint stays in [`Cell::character`]; the continuation codepoints live in the
+        /// owning row's grapheme sidecar (`Row::graphemes`), keyed by this cell's column.
+        const HAS_GRAPHEME = 1 << 3;
     }
 }
 

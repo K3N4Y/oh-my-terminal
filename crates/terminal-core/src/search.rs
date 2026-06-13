@@ -10,6 +10,12 @@
 //! hover overlays use, so highlights stay anchored to their content while the viewport
 //! scrolls. Absolute rows shift only when the oldest scrollback is pruned; callers
 //! re-run the search when new output arrives, which covers that drift.
+//!
+//! Grapheme clusters: the flatten is 1:1 per cell, so only each cluster's
+//! *representative* codepoint (`Cell::character`, NFC-composed when possible) is
+//! matchable. Searching for `é` finds NFC-composed cells; searching for a full ZWJ
+//! emoji sequence will not match its single cell. Good enough for search v1 —
+//! selection/copy, which must round-trip, reads the full cluster instead.
 
 use crate::cell::CellFlags;
 use crate::screen::Screen;

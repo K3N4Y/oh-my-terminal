@@ -1,5 +1,9 @@
 use crate::cell::Cell;
 
+/// Grapheme-cluster sidecar entry: the continuation codepoints (everything after the
+/// base, which stays in `Cell::character`) of the cluster at a given column.
+pub type GraphemeEntry = (u16, Box<[char]>);
+
 pub struct Row {
     pub cells: Vec<Cell>,
     pub styled: bool,
@@ -7,6 +11,13 @@ pub struct Row {
     /// because text overflowed the right edge (autowrap), rather than ending with an
     /// explicit line break. Used by reflow to re-join logical lines on resize.
     pub wrapped: bool,
+    /// Continuation codepoints of multi-codepoint grapheme clusters on this row, keyed by
+    /// column (Ghostty's page-level grapheme map, adapted to rows). Empty — and unallocated —
+    /// for the overwhelmingly common case of a row with no clusters; entries are few, so a
+    /// linear scan beats any map. A cell has an entry here iff its flags contain
+    /// [`crate::cell::CellFlags::HAS_GRAPHEME`]; hot paths branch on that flag (or on
+    /// `graphemes.is_empty()` for row-wide ops) before touching this.
+    pub graphemes: Vec<GraphemeEntry>,
 }
 
 impl Row {
@@ -15,7 +26,54 @@ impl Row {
             cells: vec![Cell::default(); cols],
             styled: false,
             wrapped: false,
+            graphemes: Vec::new(),
         }
+    }
+
+    /// Continuation codepoints of the cluster whose base cell is at `col`, if any.
+    pub fn cluster_continuation(&self, col: usize) -> Option<&[char]> {
+        self.graphemes
+            .iter()
+            .find(|(c, _)| *c as usize == col)
+            .map(|(_, g)| &**g)
+    }
+
+    /// Set (replace or insert) the continuation codepoints for the cluster at `col`.
+    pub fn set_cluster_continuation(&mut self, col: usize, continuation: Box<[char]>) {
+        match self.graphemes.iter_mut().find(|(c, _)| *c as usize == col) {
+            Some(entry) => entry.1 = continuation,
+            None => self.graphemes.push((col as u16, continuation)),
+        }
+    }
+
+    /// Drop the sidecar entry for `col`, if present.
+    pub fn remove_cluster_continuation(&mut self, col: usize) {
+        self.graphemes.retain(|(c, _)| *c as usize != col);
+    }
+
+    /// Drop every sidecar entry whose column falls in `[start, end)`. Callers on hot
+    /// paths should guard with `!self.graphemes.is_empty()`.
+    pub fn remove_cluster_continuations_in(&mut self, start: usize, end: usize) {
+        self.graphemes
+            .retain(|(c, _)| !(start..end).contains(&(*c as usize)));
+    }
+
+    /// Clone this row at a new width: the first `copy_cols` cells are copied, the rest
+    /// (if any) are default-blank, and only sidecar entries within `copy_cols` survive.
+    pub fn clone_resized(&self, new_cols: usize, copy_cols: usize) -> Row {
+        let mut new_row = Row::new(new_cols);
+        new_row.cells[..copy_cols].clone_from_slice(&self.cells[..copy_cols]);
+        new_row.styled = self.styled;
+        new_row.wrapped = self.wrapped;
+        if !self.graphemes.is_empty() {
+            new_row.graphemes = self
+                .graphemes
+                .iter()
+                .filter(|(c, _)| (*c as usize) < copy_cols)
+                .cloned()
+                .collect();
+        }
+        new_row
     }
 }
 
@@ -150,11 +208,7 @@ impl Grid {
         let mut new_rows_vec = Vec::with_capacity(new_rows);
         for r in 0..copy_rows {
             let src = &self.rows[self.phys(r)];
-            let mut new_row = Row::new(new_cols);
-            new_row.cells[..copy_cols].clone_from_slice(&src.cells[..copy_cols]);
-            new_row.styled = src.styled;
-            new_row.wrapped = src.wrapped;
-            new_rows_vec.push(new_row);
+            new_rows_vec.push(src.clone_resized(new_cols, copy_cols));
         }
         for _ in copy_rows..new_rows {
             new_rows_vec.push(Row::new(new_cols));

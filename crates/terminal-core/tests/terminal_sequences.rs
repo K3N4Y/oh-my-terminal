@@ -1324,8 +1324,7 @@ fn focus_reporting_disabled_reports_2() {
     assert_eq!(terminal.take_responses(), b"\x1b[?1004;2$y");
 }
 
-// Unicode width and grapheme cluster gaps.
-// These tests are ignored because the implementation does not exist yet.
+// Unicode width and grapheme clusters.
 // See docs/superpowers/plans/2026-06-08-unicode-width-graphemes.md for the plan.
 
 #[test]
@@ -1374,7 +1373,6 @@ fn emoji_wide_character_occupies_two_cells() {
 }
 
 #[test]
-#[ignore = "combining marks like e + combining acute should merge into the base cell"]
 fn combining_mark_merges_with_base_character() {
     let mut terminal = Terminal::new(1, 4);
     // 'e' followed by combining acute accent U+0301 → should be é in one cell
@@ -1395,7 +1393,6 @@ fn zero_width_characters_do_not_advance_cursor() {
 }
 
 #[test]
-#[ignore = "grapheme clusters like 👨‍👩‍👧‍👦 should be treated as single unit and occupy width 2"]
 fn grapheme_cluster_treated_as_single_unit() {
     let mut terminal = Terminal::new(1, 8);
     // family emoji ZWJ sequence: man + ZWJ + woman + ZWJ + girl + ZWJ + boy
@@ -1415,6 +1412,218 @@ fn grapheme_cluster_treated_as_single_unit() {
             .contains(terminal_core::cell::CellFlags::WIDE_SPACER_TAIL)
     );
     assert_eq!(grid.cell(0, 2).unwrap().character, 'a');
+}
+
+#[test]
+fn combining_mark_with_no_previous_cell_is_dropped() {
+    // A mark with nothing to attach to (column 0 of a fresh screen) is discarded,
+    // like any other zero-width codepoint — no cell is invented for it.
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process("\u{0301}b".as_bytes());
+    let grid = terminal.grid();
+    assert_eq!(grid.cell(0, 0).unwrap().character, 'b');
+    assert!(grid.cell(0, 0).unwrap().flags.is_empty());
+}
+
+#[test]
+fn combining_mark_after_wide_char_merges_into_wide_base() {
+    // 中 occupies cols 0-1 (head + spacer tail). A mark must join the WIDE base cell,
+    // not the spacer, and must not change the occupied width.
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process("\u{4e2d}\u{0301}a".as_bytes());
+    let grid = terminal.grid();
+    let head = grid.cell(0, 0).unwrap();
+    assert_eq!(head.character, '\u{4e2d}');
+    assert!(head.flags.contains(CellFlags::WIDE));
+    assert!(head.flags.contains(CellFlags::HAS_GRAPHEME));
+    assert_eq!(
+        grid.row(0).unwrap().cluster_continuation(0),
+        Some(&['\u{0301}'][..])
+    );
+    assert!(
+        grid.cell(0, 1)
+            .unwrap()
+            .flags
+            .contains(CellFlags::WIDE_SPACER_TAIL)
+    );
+    assert_eq!(grid.cell(0, 2).unwrap().character, 'a');
+}
+
+#[test]
+fn combining_mark_with_pending_wrap_joins_last_column() {
+    // 'e' fills the last column and arms pending_wrap; the mark must merge into that
+    // cell (the cursor has not actually wrapped yet), not force a wrap.
+    let mut terminal = Terminal::new(2, 4);
+    terminal.process("abce\u{0301}X".as_bytes());
+    let grid = terminal.grid();
+    assert_eq!(grid.cell(0, 3).unwrap().character, '\u{00e9}'); // NFC-composed é
+    assert!(grid.cell(0, 3).unwrap().flags.is_empty()); // composed: no cluster left
+    assert_eq!(grid.cell(1, 0).unwrap().character, 'X'); // wrap happened after, as usual
+}
+
+#[test]
+fn wide_cluster_in_last_columns_keeps_pending_wrap() {
+    // 中 lands on cols 2-3 (the right edge) and arms pending_wrap; a mark joins its
+    // base, and the next printable still wraps to the next row.
+    let mut terminal = Terminal::new(2, 4);
+    terminal.process("ab\u{4e2d}\u{0301}z".as_bytes());
+    let grid = terminal.grid();
+    let head = grid.cell(0, 2).unwrap();
+    assert_eq!(head.character, '\u{4e2d}');
+    assert!(
+        head.flags
+            .contains(CellFlags::WIDE | CellFlags::HAS_GRAPHEME)
+    );
+    assert_eq!(grid.cell(1, 0).unwrap().character, 'z');
+}
+
+#[test]
+fn skin_tone_modifier_merges_with_emoji_base() {
+    // 👍 (width 2) + medium skin tone U+1F3FD: one WIDE cell holding the full cluster.
+    let mut terminal = Terminal::new(1, 6);
+    terminal.process("\u{1f44d}\u{1f3fd}a".as_bytes());
+    let grid = terminal.grid();
+    let head = grid.cell(0, 0).unwrap();
+    assert_eq!(head.character, '\u{1f44d}');
+    assert!(
+        head.flags
+            .contains(CellFlags::WIDE | CellFlags::HAS_GRAPHEME)
+    );
+    assert_eq!(
+        grid.row(0).unwrap().cluster_continuation(0),
+        Some(&['\u{1f3fd}'][..])
+    );
+    assert_eq!(grid.cell(0, 2).unwrap().character, 'a');
+}
+
+#[test]
+fn vs16_joins_cluster_without_widening() {
+    // ☂ (width 1) + VS16: the variation selector joins the cell's cluster but does NOT
+    // widen it to 2 columns — wcwidth-legacy behavior; apps using wcwidth keep their
+    // cursor math. (Widening on VS16 is mode-2027 territory.)
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process("\u{2602}\u{fe0f}x".as_bytes());
+    let grid = terminal.grid();
+    let cell = grid.cell(0, 0).unwrap();
+    assert_eq!(cell.character, '\u{2602}');
+    assert!(cell.flags.contains(CellFlags::HAS_GRAPHEME));
+    assert!(!cell.flags.contains(CellFlags::WIDE));
+    assert_eq!(
+        grid.row(0).unwrap().cluster_continuation(0),
+        Some(&['\u{fe0f}'][..])
+    );
+    assert_eq!(grid.cell(0, 1).unwrap().character, 'x');
+}
+
+#[test]
+fn regional_indicator_pair_stays_as_two_narrow_cells() {
+    // Documented limitation: regional-indicator pairs (flags) are NOT clustered; each RI
+    // keeps its own width-1 cell, per wcwidth-legacy semantics. Selection still copies
+    // both codepoints because both cells survive.
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process("\u{1f1ea}\u{1f1f8}".as_bytes()); // 🇪🇸
+    let grid = terminal.grid();
+    assert_eq!(grid.cell(0, 0).unwrap().character, '\u{1f1ea}');
+    assert_eq!(grid.cell(0, 1).unwrap().character, '\u{1f1f8}');
+    assert!(grid.cell(0, 0).unwrap().flags.is_empty());
+    assert!(grid.cell(0, 1).unwrap().flags.is_empty());
+}
+
+#[test]
+fn zwj_join_interrupted_by_escape_or_control_is_cancelled() {
+    // A CSI between the ZWJ and the next emoji cancels the pending join: 👩 starts its
+    // own cell instead of merging into 👨's cluster. (The ZWJ itself still joins 👨's
+    // cluster — it is zero-width and faithful to the byte stream — so only the *next*
+    // codepoint is affected by the cancellation.)
+    let mut terminal = Terminal::new(1, 8);
+    terminal.process("\u{1f468}\u{200d}\x1b[0m\u{1f469}".as_bytes());
+    let grid = terminal.grid();
+    assert_eq!(grid.cell(0, 0).unwrap().character, '\u{1f468}');
+    assert_eq!(
+        grid.row(0).unwrap().cluster_continuation(0),
+        Some(&['\u{200d}'][..]),
+        "the dangling ZWJ stays in the first cluster; 👩 must not join it"
+    );
+    assert_eq!(grid.cell(0, 2).unwrap().character, '\u{1f469}');
+    assert!(grid.cell(0, 2).unwrap().flags.contains(CellFlags::WIDE));
+
+    // Same with a C0 control (LF) in between: 👩 lands on the next row, un-joined.
+    let mut terminal = Terminal::new(2, 8);
+    terminal.process("\u{1f468}\u{200d}\n\r\u{1f469}".as_bytes());
+    let grid = terminal.grid();
+    assert_eq!(
+        grid.row(0).unwrap().cluster_continuation(0),
+        Some(&['\u{200d}'][..])
+    );
+    assert_eq!(grid.cell(1, 0).unwrap().character, '\u{1f469}');
+}
+
+#[test]
+fn overwriting_cluster_cell_clears_the_cluster() {
+    // x + U+0301 has no NFC composition, so it stays a stored cluster; overwriting the
+    // cell must drop the sidecar entry along with the flag.
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process("x\u{0301}".as_bytes());
+    assert!(
+        terminal
+            .grid()
+            .cell(0, 0)
+            .unwrap()
+            .flags
+            .contains(CellFlags::HAS_GRAPHEME)
+    );
+    terminal.process(b"\ry");
+    let grid = terminal.grid();
+    assert_eq!(grid.cell(0, 0).unwrap().character, 'y');
+    assert!(
+        !grid
+            .cell(0, 0)
+            .unwrap()
+            .flags
+            .contains(CellFlags::HAS_GRAPHEME)
+    );
+    assert!(grid.row(0).unwrap().graphemes.is_empty());
+}
+
+#[test]
+fn erase_line_clears_cluster_sidecar() {
+    let mut terminal = Terminal::new(1, 4);
+    terminal.process("x\u{0301}".as_bytes());
+    terminal.process(b"\x1b[2K");
+    let grid = terminal.grid();
+    assert_eq!(grid.cell(0, 0).unwrap().character, ' ');
+    assert!(grid.row(0).unwrap().graphemes.is_empty());
+}
+
+#[test]
+fn selection_text_returns_full_cluster() {
+    use terminal_core::{Selection, SelectionPoint};
+    // The family ZWJ sequence must round-trip through copy: all 7 codepoints.
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}\u{200d}\u{1f466}";
+    let mut terminal = Terminal::new(1, 8);
+    terminal.process(family.as_bytes());
+    let selection = Selection {
+        anchor: SelectionPoint::new(0, 0),
+        head: SelectionPoint::new(0, 7),
+    };
+    assert_eq!(terminal.selection_text(&selection), family);
+}
+
+#[test]
+fn reflow_preserves_clusters() {
+    // Shrinking the width re-distributes cells across rows; a cluster's sidecar entry
+    // must travel with its cell to the new row.
+    use terminal_core::{Selection, SelectionPoint};
+    let mut terminal = Terminal::new(2, 4);
+    terminal.process("abx\u{0301}".as_bytes());
+    terminal.resize(2, 2);
+    // "abx́" rewraps as "ab" / "x́". The cluster now lives at row 1 (absolute row may
+    // include scrollback; selection over everything captures it either way).
+    let selection = Selection {
+        anchor: SelectionPoint::new(0, 0),
+        head: SelectionPoint::new(terminal.scrollback().total_rows() + 1, 1),
+    };
+    assert!(terminal.selection_text(&selection).contains("x\u{0301}"));
 }
 
 #[test]

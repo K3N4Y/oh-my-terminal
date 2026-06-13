@@ -93,6 +93,10 @@ pub struct Terminal {
     partial_utf8: [u8; 4],
     partial_utf8_len: usize,
     pending_wrap: bool,
+    /// True right after a ZWJ (U+200D): the next printable codepoint joins the previous
+    /// cell's grapheme cluster instead of starting a new cell. Any control byte or escape
+    /// sequence cancels it.
+    pending_zwj: bool,
     autowrap: bool,
     alt_screen: Option<Screen>,
     alt_saved_cursor: Option<Cursor>,
@@ -135,6 +139,7 @@ impl Terminal {
             partial_utf8: [0; 4],
             partial_utf8_len: 0,
             pending_wrap: false,
+            pending_zwj: false,
             autowrap: true,
             alt_screen: None,
             alt_saved_cursor: None,
@@ -280,6 +285,8 @@ impl Terminal {
 
     fn dispatch_csi_fast(&mut self, action: u8, params: &[u16]) -> bool {
         self.pending_wrap = false;
+        // An escape sequence between a ZWJ and the next codepoint cancels the join.
+        self.pending_zwj = false;
         match action {
             b'A' => {
                 let n = params.first().copied().unwrap_or(1).max(1) as usize;
@@ -516,6 +523,7 @@ impl Terminal {
         self.scroll_left = 0;
         self.scroll_right = cols.saturating_sub(1);
         self.pending_wrap = false;
+        self.pending_zwj = false;
     }
 
     pub fn grid(&self) -> &crate::grid::Grid {
@@ -585,26 +593,30 @@ impl Terminal {
             let Some((first, last)) = selection.row_span(row, cols) else {
                 continue;
             };
-            let cells = if row < sb_len {
-                self.screen.scrollback.row(row).map(|r| r.cells.as_slice())
+            let row_ref = if row < sb_len {
+                self.screen.scrollback.row(row)
             } else {
-                self.screen
-                    .grid
-                    .row(row - sb_len)
-                    .map(|r| r.cells.as_slice())
+                self.screen.grid.row(row - sb_len)
             };
-            let Some(cells) = cells else {
+            let Some(row_ref) = row_ref else {
                 continue;
             };
             let mut line = String::new();
             for col in first..=last {
-                let Some(cell) = cells.get(col) else {
+                let Some(cell) = row_ref.cells.get(col) else {
                     break;
                 };
                 if cell.flags.contains(CellFlags::WIDE_SPACER_TAIL) {
                     continue;
                 }
                 line.push(cell.character);
+                // A cluster cell contributes all of its codepoints, not just the
+                // representative: copy/paste must round-trip the full grapheme.
+                if cell.flags.contains(CellFlags::HAS_GRAPHEME)
+                    && let Some(continuation) = row_ref.cluster_continuation(col)
+                {
+                    line.extend(continuation.iter().copied());
+                }
             }
             out.push_str(line.trim_end_matches(' '));
             if row != end.row {
@@ -840,13 +852,22 @@ impl Terminal {
 
         let row = self.cursor.row;
         let col = self.cursor.col;
+        // The head is written with its WIDE flag directly (any wide pair previously
+        // overlapping the target was erased by `write_cell`'s slow path before the
+        // write, so the flag cannot leak onto stale neighbors); re-fetching the cell
+        // to OR the flag in afterwards cost a full row lookup per wide glyph.
+        let head_flags = if width == 2 {
+            CellFlags::WIDE
+        } else {
+            CellFlags::empty()
+        };
         write_cell(
             &mut self.screen,
             row,
             col,
             c,
             self.current_style_id,
-            CellFlags::empty(),
+            head_flags,
         );
 
         if width == 2 {
@@ -858,9 +879,6 @@ impl Terminal {
                 self.current_style_id,
                 CellFlags::WIDE_SPACER_TAIL,
             );
-            if let Some(cell) = self.screen.grid.cell_mut(row, col) {
-                cell.flags.insert(CellFlags::WIDE);
-            }
         }
 
         let (right_edge, _) =
@@ -877,6 +895,19 @@ impl Terminal {
     /// calling [`Terminal::put_char_fast`] for each byte, but amortizes the per-character
     /// overhead across the whole run.
     fn put_ascii_run(&mut self, mut run: &[u8]) {
+        // An ASCII codepoint right after a ZWJ joins the previous cell's cluster
+        // (degenerate, but mirrors the per-char path). One predictable branch per run.
+        if self.pending_zwj {
+            self.pending_zwj = false;
+            if let Some(&first) = run.first() {
+                if let Some(col) = cluster_target_col(&self.screen, &self.cursor, self.pending_wrap)
+                {
+                    self.screen
+                        .append_grapheme(self.cursor.row, col, first as char);
+                }
+                run = &run[1..];
+            }
+        }
         while !run.is_empty() {
             self.wrap_if_needed();
             let cols = self.screen.grid.cols();
@@ -967,29 +998,36 @@ impl Terminal {
                     self.put_ascii_run(&bytes[start..i]);
                 }
                 0x0A..=0x0C => {
+                    self.pending_zwj = false;
                     self.line_feed_fast();
                     i += 1;
                 }
                 0x0D => {
                     self.pending_wrap = false;
+                    self.pending_zwj = false;
                     self.cursor.col = carriage_return_col(self.cursor.col, self.scroll_left);
                     i += 1;
                 }
                 0x08 => {
                     self.pending_wrap = false;
+                    self.pending_zwj = false;
                     self.cursor.col = self.cursor.col.saturating_sub(1);
                     i += 1;
                 }
                 0x09 => {
                     self.pending_wrap = false;
+                    self.pending_zwj = false;
                     let next_tab = ((self.cursor.col / 8) + 1) * 8;
                     self.cursor.col = next_tab.min(self.screen.grid.cols() - 1);
                     i += 1;
                 }
                 0x00..=0x07 | 0x0E..=0x1F => {
+                    // Any C0 control ends an in-progress ZWJ join.
+                    self.pending_zwj = false;
                     i += 1;
                 }
                 0x7F => {
+                    self.pending_zwj = false;
                     i += 1;
                 }
                 _ => {
@@ -1167,6 +1205,8 @@ impl Terminal {
     /// [`escape_seq_len`]/[`string_control_seq_len`]). Classifies on `seq[1]` and routes to
     /// the shared `*_dispatch_*` bodies on [`Performer`].
     fn parse_sequence(&mut self, seq: &[u8]) {
+        // Any escape sequence between a ZWJ and the next codepoint cancels the join.
+        self.pending_zwj = false;
         let Some(&kind) = seq.get(1) else {
             // Lone ESC with no type byte: nothing dispatchable.
             return;
@@ -1383,6 +1423,7 @@ impl Terminal {
             current_style: &mut self.current_style,
             current_style_id: &mut self.current_style_id,
             pending_wrap: &mut self.pending_wrap,
+            pending_zwj: &mut self.pending_zwj,
             autowrap: &mut self.autowrap,
             alt_screen: &mut self.alt_screen,
             alt_saved_cursor: &mut self.alt_saved_cursor,
@@ -1413,8 +1454,77 @@ impl Terminal {
     }
 }
 
+// Called once per character on the parser hot path. The explicit arms answer for the
+// dominant streaming ranges (printable ASCII, CJK ideographs, Hangul syllables, kana,
+// Arabic letters, the dense emoji blocks) with plain compares, because unicode-width's
+// trie walk (`lookup_width`) is at LLVM's whim to inline — when `put_char` grew the
+// grapheme-continuation gate it became an out-of-line call per char and cost ~10% of
+// utf8_heavy. Every arm is verified exhaustively against unicode-width in
+// `printable_width_matches_unicode_width`.
+#[inline(always)]
 fn printable_width(c: char) -> usize {
-    c.width().unwrap_or(0).min(2)
+    match c as u32 {
+        0x20..=0x7E => 1,                           // printable ASCII
+        0x4E00..=0x9FFF | 0xAC00..=0xD7A3 => 2,     // CJK unified ideographs, Hangul
+        0x3041..=0x3096 | 0x30A0..=0x30FF => 2,     // hiragana, katakana
+        0x0620..=0x064A => 1,                       // Arabic letters
+        0x1F300..=0x1F320 | 0x1F600..=0x1F64F => 2, // dense always-wide emoji blocks
+        _ => c.width().unwrap_or(0).min(2),
+    }
+}
+
+/// Emoji skin-tone modifiers: the only width-2 grapheme-cluster continuations. Checked
+/// inline on the width-2 write path (a single range compare); all other continuations
+/// are width 0 and take the cold zero-width path.
+#[inline(always)]
+fn is_skin_tone_modifier(c: char) -> bool {
+    matches!(c as u32, 0x1F3FB..=0x1F3FF)
+}
+
+/// Whether `c` extends the grapheme cluster of the preceding cell rather than starting a
+/// new one: combining marks (Mn/Me, plus the width-0 Mc), the zero-width joiner,
+/// variation selectors, and emoji skin-tone modifiers. Other zero-width codepoints
+/// (e.g. ZWSP U+200B) are *not* extenders and keep their current behavior (dropped).
+///
+/// Only consulted off the hot path (for zero-width codepoints, which real text streams
+/// ~never contain), so the table lookup fallback is fine. Verified exhaustively against
+/// the semantic definition in `grapheme_extender_matches_reference_predicate`.
+fn is_grapheme_extender(c: char) -> bool {
+    match c as u32 {
+        0x0300..=0x036F => true,   // combining diacriticals (the most common marks)
+        0x200D => true,            // zero width joiner
+        0xFE00..=0xFE0F => true,   // variation selectors VS1–VS16
+        0x1F3FB..=0x1F3FF => true, // emoji skin-tone modifiers
+        0xE0100..=0xE01EF => true, // variation selectors supplement
+        _ => unicode_normalization::char::is_combining_mark(c),
+    }
+}
+
+/// Column of the base cell of the glyph most recently written before the cursor, i.e. the
+/// cell a grapheme-cluster continuation should merge into. `None` when there is no such
+/// cell on the current row (column 0 after an explicit move or a fresh wrap).
+///
+/// Two traps handled here: with `pending_wrap` the cursor still *points at* the last
+/// written glyph (it has not wrapped yet), and a `WIDE_SPACER_TAIL` immediately left of
+/// the cursor means the glyph's base is one column further left.
+fn cluster_target_col(screen: &Screen, cursor: &Cursor, pending_wrap: bool) -> Option<usize> {
+    if pending_wrap {
+        return Some(cursor.col);
+    }
+    if cursor.col == 0 {
+        return None;
+    }
+    let left = cursor.col - 1;
+    if left > 0
+        && screen
+            .grid
+            .cell(cursor.row, left)
+            .is_some_and(|cell| cell.flags.contains(CellFlags::WIDE_SPACER_TAIL))
+    {
+        Some(left - 1)
+    } else {
+        Some(left)
+    }
 }
 
 fn write_cell(
@@ -1435,6 +1545,9 @@ fn write_cell(
             .flags
             .intersects(CellFlags::WIDE | CellFlags::WIDE_SPACER_TAIL)
     {
+        // Branch on the flags byte that was just loaded: only cells that actually held
+        // a cluster pay for the sidecar removal; the common case costs nothing.
+        let had_cluster = cell.flags.contains(CellFlags::HAS_GRAPHEME);
         cell.character = character;
         cell.flags = flags;
         let old_id = cell.style_id;
@@ -1443,6 +1556,9 @@ fn write_cell(
             r.styled = true;
             screen.styles.release(old_id);
             screen.styles.use_(style_id);
+        }
+        if had_cluster {
+            r.remove_cluster_continuation(col);
         }
         return;
     }
@@ -1837,6 +1953,7 @@ struct Performer<'a> {
     current_style: &'a mut Style,
     current_style_id: &'a mut u16,
     pending_wrap: &'a mut bool,
+    pending_zwj: &'a mut bool,
     autowrap: &'a mut bool,
     alt_screen: &'a mut Option<Screen>,
     alt_saved_cursor: &'a mut Option<Cursor>,
@@ -1895,8 +2012,27 @@ impl Performer<'_> {
     }
 
     fn put_char(&mut self, c: char) {
+        // A codepoint right after a ZWJ merges into the previous cell's cluster, whatever
+        // its width (e.g. the woman/girl/boy of a family emoji). One predictable load.
+        if *self.pending_zwj {
+            self.extend_cluster(c);
+            return;
+        }
+
+        // The remaining cluster continuations are gated by width, which the hot path
+        // already computes: combining marks / variation selectors / ZWJ are width 0 and
+        // branch into the cold zero-width handler (main also branched here, to drop);
+        // emoji skin-tone modifiers are the only width-2 continuations and cost a single
+        // extra range compare on the wide-glyph path. Width-1 spacing marks (Mc) keep
+        // their own cell: merging them would desync the cursor from apps that lay text
+        // out with wcwidth (which gives them width 1), so legacy width semantics win.
         let width = printable_width(c);
         if width == 0 {
+            self.put_zero_width(c);
+            return;
+        }
+        if width == 2 && is_skin_tone_modifier(c) {
+            self.extend_cluster(c);
             return;
         }
 
@@ -1918,14 +2054,16 @@ impl Performer<'_> {
 
         let row = self.cursor.row;
         let col = self.cursor.col;
-        write_cell(
-            self.screen,
-            row,
-            col,
-            c,
-            *self.current_style_id,
-            CellFlags::empty(),
-        );
+        // The head is written with its WIDE flag directly (any wide pair previously
+        // overlapping the target was erased by `write_cell`'s slow path before the
+        // write); re-fetching the cell to OR the flag in afterwards cost a full row
+        // lookup per wide glyph.
+        let head_flags = if width == 2 {
+            CellFlags::WIDE
+        } else {
+            CellFlags::empty()
+        };
+        write_cell(self.screen, row, col, c, *self.current_style_id, head_flags);
 
         if width == 2 {
             write_cell(
@@ -1936,9 +2074,6 @@ impl Performer<'_> {
                 *self.current_style_id,
                 CellFlags::WIDE_SPACER_TAIL,
             );
-            if let Some(cell) = self.screen.grid.cell_mut(row, col) {
-                cell.flags.insert(CellFlags::WIDE);
-            }
         }
 
         let (right_edge, _) =
@@ -1948,6 +2083,29 @@ impl Performer<'_> {
         } else if *self.autowrap {
             *self.pending_wrap = true;
         }
+    }
+
+    /// Handle a zero-width codepoint: cluster extenders (combining marks, VS, ZWJ) merge
+    /// into the previously written cell; everything else (ZWSP and friends) is dropped,
+    /// exactly as before. Outlined and `#[cold]`: real text streams ~never hit this.
+    #[cold]
+    fn put_zero_width(&mut self, c: char) {
+        if is_grapheme_extender(c) {
+            self.extend_cluster(c);
+        }
+    }
+
+    /// Merge `c` into the cluster of the most recently written cell. A continuation with
+    /// no valid previous cell is dropped, mirroring the width-0 drop behavior — no cell
+    /// is invented for it. Outlined from [`Performer::put_char`] to keep the hot
+    /// per-character path small; continuations are vanishingly rare in real streams.
+    #[cold]
+    fn extend_cluster(&mut self, c: char) {
+        if let Some(col) = cluster_target_col(self.screen, self.cursor, *self.pending_wrap) {
+            self.screen.append_grapheme(self.cursor.row, col, c);
+        }
+        // A ZWJ primes the next codepoint to join the cluster; anything else ends the run.
+        *self.pending_zwj = c == '\u{200D}';
     }
 
     fn scroll_up(&mut self) {
@@ -1972,6 +2130,7 @@ impl Performer<'_> {
         *self.current_style = Style::default();
         *self.current_style_id = 0;
         *self.pending_wrap = false;
+        *self.pending_zwj = false;
         *self.autowrap = true;
         *self.alt_screen = None;
         *self.alt_saved_cursor = None;
@@ -2046,6 +2205,7 @@ impl Performer<'_> {
         *self.alt_screen = Some(old_screen);
         *self.cursor = Cursor::default();
         *self.pending_wrap = false;
+        *self.pending_zwj = false;
         *self.scroll_top = 0;
         *self.scroll_bottom = rows.saturating_sub(1);
         *self.scroll_left = 0;
@@ -2088,6 +2248,7 @@ impl Performer<'_> {
                 self.cursor.col = self.cursor.col.min(self.screen.grid.cols() - 1);
             }
             *self.pending_wrap = false;
+            *self.pending_zwj = false;
         }
     }
 
@@ -2733,6 +2894,43 @@ mod parser_regression_tests {
             s.push(cell.character);
         }
         s.trim_end_matches(' ').to_string()
+    }
+
+    /// The fast range arms of [`printable_width`] must agree exactly with unicode-width
+    /// for every scalar value.
+    #[test]
+    fn printable_width_matches_unicode_width() {
+        for u in 0..=0x10FFFFu32 {
+            if let Some(c) = char::from_u32(u) {
+                assert_eq!(
+                    printable_width(c),
+                    c.width().unwrap_or(0).min(2),
+                    "mismatch at U+{u:04X}"
+                );
+            }
+        }
+    }
+
+    /// The range arms of [`is_grapheme_extender`] must agree exactly with the semantic
+    /// definition: ZWJ + variation selectors + skin-tone modifiers + combining marks
+    /// (Mn/Mc/Me).
+    #[test]
+    fn grapheme_extender_matches_reference_predicate() {
+        fn reference(c: char) -> bool {
+            matches!(
+                c,
+                '\u{200D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' | '\u{1F3FB}'..='\u{1F3FF}'
+            ) || unicode_normalization::char::is_combining_mark(c)
+        }
+        for u in 0..=0x10FFFFu32 {
+            if let Some(c) = char::from_u32(u) {
+                assert_eq!(
+                    is_grapheme_extender(c),
+                    reference(c),
+                    "mismatch at U+{u:04X}"
+                );
+            }
+        }
     }
 
     #[test]

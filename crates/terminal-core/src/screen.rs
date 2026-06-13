@@ -1,7 +1,11 @@
 use crate::cell::{Cell, CellFlags};
-use crate::grid::{Grid, Row};
+use crate::grid::{GraphemeEntry, Grid, Row};
 use crate::scrollback::ScrollbackBuffer;
 use crate::style::StyleTable;
+
+/// A snapshot of one row's `[left, right]` band for intra-band scrolls: the cells plus
+/// the grapheme sidecar entries belonging to them.
+type BandRow = (Vec<Cell>, Vec<GraphemeEntry>);
 
 pub struct Screen {
     pub grid: Grid,
@@ -32,12 +36,56 @@ impl Screen {
             let cell = &mut r.cells[col];
             let old_id = cell.style_id;
             cell.character = character;
+            // Overwriting a cell drops any grapheme cluster it previously held. The branch
+            // costs nothing in the common case: the flags byte was already loaded.
+            let had_cluster = cell.flags.contains(CellFlags::HAS_GRAPHEME);
+            if had_cluster {
+                cell.flags.remove(CellFlags::HAS_GRAPHEME);
+            }
             if old_id != new_style_id {
                 self.styles.release(old_id);
                 self.styles.use_(new_style_id);
                 cell.style_id = new_style_id;
                 r.styled = true;
             }
+            if had_cluster {
+                r.remove_cluster_continuation(col);
+            }
+        }
+    }
+
+    /// Append a codepoint to the grapheme cluster whose base cell is at `(row, col)`,
+    /// re-composing to NFC: when the cluster collapses to a single scalar (`e` + U+0301 →
+    /// `é`) only [`Cell::character`] changes; otherwise the representative stays in the
+    /// cell and the continuation codepoints go to the row's grapheme sidecar. Wide flags
+    /// on the cell are preserved (appending never changes the width already occupied).
+    /// Does nothing if the coordinates are out of range.
+    pub fn append_grapheme(&mut self, row: usize, col: usize, mark: char) {
+        use unicode_normalization::UnicodeNormalization;
+        let Some(r) = self.grid.row_mut(row) else {
+            return;
+        };
+        let Some(cell) = r.cells.get(col) else {
+            return;
+        };
+        let had_cluster = cell.flags.contains(CellFlags::HAS_GRAPHEME);
+        let mut chars: Vec<char> = Vec::with_capacity(4);
+        chars.push(cell.character);
+        if had_cluster && let Some(continuation) = r.cluster_continuation(col) {
+            chars.extend_from_slice(continuation);
+        }
+        chars.push(mark);
+        let composed: Vec<char> = chars.into_iter().collect::<String>().nfc().collect();
+        let cell = &mut r.cells[col];
+        cell.character = composed[0];
+        if composed.len() == 1 {
+            cell.flags.remove(CellFlags::HAS_GRAPHEME);
+            if had_cluster {
+                r.remove_cluster_continuation(col);
+            }
+        } else {
+            cell.flags.insert(CellFlags::HAS_GRAPHEME);
+            r.set_cluster_continuation(col, composed[1..].into());
         }
     }
 
@@ -49,6 +97,11 @@ impl Screen {
     /// any wide-cell pairs straddling the range boundaries must be cleared beforehand.
     pub fn set_ascii_cells(&mut self, row: usize, col: usize, bytes: &[u8], style_id: u16) {
         if let Some(r) = self.grid.row_mut(row) {
+            // One predictable branch per run: only rows that actually hold clusters pay
+            // for sidecar cleanup (the cells' HAS_GRAPHEME flags are overwritten below).
+            if !r.graphemes.is_empty() {
+                r.remove_cluster_continuations_in(col, col + bytes.len());
+            }
             let mut style_changed = false;
             for (k, &b) in bytes.iter().enumerate() {
                 let cell = &mut r.cells[col + k];
@@ -79,6 +132,9 @@ impl Screen {
     ) {
         for r in start_row..end_row {
             if let Some(row) = self.grid.row_mut(r) {
+                if !row.graphemes.is_empty() {
+                    row.remove_cluster_continuations_in(start_col, end_col);
+                }
                 if row.styled {
                     for c in start_col..end_col {
                         self.styles.release(row.cells[c].style_id);
@@ -106,6 +162,7 @@ impl Screen {
             }
             r.styled = false;
             r.wrapped = false;
+            r.graphemes.clear();
         }
     }
 
@@ -143,10 +200,7 @@ impl Screen {
         if new_rows < old_rows && self.scrollback_enabled {
             for r in new_rows..old_rows {
                 if let Some(row) = self.grid.row(r) {
-                    let mut cloned = Row::new(new_cols);
-                    cloned.cells[..copy_cols].clone_from_slice(&row.cells[..copy_cols]);
-                    cloned.styled = row.styled;
-                    cloned.wrapped = row.wrapped;
+                    let cloned = row.clone_resized(new_cols, copy_cols);
                     if cloned.styled {
                         for c in 0..copy_cols {
                             let sid = cloned.cells[c].style_id;
@@ -207,26 +261,28 @@ impl Screen {
         let cursor_combined = sb_len + cursor_row.min(old_rows.saturating_sub(1));
 
         // 1. Gather the combined sequence (scrollback then grid) as owned cells + wrap flags.
-        let mut combined: Vec<(Vec<Cell>, bool)> = Vec::with_capacity(sb_len + old_rows);
+        //    Each cell carries its grapheme continuation (if any) so clusters survive the
+        //    redistribution across rows.
+        let mut combined: Vec<(Vec<FlowCell>, bool)> = Vec::with_capacity(sb_len + old_rows);
         for i in 0..sb_len {
             if let Some(row) = self.scrollback.row(i) {
-                combined.push((row.cells.clone(), row.wrapped));
+                combined.push((flow_cells(row), row.wrapped));
             }
         }
         for r in 0..old_rows {
             if let Some(row) = self.grid.row(r) {
-                combined.push((row.cells.clone(), row.wrapped));
+                combined.push((flow_cells(row), row.wrapped));
             }
         }
 
         // 2. Group into logical lines (runs joined by `wrapped`), tracking the cursor.
-        let mut lines: Vec<Vec<Cell>> = Vec::new();
+        let mut lines: Vec<Vec<FlowCell>> = Vec::new();
         let mut cursor_line = 0usize;
         let mut cursor_offset = 0usize;
         let mut idx = 0usize;
         while idx < combined.len() {
             let line_start = idx;
-            let mut cells: Vec<Cell> = Vec::new();
+            let mut cells: Vec<FlowCell> = Vec::new();
             loop {
                 let (row_cells, wrapped) = &combined[idx];
                 if idx == cursor_combined {
@@ -248,7 +304,7 @@ impl Screen {
                 0
             };
             let mut end = cells.len();
-            while end > min_keep && is_trimmable(&cells[end - 1]) {
+            while end > min_keep && is_trimmable(&cells[end - 1].0) {
                 end -= 1;
             }
             cells.truncate(end);
@@ -392,13 +448,8 @@ impl Screen {
         if n == 0 {
             return;
         }
-        let band: Vec<Vec<Cell>> = ((top + n)..=bottom)
-            .map(|r| {
-                self.grid
-                    .row(r)
-                    .map(|row| row.cells[left..=right].to_vec())
-                    .unwrap_or_default()
-            })
+        let band: Vec<BandRow> = ((top + n)..=bottom)
+            .map(|r| self.band_row(r, left, right))
             .collect();
         for (idx, dst) in (top..=(bottom - n)).enumerate() {
             self.write_cell_band(dst, left, &band[idx]);
@@ -429,13 +480,8 @@ impl Screen {
         if n == 0 {
             return;
         }
-        let band: Vec<Vec<Cell>> = (top..=(bottom - n))
-            .map(|r| {
-                self.grid
-                    .row(r)
-                    .map(|row| row.cells[left..=right].to_vec())
-                    .unwrap_or_default()
-            })
+        let band: Vec<BandRow> = (top..=(bottom - n))
+            .map(|r| self.band_row(r, left, right))
             .collect();
         for (idx, dst) in ((top + n)..=bottom).enumerate() {
             self.write_cell_band(dst, left, &band[idx]);
@@ -445,10 +491,31 @@ impl Screen {
         }
     }
 
+    /// Snapshot the `[left, right]` band of a row for an intra-band vertical move:
+    /// its cells plus the grapheme sidecar entries whose base column lies in the band.
+    fn band_row(&self, row: usize, left: usize, right: usize) -> BandRow {
+        self.grid
+            .row(row)
+            .map(|r| {
+                let graphemes = if r.graphemes.is_empty() {
+                    Vec::new()
+                } else {
+                    r.graphemes
+                        .iter()
+                        .filter(|(c, _)| (left..=right).contains(&(*c as usize)))
+                        .cloned()
+                        .collect()
+                };
+                (r.cells[left..=right].to_vec(), graphemes)
+            })
+            .unwrap_or_default()
+    }
+
     /// Replace a row's `[left, left + cells.len())` band with `cells`, balancing
     /// style ref-counts: old cells are released by `erase_range`, the cloned
-    /// cells re-acquire their refs.
-    fn write_cell_band(&mut self, row: usize, left: usize, cells: &[Cell]) {
+    /// cells re-acquire their refs. The band's grapheme sidecar entries (same
+    /// columns, vertical move) are re-attached after the erase dropped the old ones.
+    fn write_cell_band(&mut self, row: usize, left: usize, (cells, graphemes): &BandRow) {
         if cells.is_empty() {
             return;
         }
@@ -458,6 +525,7 @@ impl Screen {
             for (i, cell) in cells.iter().enumerate() {
                 r.cells[left + i] = cell.clone();
             }
+            r.graphemes.extend_from_slice(graphemes);
         }
         for cell in cells {
             self.styles.use_(cell.style_id);
@@ -488,6 +556,17 @@ impl Screen {
 
         if let Some(r) = self.grid.row_mut(row) {
             let saved: Vec<Cell> = r.cells[col..end - n].to_vec();
+            // Sidecar entries riding along with the shifted cells move right by `n`;
+            // the ones pushed past the right margin are dropped with their cells.
+            let moved: Vec<GraphemeEntry> = if r.graphemes.is_empty() {
+                Vec::new()
+            } else {
+                r.graphemes
+                    .iter()
+                    .filter(|(c, _)| (col..end - n).contains(&(*c as usize)))
+                    .map(|(c, g)| ((*c as usize + n) as u16, g.clone()))
+                    .collect()
+            };
             self.erase_range(row, row + 1, col, end);
             if let Some(r2) = self.grid.row_mut(row) {
                 for (i, cell) in saved.into_iter().enumerate() {
@@ -495,6 +574,7 @@ impl Screen {
                     r2.cells[dest] = cell.clone();
                     self.styles.use_(cell.style_id);
                 }
+                r2.graphemes.extend(moved);
             }
             self.normalize_wide_pairs_in_row(row);
         }
@@ -517,12 +597,25 @@ impl Screen {
         }
         if let Some(r) = self.grid.row_mut(row) {
             let saved: Vec<Cell> = r.cells[end..region_end].to_vec();
+            // Sidecar entries of the cells shifting left move with them; entries in the
+            // deleted range are dropped by the erase below.
+            let shift = end - start;
+            let moved: Vec<GraphemeEntry> = if r.graphemes.is_empty() {
+                Vec::new()
+            } else {
+                r.graphemes
+                    .iter()
+                    .filter(|(c, _)| (end..region_end).contains(&(*c as usize)))
+                    .map(|(c, g)| ((*c as usize - shift) as u16, g.clone()))
+                    .collect()
+            };
             self.erase_range(row, row + 1, start, region_end);
             if let Some(r2) = self.grid.row_mut(row) {
                 for (i, cell) in saved.into_iter().enumerate() {
                     r2.cells[start + i] = cell.clone();
                     self.styles.use_(cell.style_id);
                 }
+                r2.graphemes.extend(moved);
             }
             self.normalize_wide_pairs_in_row(row);
         }
@@ -618,16 +711,32 @@ fn is_trimmable(cell: &Cell) -> bool {
     cell.character == ' ' && cell.style_id == 0 && cell.flags.is_empty()
 }
 
+/// One reflow-in-flight cell: the cell itself plus the grapheme continuation that rides
+/// with it (normally stored in the row's sidecar, carried inline while cells migrate
+/// between rows). Only used on the cold reflow path.
+type FlowCell = (Cell, Option<Box<[char]>>);
+
+/// Snapshot a row's cells as [`FlowCell`]s, attaching each sidecar continuation to its cell.
+fn flow_cells(row: &Row) -> Vec<FlowCell> {
+    let mut cells: Vec<FlowCell> = row.cells.iter().map(|c| (c.clone(), None)).collect();
+    for (col, g) in &row.graphemes {
+        if let Some(fc) = cells.get_mut(*col as usize) {
+            fc.1 = Some(g.clone());
+        }
+    }
+    cells
+}
+
 /// Re-wrap one logical line's `cells` into rows of `new_cols`, marking every row but the
 /// last as `wrapped`. When `cursor_offset` is given, also returns the `(row, col)` within
 /// the produced rows where that source-cell offset lands.
 fn wrap_logical_line(
-    cells: &[Cell],
+    cells: &[FlowCell],
     new_cols: usize,
     cursor_offset: Option<usize>,
 ) -> (Vec<Row>, Option<(usize, usize)>) {
     let mut rows: Vec<Row> = Vec::new();
-    let mut cur: Vec<Cell> = Vec::with_capacity(new_cols);
+    let mut cur: Vec<FlowCell> = Vec::with_capacity(new_cols);
     let mut cursor_pos: Option<(usize, usize)> = None;
     let mut consumed = 0usize;
 
@@ -639,8 +748,9 @@ fn wrap_logical_line(
         // Never split a wide-char pair across the wrap boundary: pad the last column and
         // start the pair on the next row instead. Guarded by new_cols >= 2 so a degenerate
         // 1-column resize falls through and places cells sequentially (no infinite loop).
-        if new_cols >= 2 && cur.len() == new_cols - 1 && cells[i].flags.contains(CellFlags::WIDE) {
-            cur.push(Cell::default());
+        if new_cols >= 2 && cur.len() == new_cols - 1 && cells[i].0.flags.contains(CellFlags::WIDE)
+        {
+            cur.push((Cell::default(), None));
             push_filled_row(&mut rows, &mut cur, new_cols);
             continue;
         }
@@ -669,11 +779,15 @@ fn wrap_logical_line(
 }
 
 /// Move the accumulated `cur` cells into a fresh `new_cols`-wide row (padding the tail with
-/// defaults) and push it onto `rows`, leaving `cur` empty.
-fn push_filled_row(rows: &mut Vec<Row>, cur: &mut Vec<Cell>, new_cols: usize) {
+/// defaults) and push it onto `rows`, leaving `cur` empty. Grapheme continuations carried
+/// by the cells land back in the new row's sidecar at their new columns.
+fn push_filled_row(rows: &mut Vec<Row>, cur: &mut Vec<FlowCell>, new_cols: usize) {
     let mut row = Row::new(new_cols);
-    for (c, cell) in cur.drain(..).enumerate() {
+    for (c, (cell, cluster)) in cur.drain(..).enumerate() {
         row.cells[c] = cell;
+        if let Some(g) = cluster {
+            row.graphemes.push((c as u16, g));
+        }
     }
     rows.push(row);
 }

@@ -124,11 +124,7 @@ impl ScrollbackBuffer {
             while !page.is_null() {
                 let p = &mut *page;
                 for row in &mut p.rows {
-                    let mut new_row = Row::new(new_cols);
-                    new_row.cells[..copy_cols].clone_from_slice(&row.cells[..copy_cols]);
-                    new_row.styled = row.styled;
-                    new_row.wrapped = row.wrapped;
-                    *row = new_row;
+                    *row = row.clone_resized(new_cols, copy_cols);
                 }
                 page = p.next;
             }
