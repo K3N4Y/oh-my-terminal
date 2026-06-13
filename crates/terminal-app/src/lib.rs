@@ -5,6 +5,7 @@ pub mod keybinds;
 pub mod layout;
 pub mod pane;
 pub mod searchbar;
+pub mod shell_integration;
 pub mod tab;
 pub mod tabbar;
 pub mod window_chrome;

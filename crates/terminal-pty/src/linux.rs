@@ -24,6 +24,11 @@ pub struct CommandSpec {
     program: OsString,
     args: Vec<OsString>,
     cwd: Option<OsString>,
+    /// Environment variables to set or override in the child, on top of the inherited
+    /// environment (with `TERM`/`COLORTERM` forced). Applied by [`build_child_env`]; a key
+    /// already present in the inherited environment is replaced, a new key is appended.
+    /// Order is preserved so later entries win over earlier ones for the same key.
+    env: Vec<(OsString, OsString)>,
 }
 
 impl CommandSpec {
@@ -32,12 +37,47 @@ impl CommandSpec {
             program: program.into(),
             args: Vec::new(),
             cwd: None,
+            env: Vec::new(),
         }
     }
 
     pub fn args(mut self, args: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
         self.args = args.into_iter().map(Into::into).collect();
         self
+    }
+
+    /// Append a single argument after any already set.
+    pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    /// Set (or override) one environment variable in the child.
+    pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
+    /// The program that will be exec'd. Used by callers (e.g. shell-integration detection)
+    /// that need to inspect the shell before spawning.
+    pub fn program(&self) -> &OsStr {
+        &self.program
+    }
+
+    /// The arguments that will be passed to the program (excluding `argv[0]`).
+    pub fn arguments(&self) -> &[OsString] {
+        &self.args
+    }
+
+    /// The value of an environment override previously set with [`Self::env`], if any. Returns
+    /// the last value set for the key (later `env` calls win, matching the child's environment).
+    pub fn env_value(&self, key: impl AsRef<OsStr>) -> Option<&OsStr> {
+        let key = key.as_ref();
+        self.env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_os_str())
     }
 
     /// Working directory for the spawned child. The child `chdir`s here before exec;
@@ -87,8 +127,12 @@ fn os_to_cstr(s: &OsStr) -> Result<CString, PtyError> {
     CString::new(s.as_bytes()).map_err(|e| PtyError::Spawn(e.to_string()))
 }
 
-fn build_child_env() -> Result<Vec<CString>, PtyError> {
-    let mut env = Vec::new();
+fn build_child_env(overrides: &[(OsString, OsString)]) -> Result<Vec<CString>, PtyError> {
+    // Start from the inherited environment with `TERM`/`COLORTERM` forced to our own values,
+    // then layer the caller's overrides on top (replace-by-key, else append). Building a
+    // key/value list first — rather than emitting `CString`s inline — lets overrides replace an
+    // inherited entry in place instead of producing a duplicate `KEY=` the child would see twice.
+    let mut pairs: Vec<(OsString, OsString)> = Vec::new();
     let mut has_term = false;
 
     for (key, value) in std::env::vars_os() {
@@ -97,29 +141,38 @@ fn build_child_env() -> Result<Vec<CString>, PtyError> {
         }
         if key == "TERM" {
             has_term = true;
-            env.push(
-                CString::new("TERM=xterm-256color").map_err(|e| PtyError::Spawn(e.to_string()))?,
-            );
+            pairs.push((key, OsString::from("xterm-256color")));
             continue;
         }
         // Advertise 24-bit color so TUI apps emit truecolor escapes instead of
         // falling back to the muted 256-color palette. Drop any inherited value
-        // and force our own.
+        // and force our own (re-added below).
         if key == "COLORTERM" {
             continue;
         }
+        pairs.push((key, value));
+    }
 
+    if !has_term {
+        pairs.push((OsString::from("TERM"), OsString::from("xterm-256color")));
+    }
+    pairs.push((OsString::from("COLORTERM"), OsString::from("truecolor")));
+
+    for (key, value) in overrides {
+        match pairs.iter_mut().find(|(k, _)| k == key) {
+            Some(slot) => slot.1 = value.clone(),
+            None => pairs.push((key.clone(), value.clone())),
+        }
+    }
+
+    let mut env = Vec::with_capacity(pairs.len());
+    for (key, value) in pairs {
         let mut item = Vec::new();
         item.extend_from_slice(key.as_os_str().as_bytes());
         item.push(b'=');
         item.extend_from_slice(value.as_os_str().as_bytes());
         env.push(CString::new(item).map_err(|e| PtyError::Spawn(e.to_string()))?);
     }
-
-    if !has_term {
-        env.push(CString::new("TERM=xterm-256color").map_err(|e| PtyError::Spawn(e.to_string()))?);
-    }
-    env.push(CString::new("COLORTERM=truecolor").map_err(|e| PtyError::Spawn(e.to_string()))?);
 
     Ok(env)
 }
@@ -153,7 +206,7 @@ impl PtySession {
 
         let args_ref: Vec<&CStr> = args_cstr.iter().map(|s| s.as_c_str()).collect();
         let cwd_cstr = command.cwd.as_deref().map(os_to_cstr).transpose()?;
-        let child_env = build_child_env()?;
+        let child_env = build_child_env(&command.env)?;
         let env_ref: Vec<&CStr> = child_env.iter().map(|s| s.as_c_str()).collect();
 
         match unsafe { fork()? } {

@@ -238,6 +238,13 @@ border-color = "#81A1C1"
 [keybindings]
 "ctrl+shift+v" = "paste"    # add a familiar paste shortcut
 "ctrl+shift+c" = "unbind"   # free Ctrl+Shift+C for the shell
+
+[shell-integration]
+mode = "detect"   # detect (default) | off | bash | zsh | fish | nushell
+cursor = true     # bar cursor at the prompt, block while a command runs
+title = true      # set the title to the working directory at each prompt
+sudo = false      # wrap `sudo` to preserve TERM/COLORTERM across its env scrub
+ssh-env = false   # wrap `ssh` to forward COLORTERM + terminal identification
 ```
 
 ### Keybindings
@@ -260,9 +267,13 @@ Modifier matching is **exact**: `"ctrl+shift+c"` does not fire if Alt is also
 held.
 
 **Actions** — `split`, `cycle_focus`, `close_pane`, `copy`, `paste`, `search`,
-`scroll_page_up`, `scroll_page_down`, `new_tab`, `next_tab`, `prev_tab`,
-`close_tab`, and `go_to_tab_1`–`go_to_tab_9`. The special value `unbind` (or
-`none`) removes a binding.
+`scroll_page_up`, `scroll_page_down`, `prev_prompt`, `next_prompt`, `new_tab`,
+`next_tab`, `prev_tab`, `close_tab`, and `go_to_tab_1`–`go_to_tab_9`. The special
+value `unbind` (or `none`) removes a binding.
+
+`prev_prompt` / `next_prompt` scroll the viewport between shell-prompt marks
+emitted by shell integration (OSC 133, see below); they are no-ops until a prompt
+has been marked.
 
 `close_tab` (close the whole focused tab) has no default chord — bind it yourself
 if you want one. Closing a pane with `close_pane` collapses its tab when it was the
@@ -280,6 +291,8 @@ tab's last pane; closing the last pane of the last tab quits.
 | `ctrl+shift+w`     | `close_pane`       |
 | `ctrl+shift+c`     | `copy`             |
 | `ctrl+shift+f`     | `search`           |
+| `ctrl+shift+up`    | `prev_prompt`      |
+| `ctrl+shift+down`  | `next_prompt`      |
 | `shift+insert`     | `paste`            |
 | `pageup`           | `scroll_page_up`   |
 | `pagedown`         | `scroll_page_down` |
@@ -287,6 +300,37 @@ tab's last pane; closing the last pane of the last tab quits.
 
 Invalid chords and unknown actions are ignored with a warning; the remaining
 entries and the untouched defaults still apply.
+
+## Shell Integration (OSC 133)
+
+The optional `[shell-integration]` table auto-wires the launched shell to emit
+OSC 133 semantic-prompt marks (plus OSC 7 cwd, bar-cursor, title, and `sudo`/`ssh`
+wrappers), with no edit to the user's dotfiles. It is **on by default** (`mode =
+"detect"`) and **fails open**: an unrecognized shell, a write failure, or
+`mode = "off"` leaves the shell command untouched.
+
+**Injection** (`terminal_app::shell_integration`, mirroring Ghostty/Kitty). At
+startup the embedded scripts are materialized to
+`~/.local/share/oh-my-terminal/shell-integration/`; each spawned shell is then
+pointed at them via environment (and, for bash, one argument):
+
+| Shell | Mechanism |
+| ----- | --------- |
+| bash | `--posix` + `ENV=…/bash/omt.bash`. POSIX mode skips the normal startup files, so the script runs first and then *replays* bash's real startup (sourcing `~/.bashrc` / profiles in order) — nothing the user configured is clobbered. |
+| zsh | `ZDOTDIR` is pointed at `…/zsh`; the injected `.zshenv` restores the real `ZDOTDIR`, sources the user's `.zshenv`, and defers hook install until after their `.zshrc`. |
+| fish | `…/shell-integration` is prepended to `XDG_DATA_DIRS`; fish auto-loads `fish/vendor_conf.d/*.fish`. |
+| nushell | Same `XDG_DATA_DIRS` prepend; nu auto-loads `nushell/vendor/autoload/*.nu`. Best-effort: a config that replaces `$env.config` wholesale drops the hooks. |
+
+**Marks.** `OSC 133;A` (prompt start) and `;C` (output start) tag the cursor's
+row via a `Row::prompt` field that rides into scrollback like `wrapped`.
+`Terminal::scroll_to_{prev,next}_prompt` move the viewport between `A` rows
+(`prev_prompt` / `next_prompt` actions). `;B` and `;D` are recognized no-ops.
+
+**Features** (`OMT_SHELL_FEATURES`, comma list): `cursor` (bar at prompt, default
+on), `title` (cwd in title, on), `sudo` (wrap `sudo` with
+`--preserve-env=TERM,COLORTERM,…`, off), `ssh-env` (wrap `ssh` with `SendEnv` for
+COLORTERM / `TERM_PROGRAM*`, off). Since `TERM=xterm-256color` is installed
+everywhere, no remote terminfo install is needed for sudo/ssh.
 
 ## Protocol Support
 
@@ -297,6 +341,7 @@ entries and the untouched defaults still apply.
 - Keyboard: legacy, CSI u (kitty), ModifyOtherKeys
 - Bracketed paste, focus reporting, synchronized output (DEC 2026)
 - OSC 0/2 (title), OSC 7 (working directory), OSC 52 (clipboard)
+- OSC 133 (semantic prompts): `A`/`C` mark prompt/output rows for jump-to-prompt
 - Alternate screen, scroll regions, insert/delete chars/lines
 - Reflow on resize for soft-wrapped lines
 

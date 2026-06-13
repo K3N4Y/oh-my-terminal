@@ -116,6 +116,17 @@ impl ScrollbackBuffer {
         self.row(row_idx).map(|row| &row.cells[col])
     }
 
+    /// Iterate every buffered row oldest-first in O(total_rows), walking the page list once.
+    /// Unlike repeated [`Self::row`] calls (each of which rescans from the head page), this is
+    /// the right tool for a full sweep — e.g. collecting OSC 133 prompt marks for navigation.
+    pub fn iter_rows(&self) -> ScrollbackRows<'_> {
+        ScrollbackRows {
+            page: self.head,
+            idx: 0,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
     pub fn resize_cols(&mut self, new_cols: usize, old_cols: usize) {
         self.cols = new_cols;
         let copy_cols = old_cols.min(new_cols);
@@ -129,6 +140,36 @@ impl ScrollbackBuffer {
                 page = p.next;
             }
         }
+    }
+}
+
+/// Oldest-first iterator over [`ScrollbackBuffer`] rows, walking the page list in one pass.
+/// Borrows the buffer immutably; the raw page pointers stay valid for the borrow because the
+/// buffer (and thus its pages) cannot be mutated while this is alive.
+pub struct ScrollbackRows<'a> {
+    page: *const Page,
+    idx: usize,
+    _marker: std::marker::PhantomData<&'a Page>,
+}
+
+impl<'a> Iterator for ScrollbackRows<'a> {
+    type Item = &'a Row;
+
+    fn next(&mut self) -> Option<&'a Row> {
+        // SAFETY: `page` is either null or a live page owned by the borrowed buffer; the
+        // shared borrow (`'a`) prevents any mutation that could free a page mid-iteration.
+        unsafe {
+            while !self.page.is_null() {
+                let p = &*self.page;
+                if let Some(row) = p.rows.get(self.idx) {
+                    self.idx += 1;
+                    return Some(row);
+                }
+                self.page = p.next;
+                self.idx = 0;
+            }
+        }
+        None
     }
 }
 

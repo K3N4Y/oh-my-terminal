@@ -75,6 +75,25 @@ fn resize_updates_child_stty() {
 }
 
 #[test]
+fn env_override_is_passed_to_child() {
+    let mut session = PtySession::spawn(
+        CommandSpec::new("/bin/sh")
+            .env("OMT_TEST_VAR", "hello-omt")
+            .args(["-c", "printf 'var:%s\\n' \"$OMT_TEST_VAR\""]),
+        PtySize { rows: 24, cols: 80 },
+    )
+    .unwrap();
+
+    let output = read_until(&mut session, b"var:hello-omt", Duration::from_secs(2));
+    assert!(
+        output.windows(13).any(|w| w == b"var:hello-omt"),
+        "expected env override in output: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    let _ = session.wait();
+}
+
+#[test]
 fn spawn_does_not_mutate_parent_term_but_child_receives_default_term() {
     let original_term = std::env::var_os("TERM");
     unsafe { std::env::set_var("TERM", "oh-my-terminal-parent-sentinel") };

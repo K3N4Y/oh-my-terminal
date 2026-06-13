@@ -1,4 +1,5 @@
 use crate::cell::{Attributes, Cell, CellFlags, Color};
+use crate::grid::PromptMark;
 use crate::hyperlink::HyperlinkTable;
 use crate::screen::Screen;
 use crate::style::Style;
@@ -575,6 +576,79 @@ impl Terminal {
 
     pub fn scrollback(&self) -> &crate::scrollback::ScrollbackBuffer {
         &self.screen.scrollback
+    }
+
+    /// Absolute logical rows (scrollback first, then the live grid) that begin a shell prompt
+    /// (`OSC 133 ; A`), oldest first. Empty unless a shell-integration script is emitting OSC
+    /// 133. Built in one O(total_rows) sweep; the result is tiny (one entry per prompt).
+    fn prompt_rows(&self) -> Vec<usize> {
+        let sb_len = self.screen.scrollback.total_rows();
+        let mut rows = Vec::new();
+        for (i, row) in self.screen.scrollback.iter_rows().enumerate() {
+            if row.prompt == PromptMark::Prompt {
+                rows.push(i);
+            }
+        }
+        for r in 0..self.screen.grid.rows() {
+            if self
+                .screen
+                .grid
+                .row(r)
+                .is_some_and(|row| row.prompt == PromptMark::Prompt)
+            {
+                rows.push(sb_len + r);
+            }
+        }
+        rows
+    }
+
+    /// Scroll the viewport so the previous (older) shell prompt sits at the top of the screen.
+    /// "Previous" is the nearest prompt strictly above the current top line, so repeated calls
+    /// walk back through command history one prompt at a time. Returns whether the viewport
+    /// moved (false when there is no older prompt, or it is already at the top).
+    pub fn scroll_to_prev_prompt(&mut self) -> bool {
+        let top = self.viewport_top_logical();
+        let Some(&target) = self.prompt_rows().iter().rev().find(|&&r| r < top) else {
+            return false;
+        };
+        self.scroll_viewport_to_logical_top(target)
+    }
+
+    /// Mirror of [`Self::scroll_to_prev_prompt`] toward newer prompts. The nearest prompt
+    /// strictly below the current top is brought to the top (or as close as the bottom of the
+    /// buffer allows). Returns whether the viewport moved.
+    pub fn scroll_to_next_prompt(&mut self) -> bool {
+        let top = self.viewport_top_logical();
+        let Some(&target) = self.prompt_rows().iter().find(|&&r| r > top) else {
+            return false;
+        };
+        self.scroll_viewport_to_logical_top(target)
+    }
+
+    /// Absolute logical row currently shown at the top of the viewport. The renderer maps
+    /// visible row 0 to `scrollback_len - viewport_offset` (see [`Self::visible_row_cells`]).
+    fn viewport_top_logical(&self) -> usize {
+        self.screen
+            .scrollback
+            .total_rows()
+            .saturating_sub(self.screen.grid.viewport_offset())
+    }
+
+    /// Scroll so absolute logical row `logical_row` is the top visible row, clamped to the
+    /// scrollable range. Returns whether the offset changed.
+    fn scroll_viewport_to_logical_top(&mut self, logical_row: usize) -> bool {
+        let sb_len = self.screen.scrollback.total_rows();
+        // offset measured up from the bottom; row `sb_len` (first grid row) is offset 0.
+        let new_offset = sb_len.saturating_sub(logical_row);
+        let current = self.screen.grid.viewport_offset();
+        if new_offset == current {
+            return false;
+        }
+        self.screen
+            .grid
+            .scroll_viewport(new_offset as isize - current as isize);
+        // `scroll_viewport` clamps to the max offset; report movement against the real result.
+        self.screen.grid.viewport_offset() != current
     }
 
     /// Extract the text covered by `selection` (in absolute logical coordinates). Rows are
@@ -3025,7 +3099,33 @@ impl Performer<'_> {
                         .push(TerminalEvent::ClipboardWrite { primary, text });
                 }
             }
+            // OSC 133 = FinalTerm/iTerm2 semantic prompts. Form: `133 ; <letter> [; key=val …]`.
+            // The subcommand is the first byte of the second field:
+            //   A = prompt start  · B = prompt end / input start
+            //   C = command output start  · D[;exit] = command end
+            // We record A (prompt) and C (output) on the cursor's row so jump-to-prompt can
+            // navigate them; the row mark rides into scrollback with the row. B and D carry no
+            // row geometry we need yet, but are recognized so they are not treated as unknown.
+            133 => {
+                if let Some(&letter) = params.get(1).and_then(|p| p.first()) {
+                    match letter {
+                        b'A' => self.mark_prompt_row(PromptMark::Prompt),
+                        b'C' => self.mark_prompt_row(PromptMark::Output),
+                        b'B' | b'D' => {}
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// Tag the cursor's current row with a semantic prompt mark (OSC 133). Marking the row
+    /// dirty is harmless and keeps any future prompt-aware rendering correct.
+    fn mark_prompt_row(&mut self, mark: PromptMark) {
+        let row = self.cursor.row;
+        if let Some(r) = self.screen.grid.row_mut(row) {
+            r.prompt = mark;
         }
     }
 
@@ -3451,6 +3551,104 @@ mod parser_regression_tests {
         let mut t = run(b"\x1b]9;notification\x07");
         assert!(t.take_events().is_empty());
         assert_eq!(t.title(), None);
+    }
+
+    // ----- OSC 133 semantic prompts + jump-to-prompt -----
+
+    #[test]
+    fn osc133_marks_prompt_and_output_rows() {
+        // `133;A` marks the cursor's row as a prompt start.
+        let t = run(b"\x1b]133;A\x07");
+        assert_eq!(t.screen.grid.row(0).unwrap().prompt, PromptMark::Prompt);
+
+        // `133;C` (after moving the cursor) marks the output start on that row.
+        let mut t = Terminal::new(4, 10);
+        t.process(b"\x1b[2;1H"); // cursor to logical row 1
+        t.process(b"\x1b]133;C\x07");
+        assert_eq!(t.screen.grid.row(1).unwrap().prompt, PromptMark::Output);
+        // Untouched rows keep no mark.
+        assert_eq!(t.screen.grid.row(0).unwrap().prompt, PromptMark::None);
+    }
+
+    #[test]
+    fn osc133_marks_prompt_with_extra_params() {
+        // Other shell integrations (Ghostty/iTerm/starship) emit a richer A with parameters
+        // such as `cl=line;aid=<pid>`. The subcommand is still the first param field, so the
+        // extra `;`-separated fields must be ignored, not break the mark.
+        let t = run(b"\x1b]133;A;redraw=last;cl=line;aid=12345\x07");
+        assert_eq!(t.screen.grid.row(0).unwrap().prompt, PromptMark::Prompt);
+        // ST-terminated form is equally accepted.
+        let t = run(b"\x1b]133;A;k=i\x1b\\");
+        assert_eq!(t.screen.grid.row(0).unwrap().prompt, PromptMark::Prompt);
+    }
+
+    #[test]
+    fn osc133_prompt_end_and_command_end_are_recognized_noops() {
+        // B (prompt end) and D (command end + exit code) parse without marking the row or
+        // emitting an event — they are recognized, not "unknown".
+        let mut t = run(b"\x1b]133;B\x07\x1b]133;D;0\x07");
+        assert_eq!(t.screen.grid.row(0).unwrap().prompt, PromptMark::None);
+        assert!(t.take_events().is_empty());
+    }
+
+    #[test]
+    fn osc133_prompt_mark_rides_into_scrollback() {
+        // A prompt-marked row that scrolls off the top keeps its mark in scrollback.
+        let mut t = Terminal::new(2, 10);
+        t.process(b"\x1b]133;A\x07first\r\n"); // row 0 marked, then advance
+        t.process(b"second\r\n"); // scrolls row 0 ("first", Prompt) into scrollback
+        t.process(b"third\r\n"); // and again
+        assert!(t.screen.scrollback.total_rows() >= 1);
+        let evicted = t.screen.scrollback.row(0).unwrap();
+        assert_eq!(evicted.prompt, PromptMark::Prompt);
+        assert_eq!(evicted.cells[0].character, 'f');
+    }
+
+    #[test]
+    fn jump_to_prompt_walks_history() {
+        // Three prompt lines on a 3-row grid: the oldest scrolls into scrollback.
+        let mut t = Terminal::new(3, 10);
+        for label in ["aaa", "bbb", "ccc"] {
+            t.process(b"\x1b]133;A\x07");
+            t.process(label.as_bytes());
+            t.process(b"\r\n");
+        }
+        // One row evicted; "aaa" lives in scrollback, "bbb"/"ccc" still on the grid.
+        assert_eq!(t.screen.scrollback.total_rows(), 1);
+        assert_eq!(t.viewport_offset(), 0);
+
+        // Previous prompt scrolls the scrollback "aaa" prompt to the top.
+        assert!(t.scroll_to_prev_prompt());
+        assert_eq!(t.viewport_offset(), 1);
+        assert_eq!(top_visible_text(&t), "aaa");
+
+        // Nothing older: a second call is a no-op.
+        assert!(!t.scroll_to_prev_prompt());
+        assert_eq!(t.viewport_offset(), 1);
+
+        // Next prompt walks back down to "bbb" at the top.
+        assert!(t.scroll_to_next_prompt());
+        assert_eq!(t.viewport_offset(), 0);
+        assert_eq!(top_visible_text(&t), "bbb");
+    }
+
+    #[test]
+    fn jump_to_prompt_without_marks_is_noop() {
+        let mut t = Terminal::new(4, 10);
+        t.process(b"plain output\r\nno marks here\r\n");
+        assert!(!t.scroll_to_prev_prompt());
+        assert!(!t.scroll_to_next_prompt());
+    }
+
+    /// Trimmed text of the row currently shown at the top of the viewport.
+    fn top_visible_text(t: &Terminal) -> String {
+        let cells = t.visible_row_cells(0).unwrap();
+        cells
+            .iter()
+            .map(|c| c.character)
+            .collect::<String>()
+            .trim_end_matches(' ')
+            .to_string()
     }
 
     // ----- ESC / RIS / string controls -----

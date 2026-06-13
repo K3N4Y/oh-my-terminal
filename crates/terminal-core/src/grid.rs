@@ -4,6 +4,22 @@ use crate::cell::Cell;
 /// base, which stays in `Cell::character`) of the cluster at a given column.
 pub type GraphemeEntry = (u16, Box<[char]>);
 
+/// Semantic shell-prompt mark for a row, set from OSC 133 (FinalTerm/iTerm2) sequences.
+/// It rides with the row into scrollback (exactly like [`Row::wrapped`]), so prompt
+/// navigation keeps working across history. It is **best-effort**: a width-changing resize
+/// reflow rebuilds rows from scratch and drops these marks (jump-to-prompt simply finds
+/// nothing until the shell prints the next prompt).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PromptMark {
+    /// No semantic mark — the common case.
+    #[default]
+    None,
+    /// Row begins a shell prompt (`OSC 133 ; A`). The jump-to-prompt navigation target.
+    Prompt,
+    /// Row begins command output (`OSC 133 ; C`).
+    Output,
+}
+
 pub struct Row {
     pub cells: Vec<Cell>,
     pub styled: bool,
@@ -11,6 +27,9 @@ pub struct Row {
     /// because text overflowed the right edge (autowrap), rather than ending with an
     /// explicit line break. Used by reflow to re-join logical lines on resize.
     pub wrapped: bool,
+    /// Semantic prompt mark (OSC 133). [`PromptMark::None`] for the overwhelming majority
+    /// of rows; set only on the row where a shell prompt or command output begins.
+    pub prompt: PromptMark,
     /// Continuation codepoints of multi-codepoint grapheme clusters on this row, keyed by
     /// column (Ghostty's page-level grapheme map, adapted to rows). Empty — and unallocated —
     /// for the overwhelmingly common case of a row with no clusters; entries are few, so a
@@ -26,6 +45,7 @@ impl Row {
             cells: vec![Cell::default(); cols],
             styled: false,
             wrapped: false,
+            prompt: PromptMark::None,
             graphemes: Vec::new(),
         }
     }
@@ -65,6 +85,7 @@ impl Row {
         new_row.cells[..copy_cols].clone_from_slice(&self.cells[..copy_cols]);
         new_row.styled = self.styled;
         new_row.wrapped = self.wrapped;
+        new_row.prompt = self.prompt;
         if !self.graphemes.is_empty() {
             new_row.graphemes = self
                 .graphemes

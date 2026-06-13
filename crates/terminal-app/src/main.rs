@@ -11,6 +11,7 @@ use terminal_app::input::{
 use terminal_app::keybinds::Action;
 use terminal_app::layout::{LayoutState, PaneId};
 use terminal_app::pane::Pane;
+use terminal_app::shell_integration::ShellIntegration;
 use terminal_app::tab::Tab;
 use terminal_app::window_chrome::apply_window_chrome;
 use terminal_core::{MouseMode, SearchMatch, Selection, SelectionPoint, TerminalEvent};
@@ -87,6 +88,9 @@ struct App {
     /// The scrollback search in progress, if any. Keyboard input is captured by the
     /// search bar while this is set and the searched pane keeps focus.
     search: Option<SearchState>,
+    /// Prepared shell integration (OSC 133 injection). `None` until `resumed` builds it from
+    /// config; decorates every spawned shell command via `apply_shell_integration`.
+    shell_integration: Option<ShellIntegration>,
     /// Handle to wake the (idle, `Wait`-blocked) event loop. Cloned into a `Send + Sync`
     /// closure for each spawned pane's reader thread so async PTY output gets drained and
     /// rendered promptly instead of waiting for the next unrelated window event.
@@ -114,6 +118,7 @@ impl App {
             hovered_link: None,
             cursor_is_pointer: false,
             search: None,
+            shell_integration: None,
             proxy,
         }
     }
@@ -263,7 +268,8 @@ impl App {
         }
     }
 
-    /// Build the default shell command, inheriting the focused pane's working directory.
+    /// Build the default shell command, inheriting the focused pane's working directory and
+    /// applying shell integration.
     fn inherited_shell_command(&self) -> CommandSpec {
         let cwd = self
             .active_index()
@@ -272,7 +278,17 @@ impl App {
         if let Some(dir) = cwd {
             command = command.cwd(dir);
         }
-        command
+        self.apply_shell_integration(command)
+    }
+
+    /// Decorate a shell command with OSC 133 integration, if it was prepared and enabled.
+    /// A no-op (returns the command unchanged) when integration is off or the shell is
+    /// unrecognized.
+    fn apply_shell_integration(&self, command: CommandSpec) -> CommandSpec {
+        match &self.shell_integration {
+            Some(integration) => integration.apply(command),
+            None => command,
+        }
     }
 
     /// Sync the OS window title to the active tab's title, if a window exists.
@@ -1183,6 +1199,29 @@ impl App {
                 self.request_redraw();
                 true
             }
+            Action::PrevPrompt | Action::NextPrompt => {
+                // Jump the viewport between OSC 133 shell-prompt marks. A no-op (no marks, or
+                // already at the end) leaves the viewport untouched. Always consumed: this is a
+                // deliberate navigation chord, not something the program should receive.
+                let Some(ai) = self.active_index() else {
+                    return true;
+                };
+                let moved = {
+                    let mut term = self.current_tab().panes[ai].terminal.lock().unwrap();
+                    if action == Action::PrevPrompt {
+                        term.scroll_to_prev_prompt()
+                    } else {
+                        term.scroll_to_next_prompt()
+                    }
+                };
+                if moved {
+                    let tab = self.current_tab_mut();
+                    tab.panes[ai].redraw_pending = true;
+                    tab.panes[ai].full_redraw_pending = true;
+                    self.request_redraw();
+                }
+                true
+            }
         }
     }
 }
@@ -1215,6 +1254,8 @@ impl ApplicationHandler for App {
         background[3] = config.window.opacity;
         let palette = config.palette.clone();
         let pane_chrome = config.panes.clone();
+        // Materialize the shell-integration scripts (if enabled) before the first shell spawns.
+        self.shell_integration = Some(ShellIntegration::prepare(config.shell_integration));
         self.config = Some(config);
 
         // Sets `self.font_metrics` and `self.fonts` for the initial scale factor.
@@ -1247,8 +1288,8 @@ impl ApplicationHandler for App {
         let pty_size = pane_terminal_size(content_area, metrics);
         let id = self.alloc_id();
         let wakeup = self.make_wakeup();
-        let mut pane = match Pane::spawn(id, palette, Self::default_shell(), pty_size, area, wakeup)
-        {
+        let command = self.apply_shell_integration(Self::default_shell());
+        let mut pane = match Pane::spawn(id, palette, command, pty_size, area, wakeup) {
             Ok(p) => p,
             Err(e) => {
                 print_error_chain(e.as_ref());
