@@ -940,7 +940,13 @@ impl Terminal {
                 // No autowrap: every further character overwrites the last column, so only
                 // the final byte of the run survives there.
                 let last = run[run.len() - 1];
-                write_ascii_cells(&mut self.screen, row, right_edge, &[last], self.current_style_id);
+                write_ascii_cells(
+                    &mut self.screen,
+                    row,
+                    right_edge,
+                    &[last],
+                    self.current_style_id,
+                );
                 self.cursor.col = right_edge;
                 return;
             } else {
@@ -1113,8 +1119,7 @@ impl Terminal {
                         let valid_up_to = err.valid_up_to();
                         // The leading valid prefix is real text; decode it directly.
                         // SAFETY: `valid_up_to()` is by definition a valid-UTF-8 boundary.
-                        let valid =
-                            unsafe { std::str::from_utf8_unchecked(&rest[..valid_up_to]) };
+                        let valid = unsafe { std::str::from_utf8_unchecked(&rest[..valid_up_to]) };
                         for c in valid.chars() {
                             performer.put_char(c);
                         }
@@ -1375,7 +1380,10 @@ impl Terminal {
         let mut payload = &seq[2..];
         if payload.last() == Some(&0x07) {
             payload = &payload[..payload.len() - 1];
-        } else if payload.len() >= 2 && payload[payload.len() - 2] == 0x1B && payload[payload.len() - 1] == b'\\' {
+        } else if payload.len() >= 2
+            && payload[payload.len() - 2] == 0x1B
+            && payload[payload.len() - 1] == b'\\'
+        {
             payload = &payload[..payload.len() - 2];
         }
 
@@ -2191,9 +2199,8 @@ impl Performer<'_> {
             // Anything that is not a plain advancing write goes through the per-char path,
             // which owns the exact ZWJ / zero-width / skin-tone / wrap-arming semantics.
             let width = printable_width(c);
-            let simple = !*self.pending_zwj
-                && width != 0
-                && !(width == 2 && is_skin_tone_modifier(c));
+            let simple =
+                !*self.pending_zwj && width != 0 && !(width == 2 && is_skin_tone_modifier(c));
             if !simple || !*self.autowrap {
                 self.put_char(c);
                 pos += c.len_utf8();
@@ -2210,8 +2217,7 @@ impl Performer<'_> {
                 continue;
             }
             let col = self.cursor.col;
-            let (right_edge, _) =
-                wrap_bounds(col, cols, *self.scroll_left, *self.scroll_right);
+            let (right_edge, _) = wrap_bounds(col, cols, *self.scroll_left, *self.scroll_right);
             if col > right_edge || col + width > right_edge + 1 {
                 // No room for even one width-`w` char at the cursor: let `put_char` arm the
                 // wrap (or drop, when autowrap is off — handled above) and re-evaluate.
@@ -2997,8 +3003,10 @@ impl Performer<'_> {
                 };
                 let link_id = self.hyperlinks.intern(id_param, &uri);
                 self.current_style.hyperlink_id = link_id;
-                *self.current_style_id =
-                    self.screen.styles.lookup_or_insert(self.current_style.clone());
+                *self.current_style_id = self
+                    .screen
+                    .styles
+                    .lookup_or_insert(self.current_style.clone());
             }
             // OSC 52 = clipboard. Form: `52 ; <selection> ; <base64 | ?>`.
             // We honor writes; read requests (`?`) are ignored, since exposing the host
@@ -3046,9 +3054,7 @@ fn join_osc_params(params: &[&[u8]]) -> String {
 /// Extract the `id=` value from an OSC 8 params field (`key=value` pairs separated
 /// by `:`, e.g. `id=foo:bar=baz`). Returns `None` if no `id` key is present.
 fn parse_hyperlink_id(params: &str) -> Option<&str> {
-    params
-        .split(':')
-        .find_map(|kv| kv.strip_prefix("id="))
+    params.split(':').find_map(|kv| kv.strip_prefix("id="))
 }
 
 /// Parse an OSC 7 `file://host/path` URI into a percent-decoded filesystem path.
@@ -3323,8 +3329,16 @@ mod parser_regression_tests {
         ];
         for case in ignore_cases {
             let mut t = run(case);
-            assert_eq!(row(&t, 0), "Z", "case {case:02x?}: only the 'Z' should print");
-            assert_eq!((t.cursor.row, t.cursor.col), (0, 1), "case {case:02x?}: cursor");
+            assert_eq!(
+                row(&t, 0),
+                "Z",
+                "case {case:02x?}: only the 'Z' should print"
+            );
+            assert_eq!(
+                (t.cursor.row, t.cursor.col),
+                (0, 1),
+                "case {case:02x?}: cursor"
+            );
             assert!(
                 t.take_responses().is_empty(),
                 "case {case:02x?}: ignored CSI must not reply"
@@ -3482,7 +3496,14 @@ mod parser_regression_tests {
         let head = t.screen.grid.cell(0, 0).unwrap();
         assert_eq!(head.character, '你');
         assert!(head.flags.contains(CellFlags::WIDE));
-        assert!(t.screen.grid.cell(0, 1).unwrap().flags.contains(CellFlags::WIDE_SPACER_TAIL));
+        assert!(
+            t.screen
+                .grid
+                .cell(0, 1)
+                .unwrap()
+                .flags
+                .contains(CellFlags::WIDE_SPACER_TAIL)
+        );
     }
 
     #[test]
@@ -3543,7 +3564,10 @@ mod parser_regression_tests {
         // incomplete codepoint at the end of input → buffered, emits nothing.
         assert_eq!(row(&run(b"hi\x80\x1b[1mbold\x1b[m\xE6\x97"), 0), "hibold");
         // Cursor-home, valid emoji (wide), lone C1 (dropped), text.
-        assert_eq!(row_chars(&run(b"\x1b[H\xF0\x9F\x98\x80\x80done"), 0), "😀done");
+        assert_eq!(
+            row_chars(&run(b"\x1b[H\xF0\x9F\x98\x80\x80done"), 0),
+            "😀done"
+        );
     }
 
     // ----- Split UTF-8 codepoints carried across runs and process() calls -----
@@ -3672,11 +3696,25 @@ mod parser_regression_tests {
         // distinct width, so the bulk writer flushes at every width change.
         let t = run("你ω好".as_bytes());
         assert_eq!(t.screen.grid.cell(0, 0).unwrap().character, '你');
-        assert!(t.screen.grid.cell(0, 0).unwrap().flags.contains(CellFlags::WIDE));
+        assert!(
+            t.screen
+                .grid
+                .cell(0, 0)
+                .unwrap()
+                .flags
+                .contains(CellFlags::WIDE)
+        );
         assert_eq!(t.screen.grid.cell(0, 2).unwrap().character, 'ω');
         assert!(t.screen.grid.cell(0, 2).unwrap().flags.is_empty());
         assert_eq!(t.screen.grid.cell(0, 3).unwrap().character, '好');
-        assert!(t.screen.grid.cell(0, 3).unwrap().flags.contains(CellFlags::WIDE));
+        assert!(
+            t.screen
+                .grid
+                .cell(0, 3)
+                .unwrap()
+                .flags
+                .contains(CellFlags::WIDE)
+        );
         assert_eq!(t.cursor.col, 5);
     }
 
@@ -3692,7 +3730,10 @@ mod parser_regression_tests {
         assert_eq!(t.screen.grid.cell(0, 1).unwrap().character, 'β');
         // The wide head at col 1 was overwritten; its tail at col 2 must no longer be a spacer.
         let tail = t.screen.grid.cell(0, 2).unwrap();
-        assert!(!tail.flags.contains(CellFlags::WIDE_SPACER_TAIL), "orphan tail must be cleared");
+        assert!(
+            !tail.flags.contains(CellFlags::WIDE_SPACER_TAIL),
+            "orphan tail must be cleared"
+        );
         assert_eq!(tail.character, ' ');
     }
 
@@ -3705,7 +3746,10 @@ mod parser_regression_tests {
         t.process(b"\x1b[1;2H"); // cursor to col 1 (the spacer tail)
         t.process("αβ".as_bytes()); // narrow over cols 1,2
         let head = t.screen.grid.cell(0, 0).unwrap();
-        assert!(!head.flags.contains(CellFlags::WIDE), "orphan wide head must be cleared");
+        assert!(
+            !head.flags.contains(CellFlags::WIDE),
+            "orphan wide head must be cleared"
+        );
         assert_eq!(t.screen.grid.cell(0, 1).unwrap().character, 'α');
         assert_eq!(t.screen.grid.cell(0, 2).unwrap().character, 'β');
     }
@@ -3795,7 +3839,14 @@ mod parser_regression_tests {
             g.sort_by_key(|(col, _)| *col);
             sidecars.push(g);
         }
-        (cells, sidecars, t.cursor.row, t.cursor.col, t.pending_wrap, t.pending_zwj)
+        (
+            cells,
+            sidecars,
+            t.cursor.row,
+            t.cursor.col,
+            t.pending_wrap,
+            t.pending_zwj,
+        )
     }
 
     /// The bulk run-writer must be byte-identical to the per-char path for any valid string,
@@ -3805,14 +3856,31 @@ mod parser_regression_tests {
         // A palette spanning every relevant class: ASCII, width-1 non-ASCII (Greek/Cyrillic/
         // Arabic), width-2 CJK/emoji, skin-tone modifier, ZWJ, combining marks, VS16, ZWSP.
         let palette: &[char] = &[
-            'a', 'Z', ' ', 'ω', 'Ω', 'П', 'и', 'ا', 'ل', // narrow
-            '你', '好', '日', '🚀', '🎉', '🦀', '👨', '👩', '👍', // wide
+            'a',
+            'Z',
+            ' ',
+            'ω',
+            'Ω',
+            'П',
+            'и',
+            'ا',
+            'ل', // narrow
+            '你',
+            '好',
+            '日',
+            '🚀',
+            '🎉',
+            '🦀',
+            '👨',
+            '👩',
+            '👍',        // wide
             '\u{1F3FD}', // skin tone (width-2 continuation)
             '\u{200D}',  // ZWJ
-            '\u{0301}', '\u{0308}', // combining marks (width 0)
-            '\u{FE0F}',  // VS16 (width 0)
-            '\u{200B}',  // ZWSP (width 0, dropped — not an extender)
-            '☂',         // width-1 base that VS16 can follow
+            '\u{0301}',
+            '\u{0308}', // combining marks (width 0)
+            '\u{FE0F}', // VS16 (width 0)
+            '\u{200B}', // ZWSP (width 0, dropped — not an extender)
+            '☂',        // width-1 base that VS16 can follow
         ];
         // Exhaustively cover short strings (lengths 0..=3) plus assorted longer ones, across a
         // spread of grid widths that put the wrap edge in different places.
@@ -3836,7 +3904,9 @@ mod parser_regression_tests {
         // A batch of longer random strings (length 3..=40).
         for _ in 0..2000 {
             let len = 3 + (next() as usize % 38);
-            let s: String = (0..len).map(|_| palette[next() as usize % palette.len()]).collect();
+            let s: String = (0..len)
+                .map(|_| palette[next() as usize % palette.len()])
+                .collect();
             strings.push(s);
         }
 
@@ -3928,7 +3998,11 @@ mod parser_regression_tests {
             let mut w = [b'A'; 8];
             w[0] = b;
             let expected = if printable { 8 } else { 0 };
-            assert_eq!(printable_ascii_run_len(&w), expected, "byte {b:#04x} at word[0]");
+            assert_eq!(
+                printable_ascii_run_len(&w),
+                expected,
+                "byte {b:#04x} at word[0]"
+            );
             assert_eq!(printable_ascii_run_len(&w), scalar_run_len(&w));
         }
     }
@@ -3961,7 +4035,11 @@ mod parser_regression_tests {
         // All-printable buffers of every length up to several words return the full length.
         for len in 0..=40usize {
             let buf = vec![b'#'; len];
-            assert_eq!(printable_ascii_run_len(&buf), len, "all-printable len {len}");
+            assert_eq!(
+                printable_ascii_run_len(&buf),
+                len,
+                "all-printable len {len}"
+            );
         }
         // The printable-range endpoints 0x20 and 0x7E must themselves count as printable.
         assert_eq!(printable_ascii_run_len(&[0x20; 8]), 8);
@@ -4014,7 +4092,10 @@ mod parser_regression_tests {
         }
         // Mask is exactly zero iff the whole word is printable.
         assert_eq!(nonprintable_byte_mask(u64::from_le_bytes(*b"ABCDEFGH")), 0);
-        assert_ne!(nonprintable_byte_mask(u64::from_le_bytes(*b"ABCD\x7FFGH")), 0);
+        assert_ne!(
+            nonprintable_byte_mask(u64::from_le_bytes(*b"ABCD\x7FFGH")),
+            0
+        );
     }
 
     #[test]
@@ -4026,10 +4107,12 @@ mod parser_regression_tests {
         let buffers: &[&[u8]] = &[
             b"The quick brown fox jumps over the lazy dog 0123456789 and then some more text!\n",
             b"hi",
-            b"\x1b[31m",            // would never reach the scan whole, but exercises bytes
+            b"\x1b[31m", // would never reach the scan whole, but exercises bytes
             b"a\nb\tc\rd\x08e",
             b"line with DEL\x7Fhere and a C1 \x90 byte then more",
-            &[0x20, 0x7E, 0x1F, 0x7F, 0x80, 0x41, 0x00, 0xFF, 0x42, 0x43, 0x44, 0x45],
+            &[
+                0x20, 0x7E, 0x1F, 0x7F, 0x80, 0x41, 0x00, 0xFF, 0x42, 0x43, 0x44, 0x45,
+            ],
             b"",
             b" ",
             b"\x7F",

@@ -118,11 +118,7 @@ impl Grid {
     fn phys(&self, logical: usize) -> usize {
         let i = self.start + logical;
         let len = self.rows.len();
-        if i >= len {
-            i - len
-        } else {
-            i
-        }
+        if i >= len { i - len } else { i }
     }
 
     /// Shared body of [`Grid::row`]/[`Grid::cell`]: logical-to-physical lookup

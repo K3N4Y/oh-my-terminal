@@ -273,7 +273,10 @@ fn glyph_instance_carries_absolute_atlas_pixel_coordinates() {
     assert_eq!(g.atlas_min, [atlas.x as f32, atlas.y as f32]);
     assert_eq!(
         g.atlas_max,
-        [(atlas.x + atlas.width) as f32, (atlas.y + atlas.height) as f32]
+        [
+            (atlas.x + atlas.width) as f32,
+            (atlas.y + atlas.height) as f32
+        ]
     );
     // Sanity: the coordinates are in pixel space (>1 for any real glyph), not the
     // 0..1 range a normalized UV would occupy in a 1024-wide atlas.

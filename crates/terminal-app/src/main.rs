@@ -322,7 +322,14 @@ impl App {
             height: 0,
         };
         let wakeup = self.make_wakeup();
-        match Pane::spawn(new_id, palette, command, placeholder, placeholder_rect, wakeup) {
+        match Pane::spawn(
+            new_id,
+            palette,
+            command,
+            placeholder,
+            placeholder_rect,
+            wakeup,
+        ) {
             Ok(pane) => {
                 let tab = self.current_tab_mut();
                 tab.panes.push(pane);

@@ -1949,9 +1949,15 @@ fn osc8_hyperlink_applies_id_to_printed_cells_and_closes() {
     terminal.process(b"\x1b]8;;https://example.com\x1b\\ab\x1b]8;;\x1b\\c");
 
     let grid = terminal.grid();
-    let id_a = terminal.style(grid.cell(0, 0).unwrap().style_id).hyperlink_id;
-    let id_b = terminal.style(grid.cell(0, 1).unwrap().style_id).hyperlink_id;
-    let id_c = terminal.style(grid.cell(0, 2).unwrap().style_id).hyperlink_id;
+    let id_a = terminal
+        .style(grid.cell(0, 0).unwrap().style_id)
+        .hyperlink_id;
+    let id_b = terminal
+        .style(grid.cell(0, 1).unwrap().style_id)
+        .hyperlink_id;
+    let id_c = terminal
+        .style(grid.cell(0, 2).unwrap().style_id)
+        .hyperlink_id;
 
     assert_ne!(id_a, 0);
     assert_eq!(id_a, id_b);
@@ -1966,8 +1972,12 @@ fn osc8_hyperlink_survives_sgr_reset() {
     terminal.process(b"\x1b]8;;https://example.com\x1b\\a\x1b[0mb");
 
     let grid = terminal.grid();
-    let id_a = terminal.style(grid.cell(0, 0).unwrap().style_id).hyperlink_id;
-    let id_b = terminal.style(grid.cell(0, 1).unwrap().style_id).hyperlink_id;
+    let id_a = terminal
+        .style(grid.cell(0, 0).unwrap().style_id)
+        .hyperlink_id;
+    let id_b = terminal
+        .style(grid.cell(0, 1).unwrap().style_id)
+        .hyperlink_id;
     assert_ne!(id_a, 0);
     assert_eq!(id_a, id_b);
 }
@@ -1979,7 +1989,10 @@ fn osc8_hyperlink_uri_may_contain_semicolons() {
     let id = terminal
         .style(terminal.grid().cell(0, 0).unwrap().style_id)
         .hyperlink_id;
-    assert_eq!(terminal.hyperlink_uri(id), Some("https://example.com/a;b;c"));
+    assert_eq!(
+        terminal.hyperlink_uri(id),
+        Some("https://example.com/a;b;c")
+    );
 }
 
 #[test]
@@ -1994,5 +2007,8 @@ fn hyperlink_at_gathers_same_id_spans() {
     assert_eq!(link.spans[0].start_col, 0);
     assert_eq!(link.spans[0].end_col, 1);
 
-    assert!(terminal.hyperlink_at(0, 5).is_none(), "blank cell has no link");
+    assert!(
+        terminal.hyperlink_at(0, 5).is_none(),
+        "blank cell has no link"
+    );
 }

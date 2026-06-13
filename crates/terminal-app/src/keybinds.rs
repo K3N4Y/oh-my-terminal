@@ -113,10 +113,7 @@ impl Keybinding {
             key = Some(parse_key(&token)?);
         }
 
-        Some(Keybinding {
-            mods,
-            key: key?,
-        })
+        Some(Keybinding { mods, key: key? })
     }
 }
 

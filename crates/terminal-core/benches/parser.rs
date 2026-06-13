@@ -43,8 +43,12 @@ fn colored_text_fixture() -> Vec<u8> {
 /// Represents TUI apps (vim, htop, ncurses) whose output is mostly control sequences.
 fn csi_heavy_fixture() -> Vec<u8> {
     fn push_decimal(out: &mut Vec<u8>, n: u8) {
-        if n >= 100 { out.push(b'0' + n / 100); }
-        if n >= 10  { out.push(b'0' + (n / 10) % 10); }
+        if n >= 100 {
+            out.push(b'0' + n / 100);
+        }
+        if n >= 10 {
+            out.push(b'0' + (n / 10) % 10);
+        }
         out.push(b'0' + n % 10);
     }
 

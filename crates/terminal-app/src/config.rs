@@ -108,7 +108,8 @@ impl Config {
                 continue;
             };
 
-            if action_name.eq_ignore_ascii_case("unbind") || action_name.eq_ignore_ascii_case("none")
+            if action_name.eq_ignore_ascii_case("unbind")
+                || action_name.eq_ignore_ascii_case("none")
             {
                 keymap.unbind(&bind);
                 continue;
@@ -598,7 +599,10 @@ focused_alpha = 1.2
         // The bogus action chord was not bound.
         assert_eq!(config.keymap.lookup(mods, &char_key("x")), None);
         // Surviving defaults are untouched.
-        assert_eq!(config.keymap.lookup(mods, &char_key("c")), Some(Action::Copy));
+        assert_eq!(
+            config.keymap.lookup(mods, &char_key("c")),
+            Some(Action::Copy)
+        );
     }
 
     #[test]
@@ -609,7 +613,10 @@ size = 12.0
 "#;
         let config = Config::parse(toml);
         let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
-        assert_eq!(config.keymap.lookup(mods, &char_key("c")), Some(Action::Copy));
+        assert_eq!(
+            config.keymap.lookup(mods, &char_key("c")),
+            Some(Action::Copy)
+        );
         assert_eq!(
             config.keymap.lookup(mods, &Key::Named(NamedKey::Enter)),
             Some(Action::Split)

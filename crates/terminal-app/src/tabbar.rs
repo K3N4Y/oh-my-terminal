@@ -135,7 +135,10 @@ pub fn build_tab_bar(
                     size: [atlas.width as f32, atlas.height as f32],
                     // Absolute atlas pixels; the shader normalizes by atlas size.
                     atlas_min: [atlas.x as f32, atlas.y as f32],
-                    atlas_max: [(atlas.x + atlas.width) as f32, (atlas.y + atlas.height) as f32],
+                    atlas_max: [
+                        (atlas.x + atlas.width) as f32,
+                        (atlas.y + atlas.height) as f32,
+                    ],
                     color,
                 });
             }

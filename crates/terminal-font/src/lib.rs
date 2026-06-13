@@ -513,7 +513,8 @@ impl FontSystem {
             // A glyph taller/wider than the *maxed-out* atlas can never fit; bail
             // immediately so we fall back to the replacement glyph instead of
             // looping. (At realistic font sizes this never triggers.)
-            self.grow_atlas().map_err(|AtlasFull| FontError::AtlasFull)?;
+            self.grow_atlas()
+                .map_err(|AtlasFull| FontError::AtlasFull)?;
         }
     }
 
@@ -604,8 +605,8 @@ mod tests {
     /// yields sane (positive) cell metrics for all four styles.
     #[test]
     fn embedded_font_loads_with_metrics() {
-        let fonts = FontSystem::load_default(EMBEDDED_FONT_FAMILY, 28.0)
-            .expect("embedded font must load");
+        let fonts =
+            FontSystem::load_default(EMBEDDED_FONT_FAMILY, 28.0).expect("embedded font must load");
         let metrics = fonts.metrics();
         assert!(metrics.cell_width > 0.0);
         assert!(metrics.cell_height > 0.0);

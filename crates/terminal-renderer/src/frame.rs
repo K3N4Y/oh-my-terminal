@@ -536,7 +536,10 @@ impl FrameBuilder {
                         position: [x, y],
                         size: [w, h],
                         atlas_min: [atlas.x as f32, atlas.y as f32],
-                        atlas_max: [(atlas.x + atlas.width) as f32, (atlas.y + atlas.height) as f32],
+                        atlas_max: [
+                            (atlas.x + atlas.width) as f32,
+                            (atlas.y + atlas.height) as f32,
+                        ],
                         color: fg_color,
                     });
                 }

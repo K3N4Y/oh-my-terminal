@@ -75,8 +75,24 @@ fn grow_doubles_size_and_keeps_existing_coords_then_allocates() {
     // can take another 40-wide glyph.
     let a = atlas.allocate(40, 32).unwrap();
     let b = atlas.allocate(64, 32).unwrap();
-    assert_eq!(a, AtlasEntry { x: 0, y: 0, width: 40, height: 32 });
-    assert_eq!(b, AtlasEntry { x: 0, y: 32, width: 64, height: 32 });
+    assert_eq!(
+        a,
+        AtlasEntry {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 32
+        }
+    );
+    assert_eq!(
+        b,
+        AtlasEntry {
+            x: 0,
+            y: 32,
+            width: 64,
+            height: 32
+        }
+    );
     assert!(
         atlas.allocate(40, 32).is_none(),
         "atlas should be full before growing"
@@ -89,8 +105,24 @@ fn grow_doubles_size_and_keeps_existing_coords_then_allocates() {
 
     // ...and the previously returned coordinates are byte-for-byte identical:
     // the renderer's cached pixel coords must survive a grow untouched.
-    assert_eq!(a, AtlasEntry { x: 0, y: 0, width: 40, height: 32 });
-    assert_eq!(b, AtlasEntry { x: 0, y: 32, width: 64, height: 32 });
+    assert_eq!(
+        a,
+        AtlasEntry {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 32
+        }
+    );
+    assert_eq!(
+        b,
+        AtlasEntry {
+            x: 0,
+            y: 32,
+            width: 64,
+            height: 32
+        }
+    );
 
     // A fresh allocation that did not fit before now succeeds in the new space.
     let c = atlas.allocate(40, 32).unwrap();
