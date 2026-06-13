@@ -1029,10 +1029,12 @@ impl Terminal {
                     i += 1;
                 }
                 _ => {
+                    // Gather the maximal run of bytes `>= 0x80` (the UTF-8 multibyte stretch).
+                    // SWAR finds the boundary 8 bytes at a time; mirror of the printable-ASCII
+                    // scan above. The per-char decode in `put_utf8_run` dominates this gather,
+                    // so the win here is small, but it is the same cheap win as the ASCII side.
                     let start = i;
-                    while i < bytes.len() && bytes[i] >= 0x80 {
-                        i += 1;
-                    }
+                    i += non_ascii_run_len(&bytes[i..]);
                     let run = &bytes[start..i];
                     // Inline UTF-8 decode of the multibyte text run.
                     self.put_utf8_run(run);
@@ -1509,6 +1511,39 @@ fn nonprintable_byte_mask(word: u64) -> u64 {
     let gt_0x7e = guarded.wrapping_sub(ONES.wrapping_mul(0x7F));
     // Non-printable lane bit 7 = NOT(>=0x20) OR (>0x7E) OR (high bit set in the raw byte).
     (!ge_0x20 | gt_0x7e | word) & HIGH
+}
+
+/// Length of the leading run of non-ASCII bytes (`>= 0x80`) in `s`: the index of the first
+/// byte that is `< 0x80`, or `s.len()` if every byte is `>= 0x80`.
+///
+/// Byte-for-byte equivalent to `s.iter().take_while(|&&b| b >= 0x80).count()`; the caller in
+/// [`Terminal::process_plain_text`] (the multibyte run-gather in the `_` arm) depends on that
+/// exact semantics. The mirror of [`printable_ascii_run_len`] for the opposite predicate, but
+/// simpler: a byte is ASCII iff its high bit is clear, a pure per-lane high-bit test with no
+/// cross-lane borrow, so the word step is a single mask. Processes 8 bytes per step via SWAR;
+/// slices shorter than 8 bytes skip the loop and fall straight to the scalar tail.
+///
+/// Verified exhaustively against the scalar definition over all 256 first bytes and all
+/// boundary-straddling words in the `non_ascii_run_len_*` tests.
+#[inline]
+fn non_ascii_run_len(s: &[u8]) -> usize {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut i = 0;
+    while i + 8 <= s.len() {
+        let word = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
+        // A byte is ASCII (`< 0x80`) iff its high bit is 0, i.e. set in `!word & HIGH`. The
+        // first such set bit marks the first ASCII byte; little-endian byte index = tz / 8.
+        let ascii = !word & HIGH;
+        if ascii != 0 {
+            return i + (ascii.trailing_zeros() as usize) / 8;
+        }
+        i += 8;
+    }
+    // Scalar tail (and the whole slice when len < 8).
+    while i < s.len() && s[i] >= 0x80 {
+        i += 1;
+    }
+    i
 }
 
 // Called once per character on the parser hot path. The explicit arms answer for the
@@ -3567,6 +3602,128 @@ mod parser_regression_tests {
                 if matches!(buf[i], 0x20..=0x7E) {
                     let n = printable_ascii_run_len(&buf[i..]);
                     assert_eq!(n, scalar_run_len(&buf[i..]), "buf {buf:?} at {i}");
+                    assert!(n >= 1);
+                    i += n;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    /// The exact behavior the SWAR non-ASCII scan must reproduce: count leading bytes `>= 0x80`.
+    fn scalar_non_ascii_run_len(s: &[u8]) -> usize {
+        s.iter().take_while(|&&b| b >= 0x80).count()
+    }
+
+    #[test]
+    fn non_ascii_run_len_all_256_first_byte() {
+        // Every possible first byte: a leading `>= 0x80` byte must be counted; any byte `< 0x80`
+        // terminates the run at length 0. Tested both alone (scalar path) and as the first byte
+        // of a full 8-byte word (SWAR word path + little-endian trailing_zeros() index).
+        for b in 0u16..=255 {
+            let b = b as u8;
+            let non_ascii = b >= 0x80;
+
+            // Alone (len 1, scalar path).
+            assert_eq!(
+                non_ascii_run_len(&[b]),
+                scalar_non_ascii_run_len(&[b]),
+                "byte {b:#04x} alone",
+            );
+            assert_eq!(non_ascii_run_len(&[b]), usize::from(non_ascii));
+
+            // As the first byte of a full 8-byte word of non-ASCII bytes (0xE6 = a UTF-8 lead).
+            let mut w = [0xE6u8; 8];
+            w[0] = b;
+            let expected = if non_ascii { 8 } else { 0 };
+            assert_eq!(non_ascii_run_len(&w), expected, "byte {b:#04x} at word[0]");
+            assert_eq!(non_ascii_run_len(&w), scalar_non_ascii_run_len(&w));
+        }
+    }
+
+    #[test]
+    fn non_ascii_run_len_terminator_at_every_position() {
+        // A single ASCII (`< 0x80`) terminator placed at every index of an otherwise-all-non-ASCII
+        // buffer, for buffer lengths spanning the scalar path, exactly one word, multi-word, and
+        // word + tail. The returned length must equal the terminator's index. Covers the boundary
+        // terminator 0x7F, the C1 control 0x00 / 0x20, and the all-ASCII-bits 0x41 explicitly.
+        for &term in &[0x7Fu8, 0x00, 0x20, 0x41, 0x7E, 0x0A] {
+            for len in 1..=40usize {
+                for pos in 0..len {
+                    let mut buf = vec![0xBFu8; len]; // 0xBF: a UTF-8 continuation byte, >= 0x80
+                    buf[pos] = term;
+                    assert_eq!(
+                        non_ascii_run_len(&buf),
+                        pos,
+                        "term {term:#04x} at pos {pos} in len {len}",
+                    );
+                    assert_eq!(non_ascii_run_len(&buf), scalar_non_ascii_run_len(&buf));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_ascii_run_len_all_non_ascii_and_empty() {
+        assert_eq!(non_ascii_run_len(&[]), 0);
+        // All-non-ASCII buffers of every length up to several words return the full length.
+        for len in 0..=40usize {
+            let buf = vec![0x80u8; len];
+            assert_eq!(non_ascii_run_len(&buf), len, "all-non-ascii len {len}");
+        }
+        // The non-ASCII range endpoints 0x80 and 0xFF must themselves count as non-ASCII; the
+        // ASCII endpoint 0x7F must not.
+        assert_eq!(non_ascii_run_len(&[0x80; 8]), 8);
+        assert_eq!(non_ascii_run_len(&[0xFF; 8]), 8);
+        assert_eq!(non_ascii_run_len(&[0x7F; 8]), 0);
+    }
+
+    #[test]
+    fn non_ascii_run_len_straddling_word_boundary() {
+        // ASCII terminators landing right at and around the 8-byte word boundary (indices 6..=9),
+        // i.e. in the last byte of the first word, the first byte of the second word, etc.
+        for &term in &[0x7Fu8, 0x00, 0x41] {
+            for pos in 6..=9usize {
+                let mut buf = vec![0xE2u8; 16]; // 0xE2: a UTF-8 lead byte, >= 0x80
+                buf[pos] = term;
+                assert_eq!(
+                    non_ascii_run_len(&buf),
+                    pos,
+                    "term {term:#04x} straddling at pos {pos}",
+                );
+            }
+        }
+        // Multiple terminators: the run must end at the FIRST one regardless of later bytes.
+        let mut buf = vec![0x90u8; 16];
+        buf[10] = 0x00;
+        buf[3] = 0x41;
+        assert_eq!(non_ascii_run_len(&buf), 3);
+    }
+
+    #[test]
+    fn non_ascii_run_len_matches_scalar_on_fixture_and_realistic_buffers() {
+        // The scan must agree with the scalar definition on buffers shaped like real terminal
+        // output, including the exact utf8_heavy bench fixture line (CJK, emoji, Arabic broken
+        // by ASCII spaces and a newline). We walk each buffer the way process_plain_text does
+        // (gathering maximal `>= 0x80` runs) and assert every chosen split matches scalar.
+        let fixture_line = "日本語中文한국어 🚀🎉✨🔥💡 العربية 日本語中文한국어 🌍🦀🎯\n";
+        let buffers: &[&[u8]] = &[
+            fixture_line.as_bytes(),
+            "café résumé naïve\n".as_bytes(),
+            "🚀🎉✨🔥💡🌍🦀🎯".as_bytes(), // all-multibyte, no ASCII break
+            b"ascii then \xE6\x97\xA5\xE6\x9C\xAC then ascii",
+            &[0x80, 0x41, 0xFF, 0x42, 0x90, 0xBF, 0x20, 0xE2, 0x82, 0xAC],
+            b"",
+            b"\x80",
+            b"plain ascii only no high bytes",
+        ];
+        for buf in buffers {
+            let mut i = 0;
+            while i < buf.len() {
+                if buf[i] >= 0x80 {
+                    let n = non_ascii_run_len(&buf[i..]);
+                    assert_eq!(n, scalar_non_ascii_run_len(&buf[i..]), "buf {buf:?} at {i}");
                     assert!(n >= 1);
                     i += n;
                 } else {
