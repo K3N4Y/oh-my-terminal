@@ -992,9 +992,7 @@ impl Terminal {
                     // case and the per-char path's overhead (width lookup, wide-cell scan,
                     // double wrap_bounds, repeated bounds checks) dwarfs the actual cell write.
                     let start = i;
-                    while i < bytes.len() && matches!(bytes[i], 0x20..=0x7E) {
-                        i += 1;
-                    }
+                    i += printable_ascii_run_len(&bytes[i..]);
                     self.put_ascii_run(&bytes[start..i]);
                 }
                 0x0A..=0x0C => {
@@ -1452,6 +1450,65 @@ impl Terminal {
             hyperlinks: &mut self.hyperlinks,
         }
     }
+}
+
+/// Length of the leading run of printable-ASCII bytes (`0x20..=0x7E`) in `s`: the index of
+/// the first byte that is `< 0x20 || == 0x7F || >= 0x80`, or `s.len()` if all printable.
+///
+/// Byte-for-byte equivalent to `s.iter().take_while(|&&b| matches!(b, 0x20..=0x7E)).count()`;
+/// callers in [`Terminal::process_plain_text`] depend on that exact semantics. Processes 8
+/// bytes per step via SWAR so a long run (the dominant `cat largefile` / build-log case)
+/// resolves its boundary without a per-byte branch; tiny slices (e.g. the 2-byte `"hi"`
+/// payloads in TUI output) fall straight to the scalar loop and pay no word-setup cost.
+///
+/// The SWAR predicate is verified exhaustively against the scalar definition over all 256
+/// byte values and all boundary-straddling words in `printable_ascii_run_len_*` tests.
+#[inline]
+fn printable_ascii_run_len(s: &[u8]) -> usize {
+    let mut i = 0;
+    // SWAR over full 8-byte words. The scalar tail handles the remainder; slices shorter than
+    // 8 bytes skip the loop entirely and fall straight to the byte loop below (so the 2-byte
+    // text payloads in TUI/CSI output pay no word-setup cost).
+    while i + 8 <= s.len() {
+        let word = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
+        let bad = nonprintable_byte_mask(word);
+        if bad != 0 {
+            // First offending byte = lowest set flag; little-endian byte index = tz / 8.
+            return i + (bad.trailing_zeros() as usize) / 8;
+        }
+        i += 8;
+    }
+    // Scalar tail (and the whole slice when len < 8).
+    while i < s.len() && matches!(s[i], 0x20..=0x7E) {
+        i += 1;
+    }
+    i
+}
+
+/// SWAR predicate: for each byte lane of `word`, set the lane's high bit (`0x80`) iff that
+/// byte is NOT printable ASCII, i.e. `b < 0x20 || b == 0x7F || b >= 0x80` (equivalently
+/// `b < 0x20 || b > 0x7E`). All other (non-high) bits of the result are unspecified. Returns
+/// 0 iff all eight bytes are in `0x20..=0x7E`, so `trailing_zeros()/8` locates the first
+/// non-printable byte (little-endian).
+///
+/// Per-lane independent (no cross-lane borrow): each lane's low 7 bits are isolated and a
+/// guard high bit is set as a borrow sink before the two range subtractions, so a `b < 0x20`
+/// lane can never contaminate its neighbour. `b >= 0x80` is read straight off the raw word.
+/// Verified exhaustively, per lane against the scalar predicate over all 256 byte values and
+/// all backgrounds, in `nonprintable_byte_mask_matches_scalar_per_lane`.
+#[inline(always)]
+fn nonprintable_byte_mask(word: u64) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    // Each lane: 0x80 | (b & 0x7F). The guard bit 7 (>= 0x80) keeps every lane >= the
+    // subtrahends below, so neither subtract borrows out of its lane.
+    let guarded = (word & !HIGH) | HIGH;
+    // bit 7 set  <=> (b & 0x7F) >= 0x20  (lower-bound test on the low 7 bits).
+    let ge_0x20 = guarded.wrapping_sub(ONES.wrapping_mul(0x20));
+    // bit 7 set  <=> (b & 0x7F) == 0x7F  <=> (b & 0x7F) > 0x7E (upper-bound test).
+    let gt_0x7e = guarded.wrapping_sub(ONES.wrapping_mul(0x7F));
+    // Non-printable lane bit 7 = NOT(>=0x20) OR (>0x7E) OR (high bit set in the raw byte).
+    (!ge_0x20 | gt_0x7e | word) & HIGH
 }
 
 // Called once per character on the parser hot path. The explicit arms answer for the
@@ -3367,5 +3424,155 @@ mod parser_regression_tests {
         t.process(b"\x1bc");
         t.process(b"\x98\x80");
         assert_eq!(row(&t, 0), "");
+    }
+
+    // ----- printable_ascii_run_len: SWAR boundary scan vs the scalar definition -----
+
+    /// The exact behavior the SWAR scan must reproduce: count leading bytes in `0x20..=0x7E`.
+    fn scalar_run_len(s: &[u8]) -> usize {
+        s.iter().take_while(|&&b| matches!(b, 0x20..=0x7E)).count()
+    }
+
+    #[test]
+    fn printable_ascii_run_len_all_256_first_byte() {
+        // Every possible first byte: a leading printable byte must be counted; any of the three
+        // terminator classes (< 0x20, == 0x7F, >= 0x80) must give run length 0. We test the
+        // byte both alone and followed by known-printable bytes (so the SWAR word path runs).
+        for b in 0u16..=255 {
+            let b = b as u8;
+            let printable = matches!(b, 0x20..=0x7E);
+
+            // Alone (len 1, scalar path).
+            assert_eq!(
+                printable_ascii_run_len(&[b]),
+                scalar_run_len(&[b]),
+                "byte {b:#04x} alone",
+            );
+            assert_eq!(printable_ascii_run_len(&[b]), usize::from(printable));
+
+            // As the first byte of a full 8-byte word (exercises the SWAR word path and the
+            // little-endian trailing_zeros() index).
+            let mut w = [b'A'; 8];
+            w[0] = b;
+            let expected = if printable { 8 } else { 0 };
+            assert_eq!(printable_ascii_run_len(&w), expected, "byte {b:#04x} at word[0]");
+            assert_eq!(printable_ascii_run_len(&w), scalar_run_len(&w));
+        }
+    }
+
+    #[test]
+    fn printable_ascii_run_len_terminator_at_every_position() {
+        // A single terminator placed at every index of an otherwise-all-printable buffer, for
+        // buffer lengths spanning the scalar path, exactly one word, multi-word, and word +
+        // tail. The returned length must equal the terminator's index. Covers the three
+        // canonical terminators 0x1F, 0x7F, 0x80 explicitly.
+        for &term in &[0x1Fu8, 0x7F, 0x80, 0x00, 0xFF, 0x90] {
+            for len in 1..=40usize {
+                for pos in 0..len {
+                    let mut buf = vec![b'x'; len];
+                    buf[pos] = term;
+                    assert_eq!(
+                        printable_ascii_run_len(&buf),
+                        pos,
+                        "term {term:#04x} at pos {pos} in len {len}",
+                    );
+                    assert_eq!(printable_ascii_run_len(&buf), scalar_run_len(&buf));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn printable_ascii_run_len_all_printable_and_empty() {
+        assert_eq!(printable_ascii_run_len(&[]), 0);
+        // All-printable buffers of every length up to several words return the full length.
+        for len in 0..=40usize {
+            let buf = vec![b'#'; len];
+            assert_eq!(printable_ascii_run_len(&buf), len, "all-printable len {len}");
+        }
+        // The printable-range endpoints 0x20 and 0x7E must themselves count as printable.
+        assert_eq!(printable_ascii_run_len(&[0x20; 8]), 8);
+        assert_eq!(printable_ascii_run_len(&[0x7E; 8]), 8);
+    }
+
+    #[test]
+    fn printable_ascii_run_len_straddling_word_boundary() {
+        // Terminators landing right at and around the 8-byte word boundary (indices 6..=9),
+        // i.e. in the last byte of the first word, the first byte of the second word, etc.
+        for &term in &[0x1Fu8, 0x7F, 0x80] {
+            for pos in 6..=9usize {
+                let mut buf = vec![b'A'; 16];
+                buf[pos] = term;
+                assert_eq!(
+                    printable_ascii_run_len(&buf),
+                    pos,
+                    "term {term:#04x} straddling at pos {pos}",
+                );
+            }
+        }
+        // Multiple terminators: the run must end at the FIRST one regardless of later bytes.
+        let mut buf = vec![b'A'; 16];
+        buf[10] = 0x80;
+        buf[3] = 0x7F;
+        assert_eq!(printable_ascii_run_len(&buf), 3);
+    }
+
+    #[test]
+    fn nonprintable_byte_mask_matches_scalar_per_lane() {
+        // The SWAR mask's per-lane verdict must match the scalar predicate for every byte, in
+        // every lane position, against several backgrounds (so carry interactions between
+        // lanes — e.g. a 0xFF lane's +1 carry — are exercised next to printable neighbours).
+        for &bg in &[b'A', 0x20u8, 0x7E, 0x00, 0xFF, 0x7F] {
+            for lane in 0..8 {
+                for b in 0u16..=255 {
+                    let b = b as u8;
+                    let mut bytes = [bg; 8];
+                    bytes[lane] = b;
+                    let word = u64::from_le_bytes(bytes);
+                    let mask = nonprintable_byte_mask(word);
+                    let lane_flagged = (mask >> (lane * 8)) & 0x80 != 0;
+                    let lane_nonprintable = !matches!(b, 0x20..=0x7E);
+                    assert_eq!(
+                        lane_flagged, lane_nonprintable,
+                        "byte {b:#04x} in lane {lane} over bg {bg:#04x}",
+                    );
+                }
+            }
+        }
+        // Mask is exactly zero iff the whole word is printable.
+        assert_eq!(nonprintable_byte_mask(u64::from_le_bytes(*b"ABCDEFGH")), 0);
+        assert_ne!(nonprintable_byte_mask(u64::from_le_bytes(*b"ABCD\x7FFGH")), 0);
+    }
+
+    #[test]
+    fn printable_ascii_run_len_matches_scalar_on_realistic_buffers() {
+        // The scan must agree with the scalar definition on buffers shaped like real terminal
+        // output: long printable runs, embedded controls/DEL/UTF-8 lead bytes, the short
+        // "hi" payloads from csi_heavy, and bytes straddling word boundaries. We walk each
+        // buffer the way process_plain_text does and assert every chosen split matches scalar.
+        let buffers: &[&[u8]] = &[
+            b"The quick brown fox jumps over the lazy dog 0123456789 and then some more text!\n",
+            b"hi",
+            b"\x1b[31m",            // would never reach the scan whole, but exercises bytes
+            b"a\nb\tc\rd\x08e",
+            b"line with DEL\x7Fhere and a C1 \x90 byte then more",
+            &[0x20, 0x7E, 0x1F, 0x7F, 0x80, 0x41, 0x00, 0xFF, 0x42, 0x43, 0x44, 0x45],
+            b"",
+            b" ",
+            b"\x7F",
+        ];
+        for buf in buffers {
+            let mut i = 0;
+            while i < buf.len() {
+                if matches!(buf[i], 0x20..=0x7E) {
+                    let n = printable_ascii_run_len(&buf[i..]);
+                    assert_eq!(n, scalar_run_len(&buf[i..]), "buf {buf:?} at {i}");
+                    assert!(n >= 1);
+                    i += n;
+                } else {
+                    i += 1;
+                }
+            }
+        }
     }
 }
