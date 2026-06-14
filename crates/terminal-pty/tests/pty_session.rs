@@ -75,6 +75,31 @@ fn resize_updates_child_stty() {
 }
 
 #[test]
+fn env_override_is_passed_to_child() {
+    let mut session = PtySession::spawn(
+        CommandSpec::new("/bin/sh")
+            .env("OMT_TEST_VAR", "hello-omt")
+            .args(["-c", "printf 'var:%s\\n' \"$OMT_TEST_VAR\""]),
+        PtySize { rows: 24, cols: 80 },
+    )
+    .unwrap();
+
+    let output = read_until(&mut session, b"var:hello-omt", Duration::from_secs(2));
+    assert!(
+        output.windows(13).any(|w| w == b"var:hello-omt"),
+        "expected env override in output: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    // The shell must also exit cleanly: a late failure after the bytes appear (e.g. a setup
+    // error) would otherwise pass unnoticed and mask a broken env-propagation path.
+    let status = session.wait().expect("child should exit cleanly");
+    assert!(
+        status.success(),
+        "child shell exited unsuccessfully: {status:?}"
+    );
+}
+
+#[test]
 fn spawn_does_not_mutate_parent_term_but_child_receives_default_term() {
     let original_term = std::env::var_os("TERM");
     unsafe { std::env::set_var("TERM", "oh-my-terminal-parent-sentinel") };
@@ -103,4 +128,37 @@ fn spawn_does_not_mutate_parent_term_but_child_receives_default_term() {
         Some(value) => unsafe { std::env::set_var("TERM", value) },
         None => unsafe { std::env::remove_var("TERM") },
     }
+}
+
+#[test]
+fn term_and_colorterm_overrides_are_ignored() {
+    // The renderer's identity is fixed (xterm-256color / truecolor); a caller override of
+    // TERM/COLORTERM must not reach the child, or it could emit escapes the renderer never
+    // implements. The forced values always win, regardless of what the caller asks for.
+    let mut session = PtySession::spawn(
+        CommandSpec::new("/bin/sh")
+            .env("TERM", "dumb")
+            .env("COLORTERM", "")
+            .args([
+                "-c",
+                "printf 'term:%s colorterm:%s\\n' \"$TERM\" \"$COLORTERM\"",
+            ]),
+        PtySize { rows: 24, cols: 80 },
+    )
+    .unwrap();
+
+    let expected = b"term:xterm-256color colorterm:truecolor";
+    let output = read_until(&mut session, expected, Duration::from_secs(2));
+    assert!(
+        output.windows(expected.len()).any(|part| part == expected),
+        "expected forced TERM/COLORTERM despite overrides: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    // The shell must also exit cleanly: a late failure after the bytes appear would otherwise
+    // pass unnoticed.
+    let status = session.wait().expect("child should exit cleanly");
+    assert!(
+        status.success(),
+        "child shell exited unsuccessfully: {status:?}"
+    );
 }

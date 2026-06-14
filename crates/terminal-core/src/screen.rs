@@ -228,6 +228,7 @@ impl Screen {
             }
             r.styled = false;
             r.wrapped = false;
+            r.prompt = crate::grid::PromptMark::None;
             r.graphemes.clear();
         }
     }

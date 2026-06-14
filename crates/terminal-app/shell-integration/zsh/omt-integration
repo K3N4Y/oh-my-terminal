@@ -1,0 +1,73 @@
+# Oh My Terminal — zsh OSC 133 hooks. Sourced (deferred to the first precmd) by .zshenv, after
+# the user's .zshrc has set up their prompt. zsh's `print` interprets \e / \a escapes directly.
+
+builtin autoload -Uz add-zsh-hook
+
+# Comma-padded feature list for cheap membership tests (e.g. *,cursor,*).
+__omt_features=",${OMT_SHELL_FEATURES:-},"
+
+# Percent-encode $1 for an OSC 7 `file://` path: RFC 3986 unreserved bytes and `/` pass through;
+# every other byte — spaces, #, ?, %, and UTF-8 — becomes %XX so the URI round-trips through the
+# terminal's percent-decode (a literal `%` would otherwise be mis-decoded). `LC_ALL=C` forces
+# byte-wise iteration so multibyte paths encode per byte. Same approach as the fish/bash hooks.
+__omt_urlencode() {
+  emulate -L zsh
+  local LC_ALL=C str="$1" safe
+  while [ -n "$str" ]; do
+    safe="${str%%[!a-zA-Z0-9_.~/-]*}"
+    builtin printf '%s' "$safe"
+    str="${str#"$safe"}"
+    if [ -n "$str" ]; then
+      builtin printf '%%%02X' "'$str"
+      str="${str#?}"
+    fi
+  done
+}
+
+# precmd: emit D (end of the previous command, with exit status) + A (new prompt start), then
+# the working directory (OSC 7) and any cursor/title features.
+__omt_precmd() {
+  local ret=$?
+  builtin print -rn -- "\e]133;D;${ret}\a\e]133;A\a"
+  builtin print -rn -- "\e]7;file://${HOST}$(__omt_urlencode "$PWD")\a"
+  [[ "$__omt_features" == *,title,* ]] && builtin print -rn -- "\e]2;${(%):-%~}\a"
+  [[ "$__omt_features" == *,cursor,* ]] && builtin print -rn -- "\e[5 q"
+}
+
+# preexec: emit C (command output start) and, with the cursor feature, restore the block cursor.
+__omt_preexec() {
+  builtin print -rn -- "\e]133;C\a"
+  [[ "$__omt_features" == *,cursor,* ]] && builtin print -rn -- "\e[2 q"
+}
+
+add-zsh-hook precmd __omt_precmd
+add-zsh-hook preexec __omt_preexec
+
+# B (input start), appended to the prompt; %{ %} marks it zero-width for zsh's prompt counter.
+PS1="$PS1"$'%{\e]133;B\a%}'
+
+# sudo wrapping: preserve the terminal environment across sudo's scrub (skip for sudoedit).
+if [[ "$__omt_features" == *,sudo,* ]]; then
+  sudo() {
+    local arg
+    for arg in "$@"; do
+      case "$arg" in
+        -e | --edit)
+          command sudo "$@"
+          return
+          ;;
+        -*) ;;
+        *) break ;;
+      esac
+    done
+    command sudo --preserve-env=TERM,COLORTERM,TERM_PROGRAM,OMT_SHELL_FEATURES "$@"
+  }
+fi
+
+# ssh wrapping: forward COLORTERM + terminal identification to the remote (TERM is already a
+# universally-installed value, so no remote terminfo install is needed).
+if [[ "$__omt_features" == *,ssh-env,* ]]; then
+  ssh() {
+    command ssh -o SendEnv=COLORTERM -o SendEnv=TERM_PROGRAM -o SendEnv=TERM_PROGRAM_VERSION "$@"
+  }
+fi

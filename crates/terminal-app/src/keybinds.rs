@@ -22,6 +22,10 @@ pub enum Action {
     CloseTab,
     /// Toggle the scrollback search overlay on the focused pane.
     Search,
+    /// Scroll the viewport to the previous (older) shell prompt (OSC 133;A).
+    PrevPrompt,
+    /// Scroll the viewport to the next (newer) shell prompt (OSC 133;A).
+    NextPrompt,
     /// Jump to the `n`-th tab (1-based). Only `1..=9` are bindable via `from_name`.
     GoToTab(u8),
 }
@@ -42,6 +46,8 @@ impl Action {
             "prev_tab" => Some(Action::PrevTab),
             "close_tab" => Some(Action::CloseTab),
             "search" => Some(Action::Search),
+            "prev_prompt" => Some(Action::PrevPrompt),
+            "next_prompt" => Some(Action::NextPrompt),
             // `go_to_tab_1`..`go_to_tab_9`: parse the single-digit suffix. `0`, multi-digit,
             // empty, and non-digit suffixes all fall through to `None`.
             other => other
@@ -247,6 +253,8 @@ impl Default for Keymap {
             ("ctrl+shift+w", Action::ClosePane),
             ("ctrl+shift+c", Action::Copy),
             ("ctrl+shift+f", Action::Search),
+            ("ctrl+shift+up", Action::PrevPrompt),
+            ("ctrl+shift+down", Action::NextPrompt),
             ("shift+insert", Action::Paste),
             ("pageup", Action::ScrollPageUp),
             ("pagedown", Action::ScrollPageDown),
@@ -439,6 +447,26 @@ mod tests {
     #[test]
     fn action_from_name_search() {
         assert_eq!(Action::from_name("search"), Some(Action::Search));
+    }
+
+    #[test]
+    fn action_from_name_prompt_navigation() {
+        assert_eq!(Action::from_name("prev_prompt"), Some(Action::PrevPrompt));
+        assert_eq!(Action::from_name("next_prompt"), Some(Action::NextPrompt));
+    }
+
+    #[test]
+    fn lookup_default_prompt_navigation() {
+        let m = Keymap::default();
+        let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(
+            m.lookup(mods, &Key::Named(NamedKey::ArrowUp)),
+            Some(Action::PrevPrompt)
+        );
+        assert_eq!(
+            m.lookup(mods, &Key::Named(NamedKey::ArrowDown)),
+            Some(Action::NextPrompt)
+        );
     }
 
     #[test]

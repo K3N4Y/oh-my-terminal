@@ -1,4 +1,5 @@
 use crate::keybinds::{Action, Keybinding, Keymap};
+use crate::shell_integration::{ShellFeatures, ShellIntegrationConfig, ShellIntegrationMode};
 use std::path::PathBuf;
 use terminal_renderer::palette::TerminalPalette;
 
@@ -11,6 +12,7 @@ pub struct Config {
     pub window: WindowChromeConfig,
     pub panes: PaneChromeConfig,
     pub keymap: Keymap,
+    pub shell_integration: ShellIntegrationConfig,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +73,7 @@ impl Config {
         let window = Self::parse_window_chrome(&parsed);
         let panes = Self::parse_pane_chrome(&parsed);
         let keymap = Self::parse_keybindings(&parsed);
+        let shell_integration = Self::parse_shell_integration(&parsed);
 
         Self {
             palette,
@@ -79,7 +82,38 @@ impl Config {
             window,
             panes,
             keymap,
+            shell_integration,
         }
+    }
+
+    /// Parse the optional `[shell-integration]` table. `mode` selects detection
+    /// (`detect`/`off`/a shell name); the boolean keys toggle individual features. Unknown or
+    /// malformed entries fall back to the defaults (detect, with cursor + title on).
+    fn parse_shell_integration(parsed: &toml::Value) -> ShellIntegrationConfig {
+        let defaults = ShellIntegrationConfig::default();
+        let table = parsed.get("shell-integration");
+
+        let mode = table
+            .and_then(|t| t.get("mode"))
+            .and_then(|v| v.as_str())
+            .and_then(ShellIntegrationMode::parse)
+            .unwrap_or(defaults.mode);
+
+        let feature = |key: &str, default: bool| {
+            table
+                .and_then(|t| t.get(key))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(default)
+        };
+        let d = defaults.features;
+        let features = ShellFeatures {
+            cursor: feature("cursor", d.cursor),
+            title: feature("title", d.title),
+            sudo: feature("sudo", d.sudo),
+            ssh_env: feature("ssh-env", d.ssh_env),
+        };
+
+        ShellIntegrationConfig { mode, features }
     }
 
     /// Parses the optional `[keybindings]` table into a `Keymap`, starting from the
@@ -262,6 +296,7 @@ impl Default for Config {
             window: WindowChromeConfig::default(),
             panes: PaneChromeConfig::default(),
             keymap: Keymap::default(),
+            shell_integration: ShellIntegrationConfig::default(),
         }
     }
 }
