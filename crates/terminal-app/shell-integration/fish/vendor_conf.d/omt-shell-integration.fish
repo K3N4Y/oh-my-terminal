@@ -6,7 +6,7 @@
 # redefining their prompt does not disturb them.
 
 status is-interactive
-or exit 0
+or return 0
 
 # Strip the injected entry back out of XDG_DATA_DIRS so children don't inherit it.
 if set -q OMT_SHELL_INTEGRATION_XDG_DIR

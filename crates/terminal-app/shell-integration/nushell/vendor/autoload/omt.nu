@@ -15,6 +15,9 @@ $env.config.hooks.pre_prompt = (
         let code = ($env.LAST_EXIT_CODE? | default 0)
         print -rn $"\u{1b}]133;D;($code)\u{07}\u{1b}]133;A\u{07}"
         print -rn $"\u{1b}]7;file://($env.PWD)\u{07}"
+        if ($omt_features | str contains ',title,') {
+            print -rn $"\u{1b}]2;($env.PWD | str replace $nu.home-path '~')\u{07}"
+        }
         if ($omt_features | str contains ',cursor,') {
             print -rn "\u{1b}[5 q"
         }

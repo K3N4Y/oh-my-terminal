@@ -25,9 +25,10 @@ pub struct CommandSpec {
     args: Vec<OsString>,
     cwd: Option<OsString>,
     /// Environment variables to set or override in the child, on top of the inherited
-    /// environment (with `TERM`/`COLORTERM` forced). Applied by [`build_child_env`]; a key
-    /// already present in the inherited environment is replaced, a new key is appended.
-    /// Order is preserved so later entries win over earlier ones for the same key.
+    /// environment. Applied by [`build_child_env`]; a key already present in the inherited
+    /// environment is replaced, a new key is appended. Order is preserved so later entries win
+    /// over earlier ones for the same key. `TERM`/`COLORTERM` are the exception: the terminal
+    /// forces them to its own values *after* these overrides, so they cannot be overridden here.
     env: Vec<(OsString, OsString)>,
 }
 
@@ -128,42 +129,43 @@ fn os_to_cstr(s: &OsStr) -> Result<CString, PtyError> {
 }
 
 fn build_child_env(overrides: &[(OsString, OsString)]) -> Result<Vec<CString>, PtyError> {
-    // Start from the inherited environment with `TERM`/`COLORTERM` forced to our own values,
-    // then layer the caller's overrides on top (replace-by-key, else append). Building a
-    // key/value list first — rather than emitting `CString`s inline — lets overrides replace an
-    // inherited entry in place instead of producing a duplicate `KEY=` the child would see twice.
+    // Start from the inherited environment (minus any `TERM`/`COLORTERM`) and layer the caller's
+    // overrides on top (replace-by-key, else append). `TERM`/`COLORTERM` are then forced to our
+    // own values *after* the overrides, so they always describe the renderer's guaranteed identity
+    // and 24-bit color support — neither the inherited environment nor a caller override may
+    // redefine what the child believes it is talking to. Building a key/value list first — rather
+    // than emitting `CString`s inline — lets overrides replace an inherited entry in place instead
+    // of producing a duplicate `KEY=` the child would see twice.
     let mut pairs: Vec<(OsString, OsString)> = Vec::new();
-    let mut has_term = false;
 
     for (key, value) in std::env::vars_os() {
         if key.as_os_str().as_bytes().contains(&b'=') {
             continue;
         }
-        if key == "TERM" {
-            has_term = true;
-            pairs.push((key, OsString::from("xterm-256color")));
-            continue;
-        }
-        // Advertise 24-bit color so TUI apps emit truecolor escapes instead of
-        // falling back to the muted 256-color palette. Drop any inherited value
-        // and force our own (re-added below).
-        if key == "COLORTERM" {
+        // Drop inherited `TERM`/`COLORTERM`; both are forced below, after the overrides.
+        if key == "TERM" || key == "COLORTERM" {
             continue;
         }
         pairs.push((key, value));
     }
 
-    if !has_term {
-        pairs.push((OsString::from("TERM"), OsString::from("xterm-256color")));
-    }
-    pairs.push((OsString::from("COLORTERM"), OsString::from("truecolor")));
-
     for (key, value) in overrides {
+        // `TERM`/`COLORTERM` are reserved by the terminal and forced below; a caller may not
+        // override them, or a child could emit escapes the renderer does not actually implement.
+        if key == "TERM" || key == "COLORTERM" {
+            continue;
+        }
         match pairs.iter_mut().find(|(k, _)| k == key) {
             Some(slot) => slot.1 = value.clone(),
             None => pairs.push((key.clone(), value.clone())),
         }
     }
+
+    // Forced last (after the overrides) so they always win: we emulate xterm-256color and
+    // advertise truecolor, matching the renderer's fixed capabilities. `pairs` is guaranteed to
+    // hold no `TERM`/`COLORTERM` entry here, so a plain push yields exactly one of each.
+    pairs.push((OsString::from("TERM"), OsString::from("xterm-256color")));
+    pairs.push((OsString::from("COLORTERM"), OsString::from("truecolor")));
 
     let mut env = Vec::with_capacity(pairs.len());
     for (key, value) in pairs {

@@ -90,6 +90,23 @@ __omt_integration_loaded=1
 # (OMT_SHELL_FEATURES is a comma-separated list such as "cursor,title,sudo").
 __omt_features=",${OMT_SHELL_FEATURES:-},"
 
+# Percent-encode $1 for an OSC 7 `file://` path: RFC 3986 unreserved bytes and `/` pass through;
+# every other byte — spaces, #, ?, %, and UTF-8 — becomes %XX so the URI round-trips through the
+# terminal's percent-decode (a literal `%` in a path would otherwise be mis-decoded). `LC_ALL=C`
+# forces byte-wise iteration so multibyte paths encode per byte. Same approach as the fish hook.
+__omt_urlencode() {
+  local LC_ALL=C str="$1" safe
+  while [ -n "$str" ]; do
+    safe="${str%%[!a-zA-Z0-9_.~/-]*}"
+    builtin printf '%s' "$safe"
+    str="${str#"$safe"}"
+    if [ -n "$str" ]; then
+      builtin printf '%%%02X' "'$str"
+      str="${str#?}"
+    fi
+  done
+}
+
 # precmd: runs right before each prompt is drawn.
 __omt_precmd() {
   local ret=$?
@@ -97,8 +114,9 @@ __omt_precmd() {
   # prompt region (A). The A mark is what jump-to-prompt navigates to. This printf writes
   # straight to the terminal (not through readline), so it carries no \[ \] width markers.
   builtin printf '\e]133;D;%s\a\e]133;A\a' "$ret"
-  # Report the working directory (OSC 7) so new tabs/splits inherit it.
-  builtin printf '\e]7;file://%s%s\a' "${HOSTNAME:-}" "$PWD"
+  # Report the working directory (OSC 7) so new tabs/splits inherit it; percent-encode the path
+  # so the file:// URI stays valid for spaces, %, #, ?, and non-ASCII bytes.
+  builtin printf '\e]7;file://%s%s\a' "${HOSTNAME:-}" "$(__omt_urlencode "$PWD")"
   case "$__omt_features" in
     *",title,"*) builtin printf '\e]2;%s\a' "${PWD/#$HOME/\~}" ;;
   esac

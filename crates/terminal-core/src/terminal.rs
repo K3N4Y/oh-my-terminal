@@ -3122,9 +3122,16 @@ impl Performer<'_> {
 
     /// Tag the cursor's current row with a semantic prompt mark (OSC 133). Marking the row
     /// dirty is harmless and keeps any future prompt-aware rendering correct.
+    ///
+    /// `Prompt` is sticky: once a row is the jump-to-prompt anchor (`OSC 133 ; A`), a later
+    /// `Output` (`; C`) landing on the same row must not clobber it, or `scroll_to_*_prompt`
+    /// (which only finds `Prompt` rows) would lose the anchor. A later `A` may still upgrade an
+    /// `Output` row to `Prompt` (the empty-command case, where `C` then `A` share a fresh row).
     fn mark_prompt_row(&mut self, mark: PromptMark) {
         let row = self.cursor.row;
-        if let Some(r) = self.screen.grid.row_mut(row) {
+        if let Some(r) = self.screen.grid.row_mut(row)
+            && r.prompt != PromptMark::Prompt
+        {
             r.prompt = mark;
         }
     }
@@ -3507,6 +3514,25 @@ mod parser_regression_tests {
     }
 
     #[test]
+    fn osc7_percent_decodes_encoded_path() {
+        // Shell hooks percent-encode the path (see bash/zsh/fish integration), so the decoder
+        // must invert it for spaces, %, #, ?, and multibyte UTF-8. These inputs are exactly what
+        // the `__omt_urlencode` hook emits for the commented paths.
+        for (encoded, want) in [
+            ("/srv/100%25%20full", "/srv/100% full"), // literal '%' and space
+            ("/tmp/we%23ird%3F", "/tmp/we#ird?"),     // '#' and '?'
+            ("/home/us%C3%A9r/na%C3%AFve", "/home/usér/naïve"), // UTF-8, per-byte
+        ] {
+            let seq = format!("\x1b]7;file://host{encoded}\x07");
+            assert_eq!(
+                run(seq.as_bytes()).working_directory(),
+                Some(want),
+                "round-trip failed for {encoded}"
+            );
+        }
+    }
+
+    #[test]
     fn osc8_hyperlink_opens_and_closes() {
         // Open a link with an id, print over it, then close with an empty-URI OSC 8.
         let t = run(b"\x1b]8;id=x;https://e.com\x07hi\x1b]8;;\x07more");
@@ -3568,6 +3594,19 @@ mod parser_regression_tests {
         assert_eq!(t.screen.grid.row(1).unwrap().prompt, PromptMark::Output);
         // Untouched rows keep no mark.
         assert_eq!(t.screen.grid.row(0).unwrap().prompt, PromptMark::None);
+    }
+
+    #[test]
+    fn osc133_output_does_not_clobber_prompt_on_same_row() {
+        // `Prompt` is the jump-to-prompt anchor; a `C` (Output) landing on the same row as a
+        // prior `A` must not overwrite it, or scroll_to_*_prompt would lose the prompt.
+        let t = run(b"\x1b]133;A\x07\x1b]133;C\x07");
+        assert_eq!(t.screen.grid.row(0).unwrap().prompt, PromptMark::Prompt);
+
+        // The reverse still upgrades: a `C` then `A` sharing a fresh row (empty-command case)
+        // ends as `Prompt`, since the row was only `Output` when `A` arrived.
+        let t = run(b"\x1b]133;C\x07\x1b]133;A\x07");
+        assert_eq!(t.screen.grid.row(0).unwrap().prompt, PromptMark::Prompt);
     }
 
     #[test]

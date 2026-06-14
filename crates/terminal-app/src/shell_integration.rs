@@ -217,7 +217,13 @@ impl ShellIntegration {
 
 /// bash: `--posix` + `ENV` pointing at our script, plus the inject marker and HISTFILE fixup.
 fn apply_bash(mut command: CommandSpec, root: &Path) -> CommandSpec {
-    command = command.arg("--posix");
+    // `--posix` is a bash *long* option: bash only honors it ahead of the short options
+    // (`-l`, `-i`, `-c`, …), so it must lead the argument list rather than be appended after.
+    // Today bash is spawned with no prior args, but prepend anyway so a future login/interactive
+    // flag can't silently disable POSIX mode — and with it the `ENV`-based integration below.
+    let mut args = vec![OsString::from("--posix")];
+    args.extend(command.arguments().iter().cloned());
+    command = command.args(args);
     if let Some(prev_env) = std::env::var_os("ENV") {
         command = command.env("OMT_BASH_ENV", prev_env);
     }
@@ -274,10 +280,7 @@ fn apply_xdg(command: CommandSpec, root: &Path) -> CommandSpec {
 /// Write the embedded scripts to `<data>/oh-my-terminal/shell-integration`, overwriting any
 /// previous copy so the scripts always match this binary. Returns the root directory.
 fn materialize_scripts() -> std::io::Result<PathBuf> {
-    let root = dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("oh-my-terminal")
-        .join("shell-integration");
+    let root = resolve_root(dirs::data_dir())?;
 
     let files: &[(&str, &str)] = &[
         ("bash/omt.bash", BASH_SCRIPT),
@@ -296,6 +299,20 @@ fn materialize_scripts() -> std::io::Result<PathBuf> {
     }
 
     Ok(root)
+}
+
+/// Resolve the scripts root under the user data directory. Fails (which disables integration via
+/// [`ShellIntegration::prepare`]) when no data directory is available, rather than falling back to
+/// the current working directory: that cwd could be untrusted or world-writable, and writing shell
+/// startup scripts there and then sourcing them is a code-execution vector.
+fn resolve_root(data_dir: Option<PathBuf>) -> std::io::Result<PathBuf> {
+    let Some(data_dir) = data_dir else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no user data directory (set $HOME or $XDG_DATA_HOME)",
+        ));
+    };
+    Ok(data_dir.join("oh-my-terminal").join("shell-integration"))
 }
 
 #[cfg(test)]
@@ -366,6 +383,41 @@ mod tests {
             ssh_env: false,
         };
         assert_eq!(none.to_csv(), "");
+    }
+
+    #[test]
+    fn resolve_root_fails_without_data_dir_instead_of_using_cwd() {
+        // No data dir → integration must be reported unavailable (Err), never silently sourced
+        // from the cwd, which could be untrusted or world-writable.
+        assert!(resolve_root(None).is_err());
+        // With a data dir, the root nests our scripts beneath it.
+        let root = resolve_root(Some(PathBuf::from("/data"))).unwrap();
+        assert_eq!(
+            root,
+            PathBuf::from("/data/oh-my-terminal/shell-integration")
+        );
+    }
+
+    #[test]
+    fn apply_bash_keeps_posix_first_before_any_short_options() {
+        // bash only honors `--posix` ahead of short options, so it must lead even when the command
+        // already carries flags like `-l`. Call apply_bash directly to avoid the resources-dir
+        // guard; the root path is irrelevant to argument ordering.
+        let command = apply_bash(
+            CommandSpec::new("/bin/bash").arg("-l"),
+            Path::new("/tmp/omt-resources"),
+        );
+        assert_eq!(
+            command.arguments().first().map(|a| a.as_os_str()),
+            Some(OsStr::new("--posix")),
+            "--posix must be the first argument, got {:?}",
+            command.arguments()
+        );
+        assert!(
+            command.arguments().iter().any(|a| a == "-l"),
+            "pre-existing args must be preserved: {:?}",
+            command.arguments()
+        );
     }
 
     #[test]
