@@ -154,5 +154,11 @@ fn term_and_colorterm_overrides_are_ignored() {
         "expected forced TERM/COLORTERM despite overrides: {:?}",
         String::from_utf8_lossy(&output)
     );
-    let _ = session.wait();
+    // The shell must also exit cleanly: a late failure after the bytes appear would otherwise
+    // pass unnoticed.
+    let status = session.wait().expect("child should exit cleanly");
+    assert!(
+        status.success(),
+        "child shell exited unsuccessfully: {status:?}"
+    );
 }
